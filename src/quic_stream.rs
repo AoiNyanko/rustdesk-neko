@@ -198,26 +198,7 @@ pub async fn connect_via_udp_relay(
     expected_fingerprint: &str,
     timeout: Duration,
 ) -> ResultType<Stream> {
-    let _ = rustls::crypto::ring::default_provider().install_default();
-    let expected: [u8; 32] = hex::decode(expected_fingerprint)
-        .context("invalid QUIC certificate fingerprint")?
-        .try_into()
-        .map_err(|_| anyhow!("QUIC certificate fingerprint must be 32 bytes"))?;
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
-    let verifier = PinnedVerifier {
-        expected,
-        provider: provider.clone(),
-    };
-    let mut crypto = rustls::ClientConfig::builder_with_provider(provider)
-        .with_safe_default_protocol_versions()?
-        .dangerous()
-        .with_custom_certificate_verifier(Arc::new(verifier))
-        .with_no_client_auth();
-    crypto.alpn_protocols = vec![QUIC_ALPN.to_vec()];
-    let quic_crypto = QuicClientConfig::try_from(crypto)?;
-    let mut config = quinn::ClientConfig::new(Arc::new(quic_crypto));
-    config.transport_config(Arc::new(transport_config()?));
-
+    let config = client_config(expected_fingerprint)?;
     let relay = udp_relay::open_session(relay_addr, uuid, key, attempt, true, timeout).await?;
     let local_addr = relay.local_addr;
     let socket = Arc::new(RelayAsyncSocket::new(relay, relay_addr));
@@ -257,6 +238,130 @@ pub async fn connect_via_udp_relay(
 
 }
 
+/// A rustls client config that only accepts the exact peer certificate fingerprint.
+fn client_config(expected_fingerprint: &str) -> ResultType<quinn::ClientConfig> {
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    let expected: [u8; 32] = hex::decode(expected_fingerprint)
+        .context("invalid QUIC certificate fingerprint")?
+        .try_into()
+        .map_err(|_| anyhow!("QUIC certificate fingerprint must be 32 bytes"))?;
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let verifier = PinnedVerifier {
+        expected,
+        provider: provider.clone(),
+    };
+    let mut crypto = rustls::ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()?
+        .dangerous()
+        .with_custom_certificate_verifier(Arc::new(verifier))
+        .with_no_client_auth();
+    crypto.alpn_protocols = vec![QUIC_ALPN.to_vec()];
+    let quic_crypto = QuicClientConfig::try_from(crypto)?;
+    let mut config = quinn::ClientConfig::new(Arc::new(quic_crypto));
+    config.transport_config(Arc::new(transport_config()?));
+    Ok(config)
+}
+
+/// Accepts direct QUIC over an already-punched, peer-connected UDP socket. The caller
+/// generated `material` and already delivered its fingerprint to the connector out of band.
+pub async fn accept_direct(
+    material: QuicServerMaterial,
+    socket: Arc<UdpSocket>,
+    remote_addr: SocketAddr,
+    timeout: Duration,
+) -> ResultType<Stream> {
+    let local_addr = socket
+        .local_addr()
+        .unwrap_or(hbb_common::config::Config::get_any_listen_addr(true));
+    let socket = DirectUdpSocket::new(socket, local_addr, remote_addr);
+    let runtime = quinn::default_runtime()
+        .ok_or_else(|| anyhow!("QUIC runtime is unavailable"))?;
+    let endpoint = Endpoint::new_with_abstract_socket(
+        quinn::EndpointConfig::default(),
+        Some(material.config),
+        socket,
+        runtime,
+    )?;
+    let incoming = tokio::time::timeout(timeout, endpoint.accept())
+        .await
+        .map_err(|_| anyhow!("direct QUIC accept timed out"))?
+        .ok_or_else(|| anyhow!("direct QUIC endpoint closed before accept"))?;
+    let connection = tokio::time::timeout(timeout, incoming)
+        .await
+        .map_err(|_| anyhow!("direct QUIC handshake timed out"))??;
+    let (send, mut recv) = tokio::time::timeout(timeout, connection.accept_bi())
+        .await
+        .map_err(|_| anyhow!("direct QUIC stream accept timed out"))??;
+    let mut marker = [0u8; 4];
+    recv.read_exact(&mut marker)
+        .await
+        .map_err(|err| anyhow!("direct QUIC stream marker failed: {err}"))?;
+    if &marker != b"RDM1" {
+        bail!("invalid direct QUIC stream marker");
+    }
+    let media = media_datagram_channel(&connection);
+    let transport = QuicTransport {
+        connection,
+        endpoint,
+    };
+    Ok(framed_stream(
+        QuicDuplex {
+            send,
+            recv,
+            _transport: transport,
+        },
+        local_addr,
+        media,
+    ))
+}
+
+/// Connects direct QUIC over an already-punched, peer-connected UDP socket.
+/// Wired into the live punch race once fingerprint signaling lands.
+#[allow(dead_code)]
+pub async fn connect_direct(
+    socket: Arc<UdpSocket>,
+    remote_addr: SocketAddr,
+    expected_fingerprint: &str,
+    timeout: Duration,
+) -> ResultType<Stream> {
+    let local_addr = socket
+        .local_addr()
+        .unwrap_or(hbb_common::config::Config::get_any_listen_addr(true));
+    let socket = DirectUdpSocket::new(socket, local_addr, remote_addr);
+    let runtime = quinn::default_runtime()
+        .ok_or_else(|| anyhow!("QUIC runtime is unavailable"))?;
+    let endpoint = Endpoint::new_with_abstract_socket(
+        quinn::EndpointConfig::default(),
+        None,
+        socket,
+        runtime,
+    )?;
+    let connecting = endpoint.connect_with(client_config(expected_fingerprint)?, remote_addr, "rustdesk-quic")?;
+    let connection = tokio::time::timeout(timeout, connecting)
+        .await
+        .map_err(|_| anyhow!("direct QUIC handshake timed out"))?
+        .map_err(|err| anyhow!("direct QUIC connect failed: {err}"))?;
+    let (mut send, recv) = tokio::time::timeout(timeout, connection.open_bi())
+        .await
+        .map_err(|_| anyhow!("direct QUIC stream open timed out"))??;
+    send.write_chunk(bytes::Bytes::from_static(b"RDM1"))
+        .await
+        .map_err(|err| anyhow!("direct QUIC stream marker failed: {err}"))?;
+    let media = media_datagram_channel(&connection);
+    let transport = QuicTransport {
+        connection,
+        endpoint,
+    };
+    Ok(framed_stream(
+        QuicDuplex {
+            send,
+            recv,
+            _transport: transport,
+        },
+        local_addr,
+        media,
+    ))
+}
 /// Builds the unreliable media side channel for one QUIC connection. Returns `None` when
 /// the peer did not enable QUIC datagrams, in which case video stays on the reliable stream.
 fn media_datagram_channel(
@@ -532,6 +637,91 @@ impl quinn::AsyncUdpSocket for RelayAsyncSocket {
     }
 }
 
+/// A raw, already-punched UDP socket carrying QUIC packets directly between two peers.
+#[allow(dead_code)]
+#[derive(Debug)]
+struct DirectUdpSocket {
+    io: Arc<UdpSocket>,
+    local_addr: SocketAddr,
+    remote_addr: SocketAddr,
+}
+
+impl DirectUdpSocket {
+    fn new(io: Arc<UdpSocket>, local_addr: SocketAddr, remote_addr: SocketAddr) -> Arc<Self> {
+        Arc::new(Self {
+            io,
+            local_addr,
+            remote_addr,
+        })
+    }
+}
+
+#[allow(dead_code)]
+#[derive(Debug)]
+struct DirectPoller {
+    io: Arc<UdpSocket>,
+}
+
+impl quinn::UdpPoller for DirectPoller {
+    fn poll_writable(
+        self: Pin<&mut Self>,
+        cx: &mut TaskContext<'_>,
+    ) -> Poll<io::Result<()>> {
+        self.io.poll_send_ready(cx)
+    }
+}
+
+impl quinn::AsyncUdpSocket for DirectUdpSocket {
+    fn create_io_poller(self: Arc<Self>) -> Pin<Box<dyn quinn::UdpPoller>> {
+        Box::pin(DirectPoller { io: self.io.clone() })
+    }
+
+    fn try_send(&self, transmit: &quinn::udp::Transmit<'_>) -> io::Result<()> {
+        // The socket is already connected to the peer, so the transmit destination is ignored.
+        self.io.try_send(transmit.contents).map(|_| ())
+    }
+
+    fn poll_recv(
+        &self,
+        cx: &mut TaskContext<'_>,
+        bufs: &mut [io::IoSliceMut<'_>],
+        meta: &mut [quinn::udp::RecvMeta],
+    ) -> Poll<io::Result<usize>> {
+        loop {
+            std::task::ready!(self.io.poll_recv_ready(cx))?;
+            match self.io.try_recv_from(bufs[0].as_mut()) {
+                Ok((size, _)) => {
+                    meta[0] = quinn::udp::RecvMeta {
+                        len: size,
+                        stride: size,
+                        addr: self.remote_addr,
+                        ecn: None,
+                        dst_ip: None,
+                    };
+                    return Poll::Ready(Ok(1));
+                }
+                Err(err) if err.kind() == io::ErrorKind::WouldBlock => continue,
+                Err(err) => return Poll::Ready(Err(err)),
+            }
+        }
+    }
+
+    fn local_addr(&self) -> io::Result<SocketAddr> {
+        Ok(self.local_addr)
+    }
+
+    fn max_transmit_segments(&self) -> usize {
+        1
+    }
+
+    fn max_receive_segments(&self) -> usize {
+        1
+    }
+
+    fn may_fragment(&self) -> bool {
+        false
+    }
+}
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -668,5 +858,55 @@ mod tests {
             .expect("QUIC datagram channel closed");
         assert_eq!(&datagram[..], b"quic-datagram");
         relay_task.abort();
+    }
+
+    #[tokio::test]
+    async fn direct_quic_roundtrip_and_datagram() {
+        let material = server_material().expect("direct QUIC server certificate");
+        let fingerprint = material.fingerprint().to_owned();
+        let server_socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let server_addr = server_socket.local_addr().unwrap();
+        let client_socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let client_addr = client_socket.local_addr().unwrap();
+        server_socket.connect(client_addr).await.unwrap();
+        client_socket.connect(server_addr).await.unwrap();
+        let (server, client) = tokio::join!(
+            accept_direct(
+                material,
+                Arc::new(server_socket),
+                client_addr,
+                Duration::from_secs(8),
+            ),
+            connect_direct(
+                Arc::new(client_socket),
+                server_addr,
+                &fingerprint,
+                Duration::from_secs(8),
+            ),
+        );
+        let mut server = server.expect("direct QUIC server");
+        let mut client = client.expect("direct QUIC client");
+        client
+            .send_bytes(Bytes::from_static(b"direct-hello"))
+            .await
+            .unwrap();
+        let received = server.next_timeout(5000).await.unwrap().unwrap();
+        assert_eq!(&received[..], b"direct-hello");
+        server
+            .send_bytes(Bytes::from_static(b"direct-world"))
+            .await
+            .unwrap();
+        let received = client.next_timeout(5000).await.unwrap().unwrap();
+        assert_eq!(&received[..], b"direct-world");
+        let mut server_media = server.take_media_datagrams().expect("server datagrams");
+        let client_media = client.take_media_datagrams().expect("client datagrams");
+        client_media
+            .send(Bytes::from_static(b"direct-dgram"))
+            .expect("send direct datagram");
+        let datagram = tokio::time::timeout(Duration::from_secs(2), server_media.recv())
+            .await
+            .expect("direct datagram receive timed out")
+            .expect("direct datagram channel closed");
+        assert_eq!(&datagram[..], b"direct-dgram");
     }
 }
