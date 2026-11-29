@@ -920,6 +920,20 @@ fn run(vs: VideoService) -> ResultType<()> {
 
         frame_controller.reset();
 
+        // Promote newly-joined subscribers into the regular list so `send_video_frame_shared`
+        // reaches them. When they join a session that already has subscribers, bail "SWITCH" so
+        // the restarted encoder emits a fresh keyframe for everyone instead of only sending the
+        // next delta. This mirrors the upstream `handle_one_frame` snapshot that the independent
+        // stream-profile refactor dropped; without it new connections park in `new_subscribes`
+        // forever and never receive the first video frame.
+        sp.snapshot(|sps| {
+            if sps.has_subscribes() {
+                log::info!("switch due to new subscriber");
+                bail!("SWITCH");
+            }
+            Ok(())
+        })?;
+
         let time = now - start;
         let ms = (time.as_secs() * 1000 + time.subsec_millis() as u64) as i64;
         let res = match c.frame(spf) {
