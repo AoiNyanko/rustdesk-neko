@@ -628,12 +628,20 @@ impl Client {
     /// ones that traverse NAT.
     const MAX_PENDING_WEBRTC_ICE: usize = 64;
 
-    /// Default relay fallback delay: how long an already-established relay result is held back
-    /// while a WebRTC attempt is still in flight, and the floor for a punch-path WebRTC attempt
-    /// whose race timeout is tuned for a raw TCP SYN. Long enough for candidate trickle + ICE
-    /// checks + DTLS on high-latency links; short enough that UDP-blocked networks settle on
-    /// relay without a noticeable wait. The same role RFC 8305 calls a connection attempt delay.
-    const RELAY_FALLBACK_DELAY_MS: u64 = 2500;
+    /// How long an already-ready relay result is held while a direct attempt is still racing.
+    /// Matches the plan's locked 600 ms constant: enough for a direct punch that is already in
+    /// flight to land, short enough that UDP-blocked networks settle on relay without a long wait.
+    const RELAY_FALLBACK_DELAY_MS: u64 = 600;
+
+    /// The WebRTC floor: ICE candidate trickle, connectivity checks and DTLS need more than the
+    /// punch-tuned timeout even on fast links. Kept separate from the relay fallback delay so a
+    /// user lowering that knob does not also abort WebRTC setup early.
+    const WEBRTC_CONNECT_FLOOR_MS: u64 = 2500;
+
+    /// Happy-Eyeballs-style IPv4 head start: when both families are present, the IPv4 punch
+    /// begins at most this long after the first IPv6 candidate, so IPv6 is not preempted by a
+    /// faster IPv4 mapping.
+    const IPV4_AFTER_IPV6_DELAY_MS: u64 = 200;
 
     /// The delay as the user configured it, falling back to `RELAY_FALLBACK_DELAY_MS`. The
     /// settings field holds seconds, which is what a user reasons about; everything here is
@@ -1483,8 +1491,18 @@ impl Client {
             );
         }
         if let Some(udp_socket_nat) = udp_socket_nat {
+            // Happy Eyeballs: give IPv6 a head start when both families are present, so a
+            // faster IPv4 mapping does not preempt a viable IPv6 path.
+            let head_start = if udp_socket_v6.is_some() {
+                Duration::from_millis(Self::IPV4_AFTER_IPV6_DELAY_MS)
+            } else {
+                Duration::ZERO
+            };
             direct_futures.push(
                 async move {
+                    if !head_start.is_zero() {
+                        tokio::time::sleep(head_start).await;
+                    }
                     let (conn, kcp, typ) =
                         udp_nat_connect(udp_socket_nat, "UDP", connect_timeout).await?;
                     Ok((conn, kcp, typ, true))
@@ -1514,7 +1532,7 @@ impl Client {
                 // so a viable P2P path is not abandoned before it can complete; TCP/UDP keep the
                 // tighter timeout, so a working direct connection still wins immediately, and the
                 // relay fallback only waits the extra time when direct attempts all failed.
-                let webrtc_timeout = connect_timeout.max(Self::relay_fallback_delay_ms());
+                let webrtc_timeout = connect_timeout.max(Self::WEBRTC_CONNECT_FLOOR_MS);
                 async move {
                     raced.wait_connected(webrtc_timeout).await?;
                     // Resolve the pair here: a TURN win is relayed, not direct, and must be held
