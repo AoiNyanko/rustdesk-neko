@@ -32,7 +32,7 @@ use crate::{
     is_keyboard_mode_supported,
     kcp_stream::KcpStream,
     secure_tcp, secure_tcp_required,
-    stream_transport::{IpFamily, TransportKind},
+    stream_transport::{IpFamily, TransportCandidate, TransportKind},
     ui_interface::{get_builtin_option, resolve_avatar_url, use_texture_render},
     ui_session_interface::{InvokeUiSession, Session},
 };
@@ -1494,7 +1494,9 @@ impl Client {
         // Each attempt carries whether its path is direct (4th field). TCP/UDP/IPv6 punch are
         // always direct; WebRTC is direct only when ICE nominated a non-TURN pair.
         let mut direct_futures = Vec::new();
+        let mut candidates = Vec::new();
         if allow_tcp_punch {
+            candidates.push(TransportCandidate::for_route(TransportKind::Tcp, IpFamily::V4, true));
             let fut = connect_tcp_local(peer, Some(local_addr), connect_timeout);
             direct_futures.push(
                 async move {
@@ -1505,6 +1507,7 @@ impl Client {
             );
         }
         if let Some(udp_socket_nat) = udp_socket_nat {
+            candidates.push(TransportCandidate::for_route(TransportKind::KcpDirect, IpFamily::V4, true));
             // Happy Eyeballs: give IPv6 a head start when both families are present, so a
             // faster IPv4 mapping does not preempt a viable IPv6 path.
             let head_start = if udp_socket_v6.is_some() {
@@ -1525,6 +1528,7 @@ impl Client {
             );
         }
         if let Some(udp_socket_v6) = udp_socket_v6 {
+            candidates.push(TransportCandidate::for_route(TransportKind::KcpDirect, IpFamily::V6, true));
             direct_futures.push(
                 async move {
                     let (conn, kcp, typ, family) =
@@ -1556,6 +1560,11 @@ impl Client {
                 }
                 .boxed()
             });
+        if webrtc_fut.is_some() {
+            // The family is resolved after the race; V4 is only the pre-race placeholder.
+            candidates.push(TransportCandidate::for_route(TransportKind::WebRtc, IpFamily::V4, true));
+        }
+        log::debug!("racing {} direct candidate(s): {:?}", candidates.len(), candidates);
         // Prefer P2P: a direct result wins outright, a relayed WebRTC (TURN) is held for the
         // window so a direct punch can still land. Falls back to plain select_ok when only one
         // kind is present.
@@ -1703,6 +1712,12 @@ impl Client {
                 let _ = guard.into_inner();
             }
         }
+        let route = TransportCandidate::for_route(typ, family, direct);
+        log::info!(
+            "selected transport route {:?} from {} candidate(s)",
+            route,
+            candidates.len()
+        );
         log::debug!("{} punch secure_connection ok", punch_type);
         Ok((conn, direct, pk, kcp, typ, family))
     }
