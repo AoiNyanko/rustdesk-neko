@@ -643,6 +643,12 @@ impl Client {
     /// faster IPv4 mapping.
     const IPV4_AFTER_IPV6_DELAY_MS: u64 = 200;
 
+    /// The total budget for racing every direct candidate before handing over to the relay. The
+    /// individual per-leg timeouts (`connect_timeout`, the WebRTC floor) can exceed this on slow
+    /// NAT or aggressive ICE, so an outer cap keeps the whole punch round bounded. The plan's
+    /// locked constant is 8 s.
+    const TOTAL_ATTEMPT_WINDOW_MS: u64 = 8_000;
+
     /// The delay as the user configured it, falling back to `RELAY_FALLBACK_DELAY_MS`. The
     /// settings field holds seconds, which is what a user reasons about; everything here is
     /// milliseconds. Unparseable, zero or negative all mean "unset", so clearing the field
@@ -1545,20 +1551,28 @@ impl Client {
         // Prefer P2P: a direct result wins outright, a relayed WebRTC (TURN) is held for the
         // window so a direct punch can still land. Falls back to plain select_ok when only one
         // kind is present.
-        let direct_result = match (webrtc_fut, direct_futures.is_empty()) {
-            (Some(webrtc_fut), false) => {
-                race_transports_prefer_webrtc(
-                    webrtc_fut,
-                    direct_futures,
-                    Self::relay_fallback_delay_ms(),
-                    |r| r.3,
-                )
-                .await
-            }
-            (Some(webrtc_fut), true) => webrtc_fut.await,
-            (None, false) => select_ok(direct_futures).await.map(|c| c.0),
-            (None, true) => Err(anyhow!("No direct transport available")),
-        };
+        let direct_result = tokio::time::timeout(
+            Duration::from_millis(Self::TOTAL_ATTEMPT_WINDOW_MS),
+            async move {
+                match (webrtc_fut, direct_futures.is_empty()) {
+                    (Some(webrtc_fut), false) => {
+                        race_transports_prefer_webrtc(
+                            webrtc_fut,
+                            direct_futures,
+                            Self::relay_fallback_delay_ms(),
+                            |r| r.3,
+                        )
+                        .await
+                    }
+                    (Some(webrtc_fut), true) => webrtc_fut.await,
+                    (None, false) => select_ok(direct_futures).await.map(|c| c.0),
+                    (None, true) => Err(anyhow!("No direct transport available")),
+                }
+            },
+        )
+        .await
+        .map_err(|_| anyhow!("direct candidate race exceeded the total attempt window"))
+        .and_then(|r| r);
         let (mut conn, mut kcp, mut typ, mut direct) = match direct_result {
             Ok((conn, kcp, typ, direct)) => (Ok(conn), kcp, typ, direct),
             Err(e) => (Err(e), None, "", false),
