@@ -721,6 +721,448 @@ impl Capturer {
         }
     }
 
+}
+
+pub struct ScaledTexture {
+    texture: ComPtr<ID3D11Texture2D>,
+    width: usize,
+    height: usize,
+}
+
+impl ScaledTexture {
+    pub fn as_ptr(&self) -> *mut c_void {
+        self.texture.0 as *mut c_void
+    }
+
+    pub fn dimensions(&self) -> (usize, usize) {
+        (self.width, self.height)
+    }
+}
+
+/// Scales one D3D11 BGRA texture to the requested dimensions with the same
+/// device's video processor. The returned texture keeps its device alive and
+/// stays valid until the value is dropped.
+/// A reusable BGRA D3D11 video-processor pipeline. Streaming profiles scale
+/// every frame to the same size, so the processor, output texture and output
+/// view stay alive for the profile instead of being rebuilt per frame.
+pub struct TextureScaler {
+    device: ComPtr<ID3D11Device>,
+    context: ComPtr<ID3D11DeviceContext>,
+    video_device: ComPtr<ID3D11VideoDevice>,
+    video_context: ComPtr<ID3D11VideoContext>,
+    enumerator: ComPtr<ID3D11VideoProcessorEnumerator>,
+    processor: ComPtr<ID3D11VideoProcessor>,
+    output: ComPtr<ID3D11Texture2D>,
+    output_view: ComPtr<ID3D11VideoProcessorOutputView>,
+    input_width: u32,
+    input_height: u32,
+    output_width: usize,
+    output_height: usize,
+}
+
+impl TextureScaler {
+    /// Builds the pipeline for the first source texture and the requested output size.
+    pub fn new(source: *mut c_void, width: usize, height: usize) -> io::Result<Self> {
+        if width < 2 || height < 2 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "invalid texture scale request",
+            ));
+        }
+        let (device, context, video_device, video_context) = scale_device(source)?;
+        let desc = texture_desc(source)?;
+        let (enumerator, processor, output, output_view) = create_scale_pipeline(
+            &device,
+            &video_device,
+            &video_context,
+            desc.Width,
+            desc.Height,
+            width,
+            height,
+        )?;
+        Ok(Self {
+            device,
+            context,
+            video_device,
+            video_context,
+            enumerator,
+            processor,
+            output,
+            output_view,
+            input_width: desc.Width,
+            input_height: desc.Height,
+            output_width: width,
+            output_height: height,
+        })
+    }
+
+    /// Scales one source texture and returns the shared output texture pointer.
+    /// The pointer stays valid until the next call on this scaler or its drop.
+    pub fn scale(&mut self, source: *mut c_void) -> io::Result<*mut c_void> {
+        let desc = texture_desc(source)?;
+        let device = texture_device(source)?;
+        if device.0 != self.device.0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "texture belongs to a different D3D11 device",
+            ));
+        }
+        if desc.Width != self.input_width || desc.Height != self.input_height {
+            let (enumerator, processor, output, output_view) = create_scale_pipeline(
+                &self.device,
+                &self.video_device,
+                &self.video_context,
+                desc.Width,
+                desc.Height,
+                self.output_width,
+                self.output_height,
+            )?;
+            self.enumerator = enumerator;
+            self.processor = processor;
+            self.output = output;
+            self.output_view = output_view;
+            self.input_width = desc.Width;
+            self.input_height = desc.Height;
+        }
+        blit_scale(
+            &self.video_device,
+            &self.video_context,
+            &self.context,
+            &self.enumerator,
+            &self.processor,
+            &self.output_view,
+            source,
+        )?;
+        Ok(self.as_ptr())
+    }
+
+    pub fn as_ptr(&self) -> *mut c_void {
+        self.output.0 as *mut c_void
+    }
+
+    pub fn dimensions(&self) -> (usize, usize) {
+        (self.output_width, self.output_height)
+    }
+}
+
+fn texture_desc(source: *mut c_void) -> io::Result<D3D11_TEXTURE2D_DESC> {
+    if source.is_null() {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "null texture"));
+    }
+    unsafe {
+        let texture = source as *mut ID3D11Texture2D;
+        let mut desc: D3D11_TEXTURE2D_DESC = mem::zeroed();
+        (*texture).GetDesc(&mut desc);
+        if desc.Format != DXGI_FORMAT_B8G8R8A8_UNORM {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "texture scaling requires BGRA8 input",
+            ));
+        }
+        Ok(desc)
+    }
+}
+
+fn texture_device(source: *mut c_void) -> io::Result<ComPtr<ID3D11Device>> {
+    if source.is_null() {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "null texture"));
+    }
+    unsafe {
+        let texture = source as *mut ID3D11Texture2D;
+        let mut device: *mut ID3D11Device = ptr::null_mut();
+        (*texture).GetDevice(&mut device);
+        if device.is_null() {
+            return Err(io::Error::new(
+                io::ErrorKind::Other,
+                "texture has no D3D11 device",
+            ));
+        }
+        Ok(ComPtr(device))
+    }
+}
+
+fn scale_device(
+    source: *mut c_void,
+) -> io::Result<(
+    ComPtr<ID3D11Device>,
+    ComPtr<ID3D11DeviceContext>,
+    ComPtr<ID3D11VideoDevice>,
+    ComPtr<ID3D11VideoContext>,
+)> {
+    let device = texture_device(source)?;
+    unsafe {
+        let mut context: *mut ID3D11DeviceContext = ptr::null_mut();
+        (*device.0).GetImmediateContext(&mut context);
+        if context.is_null() {
+            return Err(io::Error::new(
+                io::ErrorKind::Other,
+                "texture has no immediate D3D11 context",
+            ));
+        }
+        let context = ComPtr(context);
+        let mut video_context: *mut ID3D11VideoContext = ptr::null_mut();
+        wrap_hresult((*context.0).QueryInterface(
+            &IID_ID3D11VideoContext,
+            &mut video_context as *mut *mut _ as *mut *mut _,
+        ))?;
+        let video_context = ComPtr(video_context);
+        let mut video_device: *mut ID3D11VideoDevice = ptr::null_mut();
+        wrap_hresult((*device.0).QueryInterface(
+            &IID_ID3D11VideoDevice,
+            &mut video_device as *mut *mut _ as *mut *mut _,
+        ))?;
+        Ok((device, context, ComPtr(video_device), video_context))
+    }
+}
+
+fn create_scale_pipeline(
+    device: &ComPtr<ID3D11Device>,
+    video_device: &ComPtr<ID3D11VideoDevice>,
+    video_context: &ComPtr<ID3D11VideoContext>,
+    input_width: u32,
+    input_height: u32,
+    output_width: usize,
+    output_height: usize,
+) -> io::Result<(
+    ComPtr<ID3D11VideoProcessorEnumerator>,
+    ComPtr<ID3D11VideoProcessor>,
+    ComPtr<ID3D11Texture2D>,
+    ComPtr<ID3D11VideoProcessorOutputView>,
+)> {
+    unsafe {
+        let content_desc = D3D11_VIDEO_PROCESSOR_CONTENT_DESC {
+            InputFrameFormat: D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE,
+            InputFrameRate: DXGI_RATIONAL {
+                Numerator: 60,
+                Denominator: 1,
+            },
+            InputWidth: input_width,
+            InputHeight: input_height,
+            OutputFrameRate: DXGI_RATIONAL {
+                Numerator: 60,
+                Denominator: 1,
+            },
+            OutputWidth: output_width as u32,
+            OutputHeight: output_height as u32,
+            Usage: D3D11_VIDEO_USAGE_PLAYBACK_NORMAL,
+        };
+        let mut enumerator: *mut ID3D11VideoProcessorEnumerator = ptr::null_mut();
+        wrap_hresult((*video_device.0).CreateVideoProcessorEnumerator(
+            &content_desc,
+            &mut enumerator,
+        ))?;
+        let enumerator = ComPtr(enumerator);
+        let mut processor: *mut ID3D11VideoProcessor = ptr::null_mut();
+        wrap_hresult((*video_device.0).CreateVideoProcessor(
+            enumerator.0,
+            0,
+            &mut processor,
+        ))?;
+        let processor = ComPtr(processor);
+        (*video_context.0).VideoProcessorSetStreamAutoProcessingMode(processor.0, 0, FALSE);
+        (*video_context.0).VideoProcessorSetStreamFrameFormat(
+            processor.0,
+            0,
+            D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE,
+        );
+        (*video_context.0).VideoProcessorSetStreamSourceRect(
+            processor.0,
+            0,
+            TRUE,
+            &RECT {
+                left: 0,
+                top: 0,
+                right: input_width as _,
+                bottom: input_height as _,
+            },
+        );
+        (*video_context.0).VideoProcessorSetStreamDestRect(
+            processor.0,
+            0,
+            TRUE,
+            &RECT {
+                left: 0,
+                top: 0,
+                right: output_width as _,
+                bottom: output_height as _,
+            },
+        );
+        let output_desc = D3D11_TEXTURE2D_DESC {
+            Width: output_width as u32,
+            Height: output_height as u32,
+            MipLevels: 1,
+            ArraySize: 1,
+            Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+            SampleDesc: DXGI_SAMPLE_DESC {
+                Count: 1,
+                Quality: 0,
+            },
+            Usage: D3D11_USAGE_DEFAULT,
+            BindFlags: D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE,
+            CPUAccessFlags: 0,
+            MiscFlags: D3D11_RESOURCE_MISC_SHARED,
+        };
+        let mut output: *mut ID3D11Texture2D = ptr::null_mut();
+        wrap_hresult((*device.0).CreateTexture2D(
+            &output_desc,
+            ptr::null(),
+            &mut output,
+        ))?;
+        let output = ComPtr(output);
+        let mut output_view_desc: D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC = mem::zeroed();
+        output_view_desc.ViewDimension = D3D11_VPOV_DIMENSION_TEXTURE2D;
+        output_view_desc.u.Texture2D_mut().MipSlice = 0;
+        let mut output_view: *mut ID3D11VideoProcessorOutputView = ptr::null_mut();
+        wrap_hresult((*video_device.0).CreateVideoProcessorOutputView(
+            output.0 as *mut ID3D11Resource,
+            enumerator.0,
+            &output_view_desc,
+            &mut output_view,
+        ))?;
+        Ok((enumerator, processor, output, ComPtr(output_view)))
+    }
+}
+
+fn blit_scale(
+    video_device: &ComPtr<ID3D11VideoDevice>,
+    video_context: &ComPtr<ID3D11VideoContext>,
+    context: &ComPtr<ID3D11DeviceContext>,
+    enumerator: &ComPtr<ID3D11VideoProcessorEnumerator>,
+    processor: &ComPtr<ID3D11VideoProcessor>,
+    output_view: &ComPtr<ID3D11VideoProcessorOutputView>,
+    source: *mut c_void,
+) -> io::Result<()> {
+    unsafe {
+        let texture = source as *mut ID3D11Texture2D;
+        let input_view_desc = D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC {
+            FourCC: 0,
+            ViewDimension: D3D11_VPIV_DIMENSION_TEXTURE2D,
+            Texture2D: D3D11_TEX2D_VPIV {
+                ArraySlice: 0,
+                MipSlice: 0,
+            },
+        };
+        let mut input_view: *mut ID3D11VideoProcessorInputView = ptr::null_mut();
+        wrap_hresult((*video_device.0).CreateVideoProcessorInputView(
+            texture as *mut ID3D11Resource,
+            enumerator.0,
+            &input_view_desc,
+            &mut input_view,
+        ))?;
+        let input_view = ComPtr(input_view);
+        let mut stream_data: D3D11_VIDEO_PROCESSOR_STREAM = mem::zeroed();
+        stream_data.Enable = TRUE;
+        stream_data.pInputSurface = input_view.0;
+        wrap_hresult((*video_context.0).VideoProcessorBlt(
+            processor.0,
+            output_view.0,
+            0,
+            1,
+            &stream_data,
+        ))?;
+        (*context.0).Flush();
+    }
+    Ok(())
+}
+
+/// Scales one D3D11 BGRA texture to the requested dimensions with the same
+/// device's video processor. The returned texture keeps its device alive and
+/// stays valid until the value is dropped.
+pub fn scale_texture(
+    source: *mut c_void,
+    width: usize,
+    height: usize,
+) -> io::Result<ScaledTexture> {
+    let mut scaler = TextureScaler::new(source, width, height)?;
+    scaler.scale(source)?;
+    Ok(ScaledTexture {
+        texture: scaler.output,
+        width,
+        height,
+    })
+}
+
+pub fn download_texture_bgra(
+    source: *mut c_void,
+    output: &mut Vec<u8>,
+) -> io::Result<(usize, usize)> {
+    if source.is_null() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "null texture",
+        ));
+    }
+    unsafe {
+        let texture = source as *mut ID3D11Texture2D;
+        let mut desc: D3D11_TEXTURE2D_DESC = mem::zeroed();
+        (*texture).GetDesc(&mut desc);
+        if desc.Format != DXGI_FORMAT_B8G8R8A8_UNORM {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "texture download requires BGRA8 input",
+            ));
+        }
+        let mut device: *mut ID3D11Device = ptr::null_mut();
+        (*texture).GetDevice(&mut device);
+        let device = ComPtr(device);
+        let mut context: *mut ID3D11DeviceContext = ptr::null_mut();
+        (*device.0).GetImmediateContext(&mut context);
+        if context.is_null() {
+            return Err(io::Error::new(
+                io::ErrorKind::Other,
+                "texture has no immediate D3D11 context",
+            ));
+        }
+        let context = ComPtr(context);
+        let staging_desc = D3D11_TEXTURE2D_DESC {
+            Width: desc.Width,
+            Height: desc.Height,
+            MipLevels: 1,
+            ArraySize: 1,
+            Format: desc.Format,
+            SampleDesc: DXGI_SAMPLE_DESC {
+                Count: 1,
+                Quality: 0,
+            },
+            Usage: D3D11_USAGE_STAGING,
+            BindFlags: 0,
+            CPUAccessFlags: D3D11_CPU_ACCESS_READ,
+            MiscFlags: 0,
+        };
+        let mut staging: *mut ID3D11Texture2D = ptr::null_mut();
+        wrap_hresult((*device.0).CreateTexture2D(
+            &staging_desc,
+            ptr::null(),
+            &mut staging,
+        ))?;
+        let staging = ComPtr(staging);
+        (*context.0).CopyResource(staging.0 as *mut _, texture as *mut _);
+        let mut mapped: D3D11_MAPPED_SUBRESOURCE = mem::zeroed();
+        wrap_hresult((*context.0).Map(
+            staging.0 as *mut _,
+            0,
+            D3D11_MAP_READ,
+            0,
+            &mut mapped,
+        ))?;
+        let width = desc.Width as usize;
+        let height = desc.Height as usize;
+        let row_bytes = width
+            .checked_mul(4)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::Other, "texture row overflow"))?;
+        output.resize(row_bytes.saturating_mul(height), 0);
+        let pitch = mapped.RowPitch as usize;
+        for row in 0..height {
+            let src = (mapped.pData as *const u8).add(row * pitch);
+            let dst = output.as_mut_ptr().add(row * row_bytes);
+            ptr::copy_nonoverlapping(src, dst, row_bytes);
+        }
+        (*context.0).Unmap(staging.0 as *mut _, 0);
+        Ok((width, height))
+    }
+}
+
+impl Capturer {
     fn release_frame(&mut self) -> io::Result<()> {
         if self.duplication.is_null() {
             return Ok(());
@@ -1054,4 +1496,88 @@ struct Rotate {
     video_processor_enum: ComPtr<ID3D11VideoProcessorEnumerator>,
     video_processor: ComPtr<ID3D11VideoProcessor>,
     texture: (ComPtr<ID3D11Texture2D>, bool),
+}
+
+#[cfg(test)]
+mod texture_scale_tests {
+    use super::*;
+    use winapi::um::d3dcommon::D3D_DRIVER_TYPE_HARDWARE;
+
+    #[test]
+    fn scales_bgra_texture_and_downloads_target() {
+        unsafe {
+            let mut raw_device: *mut ID3D11Device = ptr::null_mut();
+            let mut raw_context: *mut ID3D11DeviceContext = ptr::null_mut();
+            let result = D3D11CreateDevice(
+                ptr::null_mut(),
+                D3D_DRIVER_TYPE_HARDWARE,
+                ptr::null_mut(),
+                D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_VIDEO_SUPPORT,
+                ptr::null(),
+                0,
+                D3D11_SDK_VERSION,
+                &mut raw_device,
+                ptr::null_mut(),
+                &mut raw_context,
+            );
+            assert_eq!(result, 0, "D3D11 hardware device creation failed");
+            let device = ComPtr(raw_device);
+            let context = ComPtr(raw_context);
+            let texels = [32u8, 64, 128, 255].repeat(16 * 16);
+            let desc = D3D11_TEXTURE2D_DESC {
+                Width: 16,
+                Height: 16,
+                MipLevels: 1,
+                ArraySize: 1,
+                Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                SampleDesc: DXGI_SAMPLE_DESC {
+                    Count: 1,
+                    Quality: 0,
+                },
+                Usage: D3D11_USAGE_DEFAULT,
+                BindFlags: D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET,
+                CPUAccessFlags: 0,
+                MiscFlags: D3D11_RESOURCE_MISC_SHARED,
+            };
+            let data = D3D11_SUBRESOURCE_DATA {
+                pSysMem: texels.as_ptr() as _,
+                SysMemPitch: 16 * 4,
+                SysMemSlicePitch: 0,
+            };
+            let mut raw_source: *mut ID3D11Texture2D = ptr::null_mut();
+            assert_eq!(
+                (*device.0).CreateTexture2D(&desc, &data, &mut raw_source),
+                0
+            );
+            let source = ComPtr(raw_source);
+            let scaled = scale_texture(source.0 as *mut c_void, 8, 8)
+                .expect("D3D11 video processor scale");
+            assert_eq!(scaled.dimensions(), (8, 8));
+            let mut output = Vec::new();
+            let dimensions = download_texture_bgra(scaled.as_ptr(), &mut output)
+                .expect("download scaled texture");
+            assert_eq!(dimensions, (8, 8));
+            assert_eq!(output.len(), 8 * 8 * 4);
+            for pixel in output.chunks_exact(4) {
+                assert!((pixel[0] as i16 - 32).abs() <= 4);
+                assert!((pixel[1] as i16 - 64).abs() <= 4);
+                assert!((pixel[2] as i16 - 128).abs() <= 4);
+                assert_eq!(pixel[3], 255);
+            }
+            let mut scaler = TextureScaler::new(source.0 as *mut c_void, 8, 8)
+                .expect("create reusable D3D11 scaler");
+            for _ in 0..2 {
+                let pointer = scaler.scale(source.0 as *mut c_void).expect("reused scale");
+                assert_eq!(pointer, scaler.as_ptr());
+                let mut reused = Vec::new();
+                let dimensions =
+                    download_texture_bgra(pointer, &mut reused).expect("download reused texture");
+                assert_eq!(dimensions, (8, 8));
+                assert_eq!(reused.len(), 8 * 8 * 4);
+            }
+            assert_eq!(scaler.dimensions(), (8, 8));
+            drop(context);
+            drop(device);
+        }
+    }
 }

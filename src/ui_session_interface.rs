@@ -77,6 +77,7 @@ pub struct Session<T: InvokeUiSession> {
     pub reconnect_count: Arc<AtomicUsize>,
     pub last_audit_note: Arc<Mutex<String>>,
     pub audit_guid: Arc<Mutex<String>>,
+    pub(crate) last_stream_telemetry_sent: Arc<Mutex<HashMap<usize, std::time::Instant>>>,
     // Every cursor shape as the peer sent it, compressed, by the id the UI knows it by. The
     // peer sends a shape once, and a window asks for it whenever it has to draw it again.
     #[cfg(feature = "flutter")]
@@ -645,7 +646,12 @@ impl<T: InvokeUiSession> Session<T> {
         if k.eq("remote_dir") {
             v = lc.get_all_remote_dir(v);
         }
+        let stream_profile_changed = k.eq("stream-profile");
         lc.set_option(k, v);
+        drop(lc);
+        if stream_profile_changed {
+            self.send(Data::StreamProfileChanged);
+        }
     }
 
     #[inline]
@@ -1795,6 +1801,40 @@ impl<T: InvokeUiSession> Interface for Session<T> {
         if let Some(sender) = self.sender.read().unwrap().as_ref() {
             sender.send(data).ok();
         }
+    }
+
+    fn update_stream_frame_size(
+        &self,
+        display: usize,
+        wire_width: u32,
+        wire_height: u32,
+        rendered_width: u32,
+        rendered_height: u32,
+    ) {
+        let now = std::time::Instant::now();
+        let mut sent = self.last_stream_telemetry_sent.lock().unwrap();
+        if sent
+            .get(&display)
+            .map(|last| now.duration_since(*last) < std::time::Duration::from_secs(1))
+            .unwrap_or(false)
+        {
+            return;
+        }
+        sent.insert(display, now);
+        drop(sent);
+        let mut telemetry = StreamTelemetry::new();
+        telemetry.display = display as _;
+        telemetry.encoded_width = wire_width as _;
+        telemetry.encoded_height = wire_height as _;
+        telemetry.telemetry_bridge = true;
+        let mut misc = Misc::new();
+        misc.set_stream_telemetry(telemetry);
+        let mut msg = Message::new();
+        msg.set_misc(misc);
+        self.send(Data::Message(msg));
+        log::trace!(
+            "stream display {display}: wire {wire_width}x{wire_height}, rendered {rendered_width}x{rendered_height}"
+        );
     }
 
     fn msgbox(&self, msgtype: &str, title: &str, text: &str, link: &str) {

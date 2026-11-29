@@ -1,5 +1,5 @@
 use super::{GenericService, VideoFrameController, VideoSource};
-use base::message_proto::Message;
+use base::message_proto::{Message, VideoFrame};
 use hbb_common::{bail, ResultType};
 use scrap::{
     codec::{Encoder, EncoderCfg, BR_BALANCED, BR_BEST, BR_SPEED},
@@ -60,6 +60,11 @@ fn max_repeat_frames(codec: CodecFormat, quality: f32, backend: HardwareBackend)
     } else {
         low
     }
+}
+
+pub(super) fn annotate_video_frame(vf: &mut VideoFrame, width: usize, height: usize) {
+    vf.encoded_width = width as _;
+    vf.encoded_height = height as _;
 }
 
 #[derive(Debug)]
@@ -188,6 +193,29 @@ impl<'a> StaticRefresh<'a> {
         encoder: &mut Encoder,
         frame_controller: &mut VideoFrameController,
     ) -> ResultType<()> {
+        self.try_encode_without(
+            yuv,
+            spf,
+            quality,
+            now,
+            ms,
+            encoder,
+            frame_controller,
+            &HashSet::new(),
+        )
+    }
+
+    pub(super) fn try_encode_without(
+        &mut self,
+        yuv: &[u8],
+        spf: Duration,
+        quality: f32,
+        now: Instant,
+        ms: i64,
+        encoder: &mut Encoder,
+        frame_controller: &mut VideoFrameController,
+        excluded: &HashSet<i32>,
+    ) -> ResultType<()> {
         let spf = spf.max(Duration::from_secs(1) / MAX_REPEAT_FPS);
         self.repeat_output_limit = self.repeat_output_limit.max(max_repeat_frames(
             self.codec_format,
@@ -230,7 +258,7 @@ impl<'a> StaticRefresh<'a> {
         let frame = frame.or_else(|| self.has_texture.then_some(EncodeInput::Repeat));
         if let Some(frame) = frame {
             self.sp.snapshot(|sps| {
-                if sps.has_subscribes() {
+                if sps.has_subscribes_except(excluded) {
                     bail!("SWITCH");
                 }
                 Ok(())
@@ -276,6 +304,7 @@ impl<'a> StaticRefresh<'a> {
             self.repeat_output_counter += 1;
             self.repeat_failures = 0;
             vf.display = self.display_idx as _;
+            annotate_video_frame(&mut vf, self.width, self.height);
             let mut msg = Message::new();
             msg.set_video_frame(vf);
             self.recorder
@@ -283,7 +312,11 @@ impl<'a> StaticRefresh<'a> {
                 .unwrap()
                 .as_mut()
                 .map(|r| r.write_message(&msg, self.width, self.height));
-            let send_conn_ids = self.sp.send_video_frame(msg);
+            let send_conn_ids = if excluded.is_empty() {
+                self.sp.send_video_frame(msg)
+            } else {
+                self.sp.send_video_frame_without(msg, excluded)
+            };
             frame_controller.set_send(now, send_conn_ids);
             // Static refinement must not count as motion for adaptive bitrate.
         }

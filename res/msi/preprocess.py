@@ -532,6 +532,8 @@ if __name__ == "__main__":
 
     app_name = args.app_name
     dist_dir = Path(sys.argv[0]).parent.joinpath(args.dist_dir).resolve()
+    subprocess.run([sys.executable, str(Path(__file__).resolve().parents[1] /
+                    'packaging' / 'check_bundle.py'), str(dist_dir)], check=True)
 
     if not prepare_resources():
         sys.exit(-1)

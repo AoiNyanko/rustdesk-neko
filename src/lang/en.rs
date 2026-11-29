@@ -293,5 +293,6 @@ pub static ref T: std::collections::HashMap<&'static str, &'static str> =
         ("android-logs-folder-tip", "Choose Android → media to store log files."),
         ("install-directory-not-empty-tip", "The selected folder is not empty. Installation may delete existing data. Consider choosing a different folder."),
         ("username-login-disabled-oidc-unavailable", "Username and password login is disabled, and no OIDC login methods are available."),
+        ("gameviewer-vhid-risk-tip", "Use at your own risk. Uses a separately installed legacy GameViewer gvinput driver for relative mouse input. This experimental feature may cause stuck input or driver instability. Game and anti-cheat compatibility are unverified. RustDesk does not install or include GameViewer. Newer uuycinput drivers are not supported."),
     ].iter().cloned().collect();
 }

@@ -763,6 +763,7 @@ pub mod server {
                                     );
                                     break;
                                 }
+                                Ok(None) => break,
                                 Ok(Some(Data::DataPortableService(data))) => match data {
                                     Ping => {
                                         allow_err!(
@@ -781,7 +782,22 @@ pub mod server {
                                             break;
                                         }
                                     }
+                                    ResetGameMouse(conn) => {
+                                        if let Some(conn) = conn {
+                                            crate::input_service::clear_relative_mouse_active(conn);
+                                            crate::platform::windows::game_mouse::reset(conn);
+                                        } else {
+                                            crate::platform::windows::game_mouse::reset_all();
+                                        }
+                                    }
                                     Mouse((v, conn, username, argb, simulate, show_cursor)) => {
+                                        crate::platform::windows::game_mouse::set_enabled_override(false);
+                                        if let Ok(evt) = MouseEvent::parse_from_bytes(&v) {
+                                            crate::input_service::handle_mouse_(&evt, conn, username, argb, simulate, show_cursor);
+                                        }
+                                    }
+                                    GameMouse((v, conn, username, argb, simulate, show_cursor)) => {
+                                        crate::platform::windows::game_mouse::set_enabled_override(true);
                                         if let Ok(evt) = MouseEvent::parse_from_bytes(&v) {
                                             crate::input_service::handle_mouse_(&evt, conn, username, argb, simulate, show_cursor);
                                         }
@@ -818,6 +834,7 @@ pub mod server {
             }
         }
 
+        crate::platform::windows::game_mouse::reset_all();
         *EXIT.lock().unwrap() = true;
     }
 }
@@ -1486,6 +1503,11 @@ pub mod client {
     ) -> ResultType<()> {
         let mut v = vec![];
         evt.write_to_vec(&mut v)?;
+        if crate::platform::windows::game_mouse::enabled() {
+            return ipc_send(Data::DataPortableService(DataPortableService::GameMouse((
+                v, conn, username, argb, simulate, show_cursor,
+            ))));
+        }
         ipc_send(Data::DataPortableService(DataPortableService::Mouse((
             v,
             conn,
@@ -1553,6 +1575,29 @@ pub mod client {
             handle_mouse_(evt, conn, username, argb, simulate, show_cursor).ok();
         } else {
             crate::input_service::handle_mouse_(evt, conn, username, argb, simulate, show_cursor);
+        }
+    }
+
+    pub(crate) fn reset_game_mouse(conn: Option<i32>) {
+        reset_game_mouse_(conn, crate::platform::windows::game_mouse::enabled());
+    }
+
+    // The caller checked the previous opt-in value before updating Config.
+    pub(crate) fn reset_game_mouse_for_option_change() {
+        reset_game_mouse_(None, true);
+    }
+
+    fn reset_game_mouse_(conn: Option<i32>, forward: bool) {
+        if let Some(conn) = conn {
+            crate::input_service::clear_relative_mouse_active(conn);
+            crate::platform::windows::game_mouse::reset(conn);
+        } else {
+            crate::platform::windows::game_mouse::reset_all();
+        }
+        if forward && RUNNING.lock().unwrap().clone() {
+            if let Err(error) = ipc_send(Data::DataPortableService(DataPortableService::ResetGameMouse(conn))) {
+                hbb_common::throttled_log!(Duration::from_secs(60), warn, "Failed to forward GameViewer HID cleanup: {}", error);
+            }
         }
     }
 

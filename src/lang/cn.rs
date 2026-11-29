@@ -827,5 +827,7 @@ pub static ref T: std::collections::HashMap<&'static str, &'static str> =
         ("Request approval", "请求批准"),
         ("Forever", "永久"),
         ("username-login-disabled-oidc-unavailable", "用户名和密码登录已禁用，且没有可用的 OIDC 登录方式。"),
+        ("Prefer GameViewer VHID for game mouse", "游戏鼠标优先使用 GameViewer VHID"),
+        ("gameviewer-vhid-risk-tip", "使用风险由你自行承担。此实验性功能使用另行安装的旧版 GameViewer gvinput 驱动处理相对鼠标输入，可能出现输入卡住或驱动不稳定。游戏及反作弊兼容性尚未验证。RustDesk 不安装或包含 GameViewer，不支持新版 uuycinput 驱动。"),
     ].iter().cloned().collect();
 }

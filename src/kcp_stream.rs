@@ -5,6 +5,7 @@ use hbb_common::{
     config, log,
     tcp::{DynTcpStream, FramedStream},
     tokio::{self, net::UdpSocket, sync::mpsc, sync::oneshot},
+    udp_relay::{self, UdpRelaySocket, UdpRelayStats, UdpRelayStatsCounters},
     tokio_util, ResultType, Stream,
 };
 use kcp_sys::{
@@ -18,6 +19,7 @@ pub struct KcpStream {
     endpoint: KcpEndpoint,
     conn_id: ConnId,
     stop_sender: Option<oneshot::Sender<()>>,
+    udp_relay_stats: Option<Arc<UdpRelayStatsCounters>>,
 }
 
 const KCP_IO_ERR_LOG_INTERVAL: std::time::Duration = std::time::Duration::from_secs(5);
@@ -25,6 +27,26 @@ static KCP_SEND_ERR_LOG: hbb_common::log_throttle::LogThrottle =
     hbb_common::log_throttle::LogThrottle::new(KCP_IO_ERR_LOG_INTERVAL);
 static KCP_RECV_ERR_LOG: hbb_common::log_throttle::LogThrottle =
     hbb_common::log_throttle::LogThrottle::new(KCP_IO_ERR_LOG_INTERVAL);
+
+enum KcpRole {
+    Accept,
+    Connect,
+}
+
+enum KcpIo {
+    Direct(Arc<UdpSocket>),
+    Relay(UdpRelaySocket),
+}
+
+impl KcpIo {
+    fn local_addr(&self) -> SocketAddr {
+        match self {
+            Self::Direct(socket) => socket.local_addr().ok(),
+            Self::Relay(relay) => Some(relay.local_addr),
+        }
+        .unwrap_or(config::Config::get_any_listen_addr(true))
+    }
+}
 
 impl KcpStream {
     // Opt in to KCP's built-in congestion window (nc=0) instead of the pure turbo profile
@@ -42,6 +64,18 @@ impl KcpStream {
         }
     }
 
+    fn apply_relay_kcp_config(endpoint: &mut KcpEndpoint) {
+        endpoint.set_kcp_config_factory(Box::new(|conv| {
+            let mut config = kcp_sys::ffi_safe::KcpConfig::new_turbo(conv);
+            // KcpPacket prepends a 14-byte session header outside the KCP MTU.
+            config.mtu = Some(1200 - 14);
+            if crate::get_kcp_cc_enabled() {
+                config.nc = Some(0);
+            }
+            config
+        }));
+    }
+
     /// How long since a valid packet was last received from the peer, or `None` once the
     /// connection is gone. Answered by the KCP endpoint's own tasks, not by the session's read
     /// loop, so it stays meaningful while that loop is busy sending a large message; and the
@@ -56,6 +90,7 @@ impl KcpStream {
             local_addr.unwrap_or(config::Config::get_any_listen_addr(true)),
             None,
             0,
+            None,
         ))
     }
 
@@ -64,8 +99,75 @@ impl KcpStream {
         timeout: std::time::Duration,
         init_packet: Option<BytesMut>,
     ) -> ResultType<(Self, Stream)> {
+        Self::establish(
+            KcpRole::Accept,
+            KcpIo::Direct(udp_socket),
+            timeout,
+            init_packet,
+        )
+        .await
+    }
+
+    pub async fn accept_via_udp_relay(
+        relay_addr: SocketAddr,
+        uuid: &str,
+        key: &str,
+        attempt: u32,
+        timeout: std::time::Duration,
+    ) -> ResultType<(Self, Stream)> {
+        let relay = udp_relay::open_session(
+            relay_addr, uuid, key, attempt, false, timeout,
+        )
+        .await?;
+        Self::establish(KcpRole::Accept, KcpIo::Relay(relay), timeout, None).await
+    }
+
+    pub async fn connect_via_udp_relay(
+        relay_addr: SocketAddr,
+        uuid: &str,
+        key: &str,
+        attempt: u32,
+        timeout: std::time::Duration,
+    ) -> ResultType<(Self, Stream)> {
+        let relay = udp_relay::open_session(
+            relay_addr, uuid, key, attempt, true, timeout,
+        )
+        .await?;
+        Self::establish(KcpRole::Connect, KcpIo::Relay(relay), timeout, None).await
+    }
+
+    pub fn udp_relay_stats(&self) -> Option<UdpRelayStats> {
+        self.udp_relay_stats
+            .as_ref()
+            .map(|stats| stats.snapshot())
+    }
+
+    pub async fn connect(
+        udp_socket: Arc<UdpSocket>,
+        timeout: std::time::Duration,
+    ) -> ResultType<(Self, Stream)> {
+        Self::establish(
+            KcpRole::Connect,
+            KcpIo::Direct(udp_socket),
+            timeout,
+            None,
+        )
+        .await
+    }
+
+    async fn establish(
+        role: KcpRole,
+        io: KcpIo,
+        timeout: std::time::Duration,
+        init_packet: Option<BytesMut>,
+    ) -> ResultType<(Self, Stream)> {
+        let relay = matches!(&io, KcpIo::Relay(_));
         let mut endpoint = KcpEndpoint::new();
-        Self::apply_kcp_config(&mut endpoint);
+        if relay {
+            Self::apply_relay_kcp_config(&mut endpoint);
+        } else {
+            Self::apply_kcp_config(&mut endpoint);
+        }
         endpoint.run().await;
 
         let (input, output) = (
@@ -80,49 +182,30 @@ impl KcpStream {
                 input.send(packet.into()).await?;
             }
         }
-        Self::kcp_io(udp_socket.clone(), input, output, stop_receiver).await;
+        let local_addr = io.local_addr();
+        let udp_relay_stats = match io {
+            KcpIo::Direct(udp_socket) => {
+                Self::kcp_io(udp_socket, input, output, stop_receiver).await;
+                None
+            }
+            KcpIo::Relay(relay) => {
+                Some(Self::kcp_relay_io(relay, input, output, stop_receiver))
+            }
+        };
 
-        let conn_id = tokio::time::timeout(timeout, endpoint.accept()).await??;
+        let conn_id = match role {
+            KcpRole::Accept => tokio::time::timeout(timeout, endpoint.accept()).await??,
+            KcpRole::Connect => endpoint.connect(timeout, 0, 0, Bytes::new()).await?,
+        };
         if let Some(stream) = stream::KcpStream::new(&endpoint, conn_id) {
             Ok((
                 Self {
                     endpoint,
                     conn_id,
                     stop_sender: Some(stop_sender),
+                    udp_relay_stats,
                 },
-                Self::create_framed(stream, udp_socket.local_addr().ok()),
-            ))
-        } else {
-            Err(anyhow::anyhow!("Failed to create KcpStream"))
-        }
-    }
-
-    pub async fn connect(
-        udp_socket: Arc<UdpSocket>,
-        timeout: std::time::Duration,
-    ) -> ResultType<(Self, Stream)> {
-        let mut endpoint = KcpEndpoint::new();
-        Self::apply_kcp_config(&mut endpoint);
-        endpoint.run().await;
-
-        let (input, output) = (
-            endpoint.input_sender(),
-            endpoint
-                .output_receiver()
-                .ok_or_else(|| anyhow::anyhow!("Failed to get output receiver"))?,
-        );
-        let (stop_sender, stop_receiver) = oneshot::channel();
-        Self::kcp_io(udp_socket.clone(), input, output, stop_receiver).await;
-
-        let conn_id = endpoint.connect(timeout, 0, 0, Bytes::new()).await?;
-        if let Some(stream) = stream::KcpStream::new(&endpoint, conn_id) {
-            Ok((
-                Self {
-                    endpoint,
-                    conn_id,
-                    stop_sender: Some(stop_sender),
-                },
-                Self::create_framed(stream, udp_socket.local_addr().ok()),
+                Self::create_framed(stream, Some(local_addr)),
             ))
         } else {
             Err(anyhow::anyhow!("Failed to create KcpStream"))
@@ -182,6 +265,119 @@ impl KcpStream {
             }
         });
     }
+    fn kcp_relay_io(
+        relay: UdpRelaySocket,
+        input: mpsc::Sender<KcpPacket>,
+        mut output: mpsc::Receiver<KcpPacket>,
+        mut stop_receiver: oneshot::Receiver<()>,
+    ) -> Arc<UdpRelayStatsCounters> {
+        let stats = relay.stats.clone();
+        let task_stats = stats.clone();
+        let udp_relay::UdpRelaySocket {
+            socket,
+            channel,
+            attempt,
+            ..
+        } = relay;
+        tokio::spawn(async move {
+            use std::sync::atomic::Ordering;
+            use udp_relay::UdpRelayFrameKind;
+
+            let mut buf = vec![0u8; udp_relay::UDP_RELAY_HEADER_LEN + udp_relay::UDP_RELAY_MAX_BODY];
+            let mut sequence = 1u64;
+            loop {
+                tokio::select! {
+                    _ = &mut stop_receiver => {
+                        if let Ok(close) = udp_relay::encode(
+                            UdpRelayFrameKind::Close,
+                            channel,
+                            attempt,
+                            sequence,
+                            &[],
+                        ) {
+                            let _ = socket.send(&close).await;
+                        }
+                        break;
+                    }
+                    Some(data) = output.recv() => {
+                        let body_len = data.len();
+                        match udp_relay::encode(
+                            UdpRelayFrameKind::Data,
+                            channel,
+                            attempt,
+                            sequence,
+                            &data.inner(),
+                        ) {
+                            Ok(packet) => {
+                                sequence = sequence.saturating_add(1);
+                                match socket.send(&packet).await {
+                                    Ok(sent) => {
+                                        task_stats.sent_datagrams.fetch_add(1, Ordering::Relaxed);
+                                        task_stats.sent_bytes.fetch_add(sent as u64, Ordering::Relaxed);
+                                    }
+                                    Err(e) => {
+                                        task_stats.dropped_datagrams.fetch_add(1, Ordering::Relaxed);
+                                        if let Some(n) = KCP_SEND_ERR_LOG.due() {
+                                            log::debug!("relay KCP send error x{n} (treated as loss), last: {e}");
+                                        }
+                                    }
+                                }
+                            }
+                            Err(err) => {
+                                task_stats.dropped_datagrams.fetch_add(1, Ordering::Relaxed);
+                                log::warn!(
+                                    "relay KCP output packet of {body_len} bytes was rejected: {err}"
+                                );
+                            }
+                        }
+                    }
+                    result = socket.recv(&mut buf) => {
+                        match result {
+                            Ok(size) => match udp_relay::parse(&buf[..size]) {
+                                Ok(frame)
+                                    if frame.channel == channel
+                                        && frame.attempt == attempt
+                                        && matches!(
+                                            frame.kind,
+                                            UdpRelayFrameKind::Data | UdpRelayFrameKind::Close
+                                        ) =>
+                                {
+                                    let body = &buf[frame.body_offset..size];
+                                    if frame.kind == UdpRelayFrameKind::Data
+                                        && body.len() >= std::mem::size_of::<KcpPacketHeader>()
+                                    {
+                                        task_stats.received_datagrams.fetch_add(1, Ordering::Relaxed);
+                                        task_stats.received_bytes.fetch_add(body.len() as u64, Ordering::Relaxed);
+                                        input
+                                            .send(BytesMut::from(body).into())
+                                            .await
+                                            .ok();
+                                    }
+                                    if frame.kind == UdpRelayFrameKind::Close {
+                                        break;
+                                    }
+                                }
+                                _ => {
+                                    task_stats.dropped_datagrams.fetch_add(1, Ordering::Relaxed);
+                                }
+                            },
+                            Err(e) => {
+                                if let Some(n) = KCP_RECV_ERR_LOG.due() {
+                                    log::debug!("relay KCP recv error x{n} (treated as loss), last: {e}");
+                                }
+                                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                            }
+                        }
+                    }
+                    else => {
+                        log::debug!("KCP endpoint input closed");
+                        break;
+                    }
+                }
+            }
+        });
+        stats
+    }
 }
 
 impl Drop for KcpStream {
@@ -221,6 +417,122 @@ mod tests {
     // pumps, framed data both ways, then a graceful close. The endpoint guard stays
     // alive across the stream drop so the FIN can go out, and the peer's framed
     // stream must end (BrokenPipe from the kcp reader) instead of hanging.
+    #[tokio::test]
+    async fn test_kcp_stream_over_udp_relay_roundtrip() {
+        use hbb_common::udp_relay::{self, UdpRelayFrameKind};
+        use hbb_common::tokio::net::UdpSocket;
+        use std::{collections::HashMap, net::SocketAddr};
+
+        let relay = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let relay_addr = relay.local_addr().unwrap();
+        let relay_task = tokio::spawn(async move {
+            let mut pairs: HashMap<[u8; 16], (SocketAddr, Option<SocketAddr>)> =
+                HashMap::new();
+            let mut buf = [0u8; 2048];
+            loop {
+                let Ok((size, addr)) = relay.recv_from(&mut buf).await else {
+                    break;
+                };
+                let Ok(frame) = udp_relay::parse(&buf[..size]) else {
+                    continue;
+                };
+                match frame.kind {
+                    UdpRelayFrameKind::Offer => {
+                        let pair = pairs.entry(frame.channel).or_insert((addr, None));
+                        if pair.0 != addr {
+                            pair.1 = Some(addr);
+                        }
+                        if let Some(peer) = pair.1 {
+                            for recipient in [pair.0, peer] {
+                                if let Ok(accept) = udp_relay::encode(
+                                    UdpRelayFrameKind::Accept,
+                                    frame.channel,
+                                    frame.attempt,
+                                    0,
+                                    &[],
+                                ) {
+                                    let _ = relay.send_to(&accept, recipient).await;
+                                }
+                            }
+                        }
+                    }
+                    UdpRelayFrameKind::Data | UdpRelayFrameKind::Close => {
+                        if let Some((a, Some(b))) = pairs.get(&frame.channel) {
+                            let recipient = if *a == addr { *b } else { *a };
+                            if let Ok(packet) = udp_relay::encode(
+                                frame.kind,
+                                frame.channel,
+                                frame.attempt,
+                                frame.sequence,
+                                &buf[frame.body_offset..size],
+                            ) {
+                                let _ = relay.send_to(&packet, recipient).await;
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        });
+
+        let (accept_res, connect_res) = tokio::join!(
+            KcpStream::accept_via_udp_relay(
+                relay_addr,
+                "kcp-relay-test",
+                "key",
+                77,
+                Duration::from_secs(5),
+            ),
+            KcpStream::connect_via_udp_relay(
+                relay_addr,
+                "kcp-relay-test",
+                "key",
+                77,
+                Duration::from_secs(5),
+            )
+        );
+        let (accept_guard, mut accept_stream) = accept_res.expect("relay accept");
+        let (connect_guard, mut connect_stream) = connect_res.expect("relay connect");
+        assert!(connect_guard.udp_relay_stats().is_some());
+        assert!(accept_guard.udp_relay_stats().is_some());
+
+        let payload = vec![0x5a; 32 * 1024];
+        connect_stream
+            .send_bytes(Bytes::from(payload.clone()))
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert!(
+            connect_guard.udp_relay_stats().unwrap().sent_datagrams > 0,
+            "connect relay sent no datagrams: {:?}",
+            connect_guard.udp_relay_stats()
+        );
+        assert!(
+            accept_guard.udp_relay_stats().unwrap().received_datagrams > 0,
+            "accept relay received no datagrams: {:?}",
+            accept_guard.udp_relay_stats()
+        );
+        let received = match accept_stream.next_timeout(10_000).await {
+            Some(Ok(received)) => received,
+            other => panic!(
+                "relay read failed: {:?}; connect={:?} accept={:?}",
+                other,
+                connect_guard.udp_relay_stats(),
+                accept_guard.udp_relay_stats()
+            ),
+        };
+        assert_eq!(&received[..], &payload[..]);
+        accept_stream
+            .send_bytes(Bytes::from_static(b"relay-pong"))
+            .await
+            .unwrap();
+        let received = connect_stream.next_timeout(5000).await.unwrap().unwrap();
+        assert_eq!(&received[..], b"relay-pong");
+        drop(connect_guard);
+        drop(accept_guard);
+        relay_task.abort();
+    }
+
     #[tokio::test]
     async fn test_kcp_stream_loopback_roundtrip_and_close() {
         let ((_guard_a, mut stream_a), (_guard_b, mut stream_b)) = establish().await;

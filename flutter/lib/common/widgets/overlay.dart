@@ -573,12 +573,33 @@ class QualityMonitor extends StatelessWidget {
                 maxLines: 1)),
         Spacer(flex: 1),
         Expanded(
-            flex: 8,
+            flex: 12,
             child: AutoSizeText(value ?? '',
-                style: TextStyle(color: rightColor ?? Colors.white),
+                style: TextStyle(
+                  color: rightColor ?? Colors.white,
+                  fontFeatures: const [FontFeature.tabularFigures()],
+                ),
                 maxLines: 1)),
       ],
     );
+  }
+
+  Color? _lossColor(String? value) {
+    final loss = double.tryParse(value ?? '');
+    if (loss == null) return null;
+    if (loss >= 1.0) return Colors.redAccent;
+    if (loss >= 0.1) return Colors.amberAccent;
+    return null;
+  }
+
+  String _route(QualityMonitorData data) {
+    final transport = data.transport ?? '-';
+    final path = data.direct == 'true'
+        ? 'P2P'
+        : (data.direct == 'false' ? 'Relay' : '-');
+    final family =
+        data.ipv6 == 'true' ? 'IPv6' : (data.ipv6 == 'false' ? 'IPv4' : '-');
+    return '$transport · $path · $family';
   }
 
   @override
@@ -588,27 +609,69 @@ class QualityMonitor extends StatelessWidget {
           builder: (context, qualityMonitorModel, child) => qualityMonitorModel
                   .show
               ? Container(
-                  constraints: BoxConstraints(maxWidth: 200),
+                  constraints: const BoxConstraints(maxWidth: 280),
                   padding: const EdgeInsets.all(8),
-                  color: MyTheme.canvasColor.withAlpha(150),
+                  color: MyTheme.canvasColor.withAlpha(199),
                   child: Column(
                     crossAxisAlignment: CrossAxisAlignment.start,
                     children: [
+                      _row("Route", _route(qualityMonitorModel.data)),
+                      _row(
+                          "FPS",
+                          "${qualityMonitorModel.data.renderedFps ?? qualityMonitorModel.data.fps ?? '-'}"
+                              " / ${qualityMonitorModel.data.targetFps ?? '-'}"),
+                      _row("Frame", qualityMonitorModel.data.frameId ?? '-'),
+                      _row(
+                          "Size",
+                          "${qualityMonitorModel.data.desktopSize ?? '-'} → "
+                              "${qualityMonitorModel.data.encodedSize ?? '-'}"),
                       _row("Speed", qualityMonitorModel.data.speed ?? '-'),
-                      _row("FPS", qualityMonitorModel.data.fps ?? '-'),
-                      // let delay be 0 if fps is 0
+                      _row(
+                          "Bitrate",
+                          "${qualityMonitorModel.data.actualBitrate ?? '-'} / "
+                              "${qualityMonitorModel.data.targetBitrate ?? '-'} kb/s"),
+                      _row("RTT / Jitter",
+                          "${qualityMonitorModel.data.rtt ?? '-'} / ${qualityMonitorModel.data.jitter ?? '-'} ms"),
                       _row(
                           "Delay",
                           "${qualityMonitorModel.data.delay == null ? '-' : (qualityMonitorModel.data.fps ?? "").replaceAll(' ', '').replaceAll('0', '').isEmpty ? 0 : qualityMonitorModel.data.delay}ms",
                           rightColor: Colors.green),
-                      _row("Target Bitrate",
-                          "${qualityMonitorModel.data.targetBitrate ?? '-'}kb"),
+                      _row("Raw loss", qualityMonitorModel.data.loss,
+                          rightColor:
+                              _lossColor(qualityMonitorModel.data.loss)),
+                      _row("Repaired loss",
+                          qualityMonitorModel.data.repairedLoss,
+                          rightColor: _lossColor(
+                              qualityMonitorModel.data.repairedLoss)),
+                      _row("Application drop",
+                          qualityMonitorModel.data.applicationDrop,
+                          rightColor: _lossColor(
+                              qualityMonitorModel.data.applicationDrop)),
+                      _row("Queue",
+                          "${qualityMonitorModel.data.queueFrames ?? '-'} frame(s)"),
+                      if (qualityMonitorModel.data.udpRelaySentDatagrams !=
+                          null)
+                        _row(
+                            "UDP relay",
+                            "tx ${qualityMonitorModel.data.udpRelaySentDatagrams} / "
+                                "rx ${qualityMonitorModel.data.udpRelayReceivedDatagrams ?? '-'}"),
+                      if (qualityMonitorModel.data.udpRelaySentBytes != null)
+                        _row(
+                            "UDP bytes",
+                            "${qualityMonitorModel.data.udpRelaySentBytes} / "
+                                "${qualityMonitorModel.data.udpRelayReceivedBytes ?? '-'}"),
+                      if (qualityMonitorModel.data.udpRelayDroppedDatagrams !=
+                          null)
+                        _row("UDP dropped",
+                            qualityMonitorModel.data.udpRelayDroppedDatagrams),
                       _row(
                           "Codec", qualityMonitorModel.data.codecFormat ?? '-'),
                       _row("Chroma", qualityMonitorModel.data.chroma ?? '-'),
-                      if (qualityMonitorModel.webrtcTransport != null)
-                        _row("Transport",
-                            qualityMonitorModel.webrtcTransport!),
+                      _row("Quality", qualityMonitorModel.data.quality ?? '-'),
+                      _row(
+                          "Generation",
+                          "${qualityMonitorModel.data.generation ?? '-'} / "
+                              "epoch ${qualityMonitorModel.data.transportEpoch ?? '-'}"),
                     ],
                   ),
                 )

@@ -1969,19 +1969,16 @@ pub fn session_send_pointer(session_id: SessionID, msg: String) {
 ///
 /// **Mode Authority:**
 /// The Flutter InputModel is authoritative for relative mouse mode activation/deactivation.
-/// The server (via `input_service.rs`) only consumes forwarded delta movements and tracks
-/// relative movement processing state, but does NOT control mode activation/deactivation.
+/// The receiver consumes forwarded mouse events and the mode-end marker to track
+/// per-connection input state and release buttons when relative mode ends.
 ///
-/// **Deactivation Markers are Local-Only:**
-/// Deactivation markers (`relative_mouse_mode: "0"`) are NEVER forwarded to the server.
-/// They are handled entirely on the client side to reset local UI state (cursor visibility,
-/// pointer lock, etc.). The server does not rely on deactivation markers and should not
-/// expect to receive them.
+/// Deactivation resets local keyboard state and sends event type 6 so the receiver
+/// can release this connection's HID buttons immediately. Older receivers ignore it.
 ///
 /// **Contract (Flutter side MUST adhere to):**
 /// 1. `relative_mouse_mode` field is ONLY present on activation/deactivation marker messages,
 ///    NEVER on normal pointer events (move, button, scroll).
-/// 2. Deactivation marker: `{"relative_mouse_mode": "0"}` - local-only, never forwarded.
+/// 2. Deactivation marker: `{"relative_mouse_mode": "0"}` - forwarded as type 6.
 /// 3. Activation marker: `{"relative_mouse_mode": "1", "type": "move_relative", "x": "0", "y": "0"}`
 ///    - MUST use `type="move_relative"` with `x="0"` and `y="0"` (safe no-op).
 ///    - Any other combination is dropped to prevent accidental cursor movement.
@@ -1991,18 +1988,17 @@ pub fn session_send_pointer(session_id: SessionID, msg: String) {
 pub fn session_send_mouse(session_id: SessionID, msg: String) {
     if let Ok(m) = serde_json::from_str::<HashMap<String, String>>(&msg) {
         // Relative mouse mode marker validation (Flutter-only).
-        // This only validates and filters markers; the server tracks per-connection
-        // relative-movement processing state but not mode activation/deactivation.
+        // The receiver tracks per-connection relative mode for input cleanup.
         // See doc comment above for the message contract.
         if let Some(v) = m.get("relative_mouse_mode") {
             let active = matches!(v.as_str(), "1" | "Y" | "on");
 
-            // Disable marker: local-only, never forwarded to the server.
-            // The server does not track mode deactivation; it simply stops receiving
-            // relative move events when the client exits relative mouse mode.
             if !active {
                 #[cfg(not(any(target_os = "android", target_os = "ios")))]
                 crate::keyboard::set_relative_mouse_mode_state(false);
+                if let Some(session) = sessions::get_session_by_session_id(&session_id) {
+                    session.send_mouse(MOUSE_TYPE_RELATIVE_END, 0, 0, false, false, false, false);
+                }
                 return;
             }
 

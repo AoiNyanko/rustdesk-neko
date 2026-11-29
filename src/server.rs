@@ -74,6 +74,7 @@ mod connection;
 mod login_failure_check;
 pub(crate) mod port_forward_mux;
 pub mod display_service;
+pub mod stream_profile;
 #[cfg(windows)]
 pub mod portable_service;
 mod service;
@@ -374,6 +375,9 @@ pub async fn create_relay_connection(
     secure: bool,
     ipv4: bool,
     meta: ConnectionMeta,
+    udp: bool,
+    udp_attempt: u32,
+    quic_material: Option<crate::quic_stream::QuicServerMaterial>,
 ) {
     if let Err(err) = create_relay_connection_(
         server,
@@ -383,6 +387,9 @@ pub async fn create_relay_connection(
         secure,
         ipv4,
         meta,
+        udp,
+        udp_attempt,
+        quic_material,
     )
     .await
     {
@@ -403,17 +410,76 @@ async fn create_relay_connection_(
     secure: bool,
     ipv4: bool,
     meta: ConnectionMeta,
+    udp: bool,
+    udp_attempt: u32,
+    quic_material: Option<crate::quic_stream::QuicServerMaterial>,
 ) -> ResultType<()> {
     // The proxy's address family does not constrain the relay target.
     let relay_server = crate::check_port(relay_server, RELAY_PORT);
     let use_ws_proxy = Config::is_proxy() && is_ws_endpoint(&check_ws(&relay_server));
+    let licence_key = crate::get_key(true).await;
+    let relay_udp_addr = if udp {
+        if use_ws_proxy {
+            bail!("UDP relay cannot run through a WebSocket-only relay proxy");
+        }
+        Some(
+            hbb_common::udp_relay::resolve_relay_udp(
+                &relay_server,
+                RELAY_PORT as u16,
+                0,
+                ipv4,
+            )
+            .await?,
+        )
+    } else {
+        None
+    };
+    if let (Some(material), Some(relay_udp_addr)) = (quic_material, relay_udp_addr) {
+        match crate::quic_stream::accept_via_udp_relay(
+            material,
+            relay_udp_addr,
+            &uuid,
+            &licence_key,
+            udp_attempt,
+            std::time::Duration::from_millis(CONNECT_TIMEOUT as _),
+        )
+        .await
+        {
+            Ok(stream) => {
+                create_tcp_connection(server, stream, peer_addr, secure, meta).await?;
+                return Ok(());
+            }
+            Err(err) => {
+                log::warn!("QUIC relay accept failed, trying KCP/TCP: {err}");
+            }
+        }
+    }
+    if let Some(relay_udp_addr) = relay_udp_addr {
+        match crate::kcp_stream::KcpStream::accept_via_udp_relay(
+            relay_udp_addr,
+            &uuid,
+            &licence_key,
+            udp_attempt,
+            std::time::Duration::from_millis(CONNECT_TIMEOUT as _),
+        )
+        .await
+        {
+            Ok((kcp, stream)) => {
+                create_tcp_connection(server, stream, peer_addr, secure, meta).await?;
+                drop(kcp);
+                return Ok(());
+            }
+            Err(err) => {
+                log::warn!("KCP relay accept failed, trying TCP relay: {err}");
+            }
+        }
+    }
     let mut stream = socket_client::connect_tcp(
         socket_client::ipv4_to_ipv6(relay_server, ipv4 || use_ws_proxy),
         CONNECT_TIMEOUT,
     )
     .await?;
     let mut msg_out = RendezvousMessage::new();
-    let licence_key = crate::get_key(true).await;
     msg_out.set_request_relay(RequestRelay {
         licence_key,
         uuid,

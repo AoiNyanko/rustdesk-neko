@@ -91,6 +91,13 @@ impl<T: Subscriber + From<ConnInner>> ServiceInner<T> {
     fn has_subscribes(&self) -> bool {
         self.subscribes.len() > 0 || self.new_subscribes.len() > 0
     }
+
+    fn has_subscribes_except(&self, excluded: &HashSet<i32>) -> bool {
+        self.subscribes
+            .keys()
+            .chain(self.new_subscribes.keys())
+            .any(|id| !excluded.contains(id))
+    }
 }
 
 impl<T: Subscriber + From<ConnInner>> Service for ServiceTmpl<T> {
@@ -184,6 +191,20 @@ impl<T: Subscriber + From<ConnInner>> ServiceTmpl<T> {
     }
 
     #[inline]
+    pub fn has_new_subscribes(&self) -> bool {
+        self.0.read().unwrap().new_subscribes.len() > 0
+    }
+
+    pub fn new_subscriber_ids(&self) -> HashSet<i32> {
+        self.0
+            .read()
+            .unwrap()
+            .new_subscribes
+            .keys()
+            .copied()
+            .collect()
+    }
+
     pub fn has_subscribes(&self) -> bool {
         self.0.read().unwrap().has_subscribes()
     }
@@ -230,6 +251,36 @@ impl<T: Subscriber + From<ConnInner>> ServiceTmpl<T> {
 
     pub fn send_video_frame(&self, msg: Message) -> HashSet<i32> {
         self.send_video_frame_shared(Arc::new(msg))
+    }
+
+    pub fn subscriber_ids(&self) -> HashSet<i32> {
+        self.0.read().unwrap().subscribes.keys().copied().collect()
+    }
+
+    pub fn send_video_frame_without(&self, msg: Message, excluded: &HashSet<i32>) -> HashSet<i32> {
+        let msg = Arc::new(msg);
+        let mut conn_ids = HashSet::new();
+        let mut lock = self.0.write().unwrap();
+        for s in lock.subscribes.values_mut() {
+            if !excluded.contains(&s.id()) {
+                s.send(msg.clone());
+                conn_ids.insert(s.id());
+            }
+        }
+        conn_ids
+    }
+
+    pub fn send_video_frame_to(&self, msg: Message, conn_id: i32) -> bool {
+        if let Some(s) = self.0.write().unwrap().subscribes.get_mut(&conn_id) {
+            s.send(Arc::new(msg));
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn has_subscribes_except(&self, excluded: &HashSet<i32>) -> bool {
+        self.0.read().unwrap().has_subscribes_except(excluded)
     }
 
     pub fn send_video_frame_shared(&self, msg: Arc<Message>) -> HashSet<i32> {
@@ -346,8 +397,22 @@ impl<T: Subscriber + From<ConnInner>> ServiceSwap<T> {
     }
 
     #[inline]
+    pub fn has_new_subscribes(&self) -> bool {
+        (self.0).0.read().unwrap().new_subscribes.len() > 0
+    }
+
     pub fn has_subscribes(&self) -> bool {
         (self.0).0.read().unwrap().subscribes.len() > 0
+    }
+
+    pub fn has_subscribes_except(&self, excluded: &HashSet<i32>) -> bool {
+        (self.0)
+            .0
+            .read()
+            .unwrap()
+            .subscribes
+            .keys()
+            .any(|id| !excluded.contains(id))
     }
 }
 

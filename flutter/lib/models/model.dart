@@ -3897,6 +3897,30 @@ class QualityMonitorData {
   String? targetBitrate;
   String? codecFormat;
   String? chroma;
+  String? loss;
+  String? transport;
+  String? direct;
+  String? ipv6;
+  String? frameId;
+  String? desktopSize;
+  String? encodedSize;
+  String? targetFps;
+  String? encodedFps;
+  String? renderedFps;
+  String? actualBitrate;
+  String? rtt;
+  String? jitter;
+  String? queueFrames;
+  String? repairedLoss;
+  String? applicationDrop;
+  String? transportEpoch;
+  String? generation;
+  String? quality;
+  String? udpRelaySentDatagrams;
+  String? udpRelayReceivedDatagrams;
+  String? udpRelaySentBytes;
+  String? udpRelayReceivedBytes;
+  String? udpRelayDroppedDatagrams;
 }
 
 class QualityMonitorModel with ChangeNotifier {
@@ -3913,6 +3937,9 @@ class QualityMonitorModel with ChangeNotifier {
   // session tab to show it on (the desktop tab's tooltip already does), and
   // WebRTC is the one path that can be direct or TURN.
   String? get webrtcTransport {
+    if (_data.transport != null && _data.transport!.isNotEmpty) {
+      return _data.transport;
+    }
     if (!isWeb) return null;
     final ffiModel = parent.target?.ffiModel;
     if (ffiModel == null) return null;
@@ -3971,6 +3998,40 @@ class QualityMonitorModel with ChangeNotifier {
       if (evt.containsKey('chroma') && (evt['chroma'] as String).isNotEmpty) {
         _data.chroma = evt['chroma'];
       }
+      void updateText(String key, void Function(String) assign) {
+        final value = evt[key];
+        if (value is String && value.isNotEmpty) assign(value);
+      }
+
+      updateText('loss', (value) => _data.loss = value);
+      updateText('transport', (value) => _data.transport = value);
+      updateText('direct', (value) => _data.direct = value);
+      updateText('ipv6', (value) => _data.ipv6 = value);
+      updateText('frame_id', (value) => _data.frameId = value);
+      updateText('desktop_size', (value) => _data.desktopSize = value);
+      updateText('encoded_size', (value) => _data.encodedSize = value);
+      updateText('target_fps', (value) => _data.targetFps = value);
+      updateText('encoded_fps', (value) => _data.encodedFps = value);
+      updateText('rendered_fps', (value) => _data.renderedFps = value);
+      updateText('actual_bitrate_kbps', (value) => _data.actualBitrate = value);
+      updateText('rtt_ms', (value) => _data.rtt = value);
+      updateText('jitter_ms', (value) => _data.jitter = value);
+      updateText('queue_frames', (value) => _data.queueFrames = value);
+      updateText('repaired_loss', (value) => _data.repairedLoss = value);
+      updateText('application_drop', (value) => _data.applicationDrop = value);
+      updateText('transport_epoch', (value) => _data.transportEpoch = value);
+      updateText('generation', (value) => _data.generation = value);
+      updateText('quality', (value) => _data.quality = value);
+      updateText('udp_relay_sent_datagrams',
+          (value) => _data.udpRelaySentDatagrams = value);
+      updateText('udp_relay_received_datagrams',
+          (value) => _data.udpRelayReceivedDatagrams = value);
+      updateText(
+          'udp_relay_sent_bytes', (value) => _data.udpRelaySentBytes = value);
+      updateText('udp_relay_received_bytes',
+          (value) => _data.udpRelayReceivedBytes = value);
+      updateText('udp_relay_dropped_datagrams',
+          (value) => _data.udpRelayDroppedDatagrams = value);
       notifyListeners();
     } catch (e) {
       //

@@ -8,6 +8,7 @@ import 'package:flutter/services.dart';
 import 'package:flutter/widgets.dart';
 import 'package:flutter_hbb/main.dart';
 import 'package:flutter_hbb/utils/relative_mouse_accumulator.dart';
+import 'package:flutter_hbb/utils/windows_raw_mouse_input.dart';
 import 'package:get/get.dart';
 
 import '../common.dart';
@@ -41,6 +42,18 @@ class RelativeMouseModel {
   });
 
   final RelativeMouseAccumulator _accumulator = RelativeMouseAccumulator();
+
+  late final _windowsRawMouse = WindowsRawMouseInput(
+    onDelta: (dx, dy) async {
+      if (!enabled.value || _disposed) return false;
+      return _sendMouseMessageToSession({
+        'type': 'move_relative',
+        'x': '$dx',
+        'y': '$dy',
+      });
+    },
+    onCaptureLost: () => setRelativeMouseMode(false),
+  );
 
   // Native relative mouse mode support (macOS only)
   // Uses CGAssociateMouseAndMouseCursorPosition to lock cursor and NSEvent monitor for raw delta.
@@ -139,7 +152,8 @@ class RelativeMouseModel {
 
   // Whether native relative mouse mode is currently active for this model
   bool get _isNativeRelativeMouseModeActive =>
-      isMacOS && _activeNativeModel == this;
+      (isMacOS && _activeNativeModel == this) ||
+      (isWindows && _windowsRawMouse.isCapturing);
 
   // Pointer lock center in LOCAL widget coordinates (for delta calculation)
   Offset? _pointerLockCenterLocal;
@@ -333,6 +347,10 @@ class RelativeMouseModel {
   }
 
   void onWindowBlur() {
+    if (isWindows && _windowsRawMouse.isCapturing) {
+      setRelativeMouseMode(false);
+      return;
+    }
     if (!enabled.value) return;
 
     // Focus can change while the pointer is outside the window (e.g. taskbar activation).
@@ -380,6 +398,11 @@ class RelativeMouseModel {
   }
 
   bool setRelativeMouseMode(bool value) {
+    if (isWindows &&
+        value &&
+        (enabled.value || _windowsRawMouse.isCapturing || _disposed)) {
+      return !_disposed;
+    }
     // Web is not supported due to Pointer Lock API integration complexity with Flutter's input system
     if (isWeb) {
       return false;
@@ -421,6 +444,8 @@ class RelativeMouseModel {
               }
               // Note: _enableNativeRelativeMouseMode already handles its own cleanup on failure
             });
+          } else if (isWindows) {
+            _enableWindowsRawMouseInput(requestId);
           } else {
             // Windows/Linux: Use Flutter-based cursor recenter approach
             if (!getPointerInsideImage()) {
@@ -449,6 +474,10 @@ class RelativeMouseModel {
         return false;
       }
     } else {
+      if (isWindows) {
+        ++_enableRequestId;
+        _windowsRawMouse.disable();
+      }
       // Best-effort marker for Rust rdev grab loop (ESC behavior).
       // Bypass keyboardPerm check to ensure Rust state is always synced,
       // even if permission was revoked while relative mode was active.
@@ -476,6 +505,25 @@ class RelativeMouseModel {
     }
 
     return true;
+  }
+
+  Future<void> _enableWindowsRawMouseInput(int requestId) async {
+    final result = await _windowsRawMouse.enable();
+    if (_disposed || _enableRequestId != requestId) return;
+    if (result == WindowsRawMouseEnableResult.enabled) {
+      _completeEnableRelativeMouseMode();
+    } else if (result == WindowsRawMouseEnableResult.unavailable) {
+      // A runner without raw input retains the existing Windows pointer path.
+      if (!getPointerInsideImage()) _releaseCursorClip();
+      updatePointerLockCenter().then((_) => _recenterMouse()).then((_) {
+        if (_disposed || _enableRequestId != requestId) return;
+        _completeEnableRelativeMouseMode();
+      }).catchError((Object e) {
+        if (_disposed || _enableRequestId != requestId) return;
+        debugPrint('[RelMouse] Platform setup failed: $e');
+        _resetState();
+      });
+    }
   }
 
   /// Called when platform setup completes successfully to finalize enabling relative mouse mode.
@@ -721,6 +769,7 @@ class RelativeMouseModel {
   /// Recenter the cursor to the pointer lock center.
   /// Fire-and-forget safe: prevents overlapping calls and catches errors internally.
   Future<void> _recenterMouse() async {
+    if (isWindows && _windowsRawMouse.isCapturing) return;
     // Prevent overlapping recenter operations under high-frequency mouse moves.
     if (_recenterInProgress) return;
     _recenterInProgress = true;
@@ -766,6 +815,7 @@ class RelativeMouseModel {
 
   Future<void> updatePointerLockCenter({Offset? localCenter}) async {
     if (!isDesktop) return;
+    if (isWindows && _windowsRawMouse.isCapturing) return;
 
     // Null safety check for kWindowId.
     if (kWindowId == null) {
@@ -778,6 +828,7 @@ class RelativeMouseModel {
     try {
       final wc = WindowController.fromWindowId(kWindowId!);
       final frame = await wc.getFrame();
+      if (isWindows && _windowsRawMouse.isCapturing) return;
 
       if (frame.width <= 0 || frame.height <= 0) {
         if (enabled.value) {
@@ -893,6 +944,7 @@ class RelativeMouseModel {
   void _ensurePointerLockEngaged() {
     if (!enabled.value) return;
     if (!isDesktop) return;
+    if (isWindows && _windowsRawMouse.isCapturing) return;
 
     setPointerInsideImage(true);
 
@@ -1016,6 +1068,10 @@ class RelativeMouseModel {
   /// Core cleanup logic shared by [_disableWithCleanup] and [dispose].
   /// Sends disable message to Rust, releases platform resources, and resets state.
   void _performCleanupCore() {
+    if (isWindows) {
+      ++_enableRequestId;
+      _windowsRawMouse.disable();
+    }
     // Best-effort marker for Rust rdev grab loop (ESC behavior).
     // Bypass keyboardPerm check to ensure Rust state is always synced.
     _sendMouseMessageToSession(

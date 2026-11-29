@@ -725,6 +725,9 @@ impl RendezvousMediator {
             Default::default(),
             String::new(),
             meta,
+            rr.udp && rr.udp_initiator,
+            rr.udp_attempt,
+            rr.quic,
         )
         .await
     }
@@ -740,6 +743,9 @@ impl RendezvousMediator {
         socket_addr_v6: bytes::Bytes,
         webrtc_sdp_answer: String,
         meta: ConnectionMeta,
+        udp: bool,
+        udp_attempt: u32,
+        quic: bool,
     ) -> ResultType<()> {
         let peer_addr = AddrMangle::decode(&socket_addr);
         log::info!(
@@ -766,12 +772,55 @@ impl RendezvousMediator {
             }
         }
 
+        let (udp, udp_port) = if udp {
+            match hbb_common::udp_relay::resolve_relay_udp(
+                &relay_server,
+                config::RELAY_PORT as u16,
+                0,
+                is_ipv4(&self.addr),
+            )
+            .await
+            {
+                Ok(addr) => (true, addr.port() as i32),
+                Err(err) => {
+                    log::warn!(
+                        "UDP relay address for {} is unavailable, falling back to TCP: {}",
+                        relay_server,
+                        err
+                    );
+                    (false, 0)
+                }
+            }
+        } else {
+            (false, 0)
+        };
+        let quic_material = if udp && quic {
+            match crate::quic_stream::server_material() {
+                Ok(material) => Some(material),
+                Err(err) => {
+                    log::warn!("QUIC relay server certificate setup failed: {err}");
+                    None
+                }
+            }
+        } else {
+            None
+        };
+        let quic_fingerprint = quic_material
+            .as_ref()
+            .map(|material| material.fingerprint().to_owned())
+            .unwrap_or_default();
+        let quic = quic_material.is_some();
         let mut msg_out = Message::new();
         let mut rr = RelayResponse {
             socket_addr: socket_addr.into(),
             version: crate::VERSION.to_owned(),
             socket_addr_v6,
             webrtc_sdp_answer,
+            udp,
+            udp_attempt,
+            udp_port,
+            quic,
+            quic_fingerprint,
             ..Default::default()
         };
         if initiate {
@@ -789,6 +838,9 @@ impl RendezvousMediator {
             secure,
             is_ipv4(&self.addr),
             meta,
+            udp,
+            udp_attempt,
+            quic_material,
         )
         .await;
         Ok(())
@@ -848,6 +900,9 @@ impl RendezvousMediator {
             socket_addr_v6,
             String::new(),
             meta,
+            false,
+            0,
+            false,
         )
         .await
     }
@@ -1173,6 +1228,9 @@ impl RendezvousMediator {
                     socket_addr_v6.clone(),
                     webrtc_sdp_answer.clone(),
                     meta,
+                    false,
+                    0,
+                    false,
                 )
                 .await;
         }

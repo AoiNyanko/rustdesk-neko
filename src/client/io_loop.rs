@@ -71,6 +71,46 @@ use std::{
     },
 };
 
+/// The stream profile chosen on the settings page is a user default; a per-session
+/// value, when present, wins. Reading only the session value made the settings
+/// card a no-op for new sessions.
+fn stream_profile_option(handler: &Session<impl InvokeUiSession>) -> String {
+    let session = handler.get_option("stream-profile".to_owned());
+    if session.is_empty() {
+        hbb_common::config::UserDefaultConfig::load().get("stream-profile")
+    } else {
+        session
+    }
+}
+
+fn current_stream_mode(handler: &Session<impl InvokeUiSession>) -> stream_config::Mode {
+    match stream_profile_option(handler).as_str() {
+        "fixed" | "1080p" | "720p" | "1440p" | "2160p" => stream_config::Mode::FIXED,
+        "auto" => stream_config::Mode::AUTO,
+        _ => stream_config::Mode::NATIVE,
+    }
+}
+
+fn current_stream_fps(handler: &Session<impl InvokeUiSession>) -> u32 {
+    let fps = *handler.lc.read().unwrap().custom_fps.lock().unwrap();
+    fps.unwrap_or(30).clamp(1, 240) as u32
+}
+
+fn stream_profile_size(handler: &Session<impl InvokeUiSession>, display: usize) -> Option<(i32, i32)> {
+    match stream_profile_option(handler).as_str() {
+        "720p" => Some((1280, 720)),
+        "1080p" => Some((1920, 1080)),
+        "1440p" => Some((2560, 1440)),
+        "2160p" => Some((3840, 2160)),
+        "fixed" => handler
+            .lc
+            .read()
+            .unwrap()
+            .get_custom_resolution(display as _),
+        _ => None,
+    }
+}
+
 pub struct Remote<T: InvokeUiSession> {
     handler: Session<T>,
     audio_sender: MediaSender,
@@ -104,6 +144,8 @@ pub struct Remote<T: InvokeUiSession> {
     sent_close_reason: bool,
     cursor_dedupe: CursorDedupe,
     trusted_device: crate::trusted_devices::client::Session,
+    stream_capabilities: Option<StreamCapabilities>,
+    profile_dirty: bool,
 }
 
 #[derive(Default)]
@@ -158,6 +200,8 @@ impl<T: InvokeUiSession> Remote<T> {
             sent_close_reason: false,
             cursor_dedupe: Default::default(),
             trusted_device: Default::default(),
+            stream_capabilities: None,
+            profile_dirty: false,
         }
     }
 
@@ -290,6 +334,39 @@ impl<T: InvokeUiSession> Remote<T> {
                 let mut last_rx_progress = peer.rx_progress();
                 let mut peer_gone = false;
 
+                // Experimental unreliable media datagrams. The controller opts in, then tells
+                // the host; keyframes and control messages stay on the reliable stream.
+                let mut media_datagrams = peer.take_media_datagrams();
+                let media_stats_handle = media_datagrams
+                    .as_ref()
+                    .map(|media| media.stats_handle());
+                if media_datagrams.is_some() && crate::stream_transport::datagram_media_enabled() {
+                    let max_datagram = media_datagrams
+                        .as_ref()
+                        .map(|media| media.max_datagram_size())
+                        .unwrap_or_default();
+                    let mut datagram_media = DatagramMedia::new();
+                    datagram_media.enabled = true;
+                    datagram_media.fec = crate::stream_transport::media_fec_enabled();
+                    datagram_media.max_datagram = max_datagram as u32;
+                    let mut misc = Misc::new();
+                    misc.set_datagram_media(datagram_media);
+                    let mut msg = Message::new();
+                    msg.set_misc(misc);
+                    allow_err!(peer.send(&msg).await);
+                } else {
+                    media_datagrams = None;
+                }
+                let mut media_reassembler = crate::stream_transport::MediaReassembler::default();
+                let mut media_transport_sampler = media_stats_handle.map(|stats| {
+                    crate::stream_transport::TransportStatsSampler::new(
+                        stats,
+                        crate::stream_transport::next_transport_epoch(),
+                    )
+                });
+                let mut media_loss_sampler =
+                    crate::stream_transport::MediaLossSampler::default();
+
                 loop {
                     tokio::select! {
                         res = peer.next() => {
@@ -322,7 +399,36 @@ impl<T: InvokeUiSession> Remote<T> {
                                 break;
                             }
                         }
-                        d = self.receiver.recv() => {
+                        datagram = async {
+                            match media_datagrams.as_mut() {
+                                Some(media) => media.recv().await,
+                                None => std::future::pending().await,
+                            }
+                        } => {
+                            let Some(datagram) = datagram else {
+                                log::warn!("media datagram channel closed");
+                                media_datagrams = None;
+                                continue;
+                            };
+                            if let Ok(packet) =
+                                crate::stream_transport::MediaPacket::decode(&datagram)
+                            {
+                                if let Some(frame) = media_reassembler
+                                    .push(packet, std::time::Instant::now())
+                                {
+                                    last_recv_time = Instant::now();
+                                    if !received {
+                                        received = true;
+                                        self.handler.update_received(true);
+                                    }
+                                    self.data_count
+                                        .fetch_add(frame.frame.len(), Ordering::Relaxed);
+                                    if !self.handle_msg_from_peer(&frame.frame, &mut peer).await {
+                                        break;
+                                    }
+                                }
+                            }
+                        }                        d = self.receiver.recv() => {
                             if let Some(d) = d {
                                 if !self.handle_msg_from_ui(d, &mut peer).await {
                                     break;
@@ -386,6 +492,10 @@ impl<T: InvokeUiSession> Remote<T> {
                                 self.handler.msgbox("error", "Connection Error", "Timeout", "");
                                 break;
                             }
+                            if self.profile_dirty {
+                                self.request_stream_profiles(&mut peer).await;
+                                self.profile_dirty = false;
+                            }
                             let elapsed = fps_instant.elapsed().as_millis();
                             if elapsed < 1000 {
                                 continue;
@@ -403,6 +513,22 @@ impl<T: InvokeUiSession> Remote<T> {
                                 *v.frame_count.write().unwrap() = 0;
                             });
                             self.fps_control(direct, fps.clone(), &mut peer).await;
+                            let transport_sample = media_transport_sampler
+                                .as_mut()
+                                .map(|sampler| sampler.sample());
+                            let (repaired_loss_ppm, application_drop_ppm) =
+                                media_loss_sampler.sample(media_reassembler.stats());
+                            self.send_stream_sample(
+                                &mut peer,
+                                &fps,
+                                elapsed,
+                                direct,
+                                &stream_type,
+                                transport_sample,
+                                repaired_loss_ppm,
+                                application_drop_ppm,
+                            )
+                            .await;
                             let chroma = self.chroma.read().unwrap().clone();
                             let chroma = match chroma {
                                 Some(Chroma::I444) => "4:4:4",
@@ -415,11 +541,35 @@ impl<T: InvokeUiSession> Remote<T> {
                             } else {
                                 Some(self.video_format.clone())
                             };
+                            let max_queued_frames = self
+                                .video_threads
+                                .values()
+                                .map(|thread| thread.video_queue.read().unwrap().len() as u32)
+                                .max()
+                                .unwrap_or(0);
+                            let rendered_fps = fps.values().copied().max().unwrap_or(0).max(0) as u32;
+                            let relay_stats = kcp
+                                .as_ref()
+                                .and_then(|stream| stream.udp_relay_stats());
                             self.handler.update_quality_status(QualityStatus {
                                 speed: Some(speed),
                                 fps,
                                 chroma,
                                 codec_format,
+                                transport: Some(stream_type.to_owned()),
+                                direct: Some(direct),
+                                ipv6: Some(stream_type.contains("IPv6")),
+                                rendered_fps: Some(rendered_fps),
+                                queue_frames: Some(max_queued_frames),
+                                udp_relay_sent_datagrams: relay_stats
+                                    .map(|stats| stats.sent_datagrams),
+                                udp_relay_received_datagrams: relay_stats
+                                    .map(|stats| stats.received_datagrams),
+                                udp_relay_sent_bytes: relay_stats.map(|stats| stats.sent_bytes),
+                                udp_relay_received_bytes: relay_stats
+                                    .map(|stats| stats.received_bytes),
+                                udp_relay_dropped_datagrams: relay_stats
+                                    .map(|stats| stats.dropped_datagrams),
                                 ..Default::default()
                             });
                         }
@@ -1371,6 +1521,9 @@ impl<T: InvokeUiSession> Remote<T> {
                     }
                 }
             },
+            Data::StreamProfileChanged => {
+                self.profile_dirty = true;
+            }
             Data::TakeScreenshot((display, sid)) => {
                 let mut msg = Message::new();
                 msg.set_screenshot_request(ScreenshotRequest {
@@ -1656,6 +1809,60 @@ impl<T: InvokeUiSession> Remote<T> {
         }
     }
 
+    async fn send_stream_sample(
+        &self,
+        peer: &mut Stream,
+        fps: &HashMap<usize, i32>,
+        elapsed_ms: u128,
+        direct: bool,
+        stream_type: &str,
+        transport: Option<crate::stream_transport::TransportStats>,
+        repaired_loss_ppm: u32,
+        application_drop_ppm: u32,
+    ) {
+        let display_fps = fps
+            .iter()
+            .max_by_key(|(_, fps)| **fps)
+            .map(|(display, fps)| (*display, (*fps).max(0) as u32));
+        let (display, decoded_fps) = display_fps.unwrap_or_default();
+        let max_queued_frames = self
+            .video_threads
+            .values()
+            .map(|thread| thread.video_queue.read().unwrap().len())
+            .max()
+            .unwrap_or_default() as u32;
+        let received_frames = fps
+            .values()
+            .copied()
+            .map(|fps| (fps.max(0) as u128 * elapsed_ms / 1000) as u32)
+            .sum();
+        let mut sample = TestDelay::new();
+        sample.from_client = true;
+        sample.time = get_time();
+        sample.received_frames = received_frames;
+        sample.max_queued_frames = max_queued_frames;
+        sample.decoded_fps_x100 = decoded_fps.saturating_mul(100);
+        sample.display = display as i32;
+        sample.direct = direct;
+        sample.ipv6 = stream_type.contains("IPv6");
+        sample.profile_source = if self.handler.is_view_camera() {
+            "camera".to_owned()
+        } else {
+            "monitor".to_owned()
+        };
+        if let Some(transport) = transport {
+            sample.rtt_ms = transport.rtt_ms;
+            sample.jitter_ms = transport.jitter_ms;
+            sample.raw_loss_ppm = transport.raw_loss_ppm;
+            sample.transport_epoch = transport.transport_epoch;
+        }
+        sample.repaired_loss_ppm = repaired_loss_ppm;
+        sample.application_drop_ppm = application_drop_ppm;
+        let mut msg = Message::new();
+        msg.set_test_delay(sample);
+        allow_err!(peer.send(&msg).await);
+    }
+
     fn check_view_camera_support(&self, peer_version: &str, peer_platform: &str) -> bool {
         if self.peer_info.support_view_camera {
             return true;
@@ -1770,6 +1977,7 @@ impl<T: InvokeUiSession> Remote<T> {
                             }
                         }
                         self.handler.handle_peer_info(pi);
+                        self.request_stream_profiles(peer).await;
                         #[cfg(all(target_os = "windows", not(feature = "flutter")))]
                         self.check_clipboard_file_context();
                         if self.handler.is_default() {
@@ -2331,6 +2539,7 @@ impl<T: InvokeUiSession> Remote<T> {
                     }
                     Some(misc::Union::SwitchDisplay(s)) => {
                         self.handler.handle_peer_switch_display(&s);
+                        self.profile_dirty = true;
                         if let Some(thread) = self.video_threads.get_mut(&(s.display as usize)) {
                             thread.video_sender.send(MediaData::Reset).ok();
                         }
@@ -2474,6 +2683,68 @@ impl<T: InvokeUiSession> Remote<T> {
                     Some(misc::Union::FollowCurrentDisplay(d_idx)) => {
                         self.handler.set_current_display(d_idx);
                     }
+                    Some(misc::Union::StreamConfig(config)) => {
+                        log::info!("remote accepted stream config: display={} size={}x{}", config.display, config.width, config.height);
+                    }
+                    Some(misc::Union::StreamTelemetry(status)) => {
+                        self.handler.update_quality_status(QualityStatus {
+                            fps: if status.rendered_fps_x100 > 0 {
+                                HashMap::from([(
+                                    status.display as usize,
+                                    status.rendered_fps_x100 as i32 / 100,
+                                )])
+                            } else {
+                                HashMap::new()
+                            },
+                            target_bitrate: (status.target_bitrate_kbps > 0)
+                                .then_some(status.target_bitrate_kbps as i32)
+                                .or_else(|| {
+                                    (status.bitrate_kbps > 0).then_some(status.bitrate_kbps as i32)
+                                }),
+                            delay: (status.rtt_ms > 0).then_some(status.rtt_ms as i32),
+                            loss: (status.raw_loss_ppm > 0)
+                                .then_some(status.raw_loss_ppm as f64 / 10_000.0),
+                            transport: (!status.transport.is_empty() && status.transport != "server")
+                                .then(|| status.transport.clone()),
+                            direct: (!status.telemetry_bridge).then_some(status.direct),
+                            ipv6: (!status.telemetry_bridge).then_some(status.ipv6),
+                            frame_id: (status.frame_id > 0).then_some(status.frame_id),
+                            desktop_size: (status.desktop_width > 0 && status.desktop_height > 0)
+                                .then_some((status.desktop_width, status.desktop_height)),
+                            encoded_size: (status.encoded_width > 0 && status.encoded_height > 0)
+                                .then_some((status.encoded_width, status.encoded_height)),
+                            target_fps: (status.target_fps_x100 > 0)
+                                .then_some(status.target_fps_x100 / 100),
+                            encoded_fps: (status.encoder_fps_x100 > 0)
+                                .then_some(status.encoder_fps_x100 / 100),
+                            rendered_fps: (status.rendered_fps_x100 > 0)
+                                .then_some(status.rendered_fps_x100 / 100),
+                            actual_bitrate_kbps: (status.bitrate_kbps > 0)
+                                .then_some(status.bitrate_kbps),
+                            rtt_ms: (status.rtt_ms > 0).then_some(status.rtt_ms),
+                            jitter_ms: (status.jitter_ms > 0).then_some(status.jitter_ms),
+                            queue_frames: (status.queue_frames > 0).then_some(status.queue_frames),
+                            repaired_loss_ppm: (status.repaired_loss_ppm > 0)
+                                .then_some(status.repaired_loss_ppm),
+                            application_drop_ppm: (status.application_drop_ppm > 0)
+                                .then_some(status.application_drop_ppm),
+                            transport_epoch: (status.transport_epoch > 0)
+                                .then_some(status.transport_epoch),
+                            generation: (status.generation >= 0).then_some(status.generation),
+                            codec_format: match status.codec.as_str() {
+                                "vp8" => Some(CodecFormat::VP8),
+                                "vp9" => Some(CodecFormat::VP9),
+                                "av1" => Some(CodecFormat::AV1),
+                                "h264" => Some(CodecFormat::H264),
+                                "h265" => Some(CodecFormat::H265),
+                                _ => None,
+                            },
+                            chroma: (!status.chroma.is_empty()).then(|| status.chroma.clone()),
+                            quality_ratio_x1000: (status.quality_ratio_x1000 > 0)
+                                .then_some(status.quality_ratio_x1000),
+                            ..Default::default()
+                        });
+                    }
                     _ => {}
                 },
                 Some(message::Union::TestDelay(t)) => {
@@ -2598,6 +2869,7 @@ impl<T: InvokeUiSession> Remote<T> {
         // Check features field for terminal support
         if let Some(features) = pi.features.as_ref() {
             self.peer_info.support_terminal = features.terminal;
+            self.stream_capabilities = features.stream_capabilities.clone().into_option();
         }
 
         if let Ok(platform_additions) =
@@ -2619,6 +2891,44 @@ impl<T: InvokeUiSession> Remote<T> {
                 .map(|v| v.as_bool())
                 .flatten()
                 .unwrap_or(false);
+        }
+    }
+
+    async fn request_stream_profiles(&mut self, peer: &mut Stream) {
+        let Some(capabilities) = self.stream_capabilities.as_ref() else {
+            return;
+        };
+        if !capabilities.independent_profiles {
+            return;
+        }
+        let (displays, current_display) = {
+            let lc = self.handler.lc.read().unwrap();
+            let Some(pi) = lc.peer_info.as_ref() else {
+                return;
+            };
+            (pi.displays.len(), pi.current_display.max(0) as usize)
+        };
+        if displays == 0 || self.handler.is_view_camera() {
+            return;
+        }
+        let mode = current_stream_mode(&self.handler);
+        for display in 0..displays {
+            let resolution = self.handler.lc.read().unwrap().get_custom_resolution(display as _);
+            let profile_size = stream_profile_size(&self.handler, display);
+            let mut config = StreamConfig::new();
+            config.display = display as _;
+            config.mode = mode.into();
+            config.source = "monitor".to_owned();
+            config.width = profile_size.map_or_else(|| resolution.map_or(0, |size| size.0), |size| size.0);
+            config.height = profile_size.map_or_else(|| resolution.map_or(0, |size| size.1), |size| size.1);
+            config.fps = current_stream_fps(&self.handler);
+            config.generation = get_time();
+            config.force_keyframe = display == current_display;
+            let mut misc = Misc::new();
+            misc.set_stream_config(config);
+            let mut msg = Message::new();
+            msg.set_misc(misc);
+            allow_err!(peer.send(&msg).await);
         }
     }
 

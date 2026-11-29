@@ -19,6 +19,8 @@ pub mod wayland;
 
 #[cfg(dxgi)]
 pub mod dxgi;
+#[cfg(dxgi)]
+pub use dxgi::{download_texture_bgra, scale_texture, ScaledTexture, TextureScaler};
 
 #[cfg(target_os = "android")]
 pub mod android;

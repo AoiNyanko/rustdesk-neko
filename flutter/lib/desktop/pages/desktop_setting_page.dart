@@ -14,6 +14,7 @@ import 'package:flutter_hbb/common/widgets/keyboard_shortcuts/page_body.dart';
 import 'package:flutter_hbb/desktop/pages/desktop_keyboard_shortcuts_page.dart';
 import 'package:flutter_hbb/desktop/pages/desktop_tab_page.dart';
 import 'package:flutter_hbb/desktop/widgets/remote_toolbar.dart';
+import 'package:flutter_hbb/desktop/widgets/gameviewer_vhid_setting.dart';
 import 'package:flutter_hbb/mobile/widgets/dialog.dart';
 import 'package:flutter_hbb/models/platform_model.dart';
 import 'package:flutter_hbb/models/printer_model.dart';
@@ -525,7 +526,10 @@ class _GeneralState extends State<_General> {
     final incomingOnly = bind.isIncomingOnly();
     final outgoingOnly = bind.isOutgoingOnly();
     final showAutoUpdate = (isWindows && bind.mainIsInstalled()) ||
-    (isMacOS && bind.mainIsInstalled() && bind.mainIsInstalledDaemon(prompt: false) && !bind.isCustomClient());
+        (isMacOS &&
+            bind.mainIsInstalled() &&
+            bind.mainIsInstalledDaemon(prompt: false) &&
+            !bind.isCustomClient());
     final children = <Widget>[
       if (!isWeb && !incomingOnly)
         _OptionCheckBox(context, 'Confirm before closing multiple tabs',
@@ -1145,15 +1149,16 @@ class _SafetyState extends State<_Safety> with AutomaticKeepAliveClientMixin {
               child: _OptionCheckBox(context, "Enable trusted devices",
                   kOptionEnableTrustedDevices,
                   optSetter: (key, value) async {
-                try {
-                  await mainSetBoolOption(key, value);
-                } catch (error) {
-                  showToast(error.toString());
-                }
-              },
-                  enabled: !locked, update: (v) {
-                setState(() {});
-              }),
+                    try {
+                      await mainSetBoolOption(key, value);
+                    } catch (error) {
+                      showToast(error.toString());
+                    }
+                  },
+                  enabled: !locked,
+                  update: (v) {
+                    setState(() {});
+                  }),
             ),
           ),
           if (mainGetBoolOptionSync(kOptionEnableTrustedDevices))
@@ -1251,6 +1256,21 @@ class _SafetyState extends State<_Safety> with AutomaticKeepAliveClientMixin {
             _OptionCheckBox(
                 context, 'Enable keyboard/mouse', kOptionEnableKeyboard,
                 enabled: enabled, fakeValue: fakeValue),
+            if (isWindows)
+              _OptionCheckBox(context, 'Prefer GameViewer VHID for game mouse',
+                  kGameViewerVhidOption,
+                  enabled: enabled,
+                  optGetter: () =>
+                      bind.mainGetOptionSync(key: kGameViewerVhidOption) == 'Y',
+                  optSetter: (key, value) async {
+                    if (value && !await confirmGameViewerVhid(context)) return;
+                    await bind.mainSetOption(
+                        key: key, value: value ? 'Y' : 'N');
+                  },
+                  trailing: Tooltip(
+                    message: translate('gameviewer-vhid-risk-tip'),
+                    child: const Icon(Icons.info_outline, size: 16),
+                  )),
             if (isWindows)
               _OptionCheckBox(
                   context, 'Enable remote printer', kOptionEnableRemotePrinter,
@@ -2013,6 +2033,9 @@ class _DisplayState extends State<_Display> {
       scrollStyle(context),
       imageQuality(context),
       codec(context),
+      streamProfile(context),
+      streamTransport(context),
+      streamMedia(context),
       if (isDesktop) trackpadSpeed(context),
       if (!isWeb) privacyModeImpl(context),
       other(context),
@@ -2141,6 +2164,129 @@ class _DisplayState extends State<_Display> {
       TrackpadSpeedWidget(
         value: curSpeed,
         onDebouncer: onDebouncer,
+      ),
+    ]);
+  }
+
+  Widget streamProfile(BuildContext context) {
+    const key = 'stream-profile';
+    final isOptFixed = isOptionFixed(key);
+    final groupValue = bind.mainGetUserDefaultOption(key: key).isEmpty
+        ? 'native'
+        : bind.mainGetUserDefaultOption(key: key);
+    onChanged(String value) async {
+      await bind.mainSetUserDefaultOption(key: key, value: value);
+      setState(() {});
+    }
+
+    return _Card(title: 'Default Stream Resolution', children: [
+      _Radio(context,
+          value: 'native',
+          groupValue: groupValue,
+          label: 'Native (shared encoder)',
+          onChanged: isOptFixed ? null : onChanged),
+      _Radio(context,
+          value: '720p',
+          groupValue: groupValue,
+          label: '720p',
+          onChanged: isOptFixed ? null : onChanged),
+      _Radio(context,
+          value: '1080p',
+          groupValue: groupValue,
+          label: '1080p',
+          onChanged: isOptFixed ? null : onChanged),
+      _Radio(context,
+          value: '1440p',
+          groupValue: groupValue,
+          label: '1440p',
+          onChanged: isOptFixed ? null : onChanged),
+      _Radio(context,
+          value: '2160p',
+          groupValue: groupValue,
+          label: '2160p',
+          onChanged: isOptFixed ? null : onChanged),
+      _Radio(context,
+          value: 'fixed',
+          groupValue: groupValue,
+          label: 'Custom resolution',
+          onChanged: isOptFixed ? null : onChanged),
+      _Radio(context,
+          value: 'auto',
+          groupValue: groupValue,
+          label: 'Auto (1080p start, adaptive)',
+          onChanged: isOptFixed ? null : onChanged),
+    ]);
+  }
+
+  Widget streamTransport(BuildContext context) {
+    const key = 'stream-transport';
+    final isOptFixed = isOptionFixed(key);
+    final configured = bind.mainGetUserDefaultOption(key: key);
+    final groupValue = configured.isEmpty ? 'native' : configured;
+    onChanged(String value) async {
+      await bind.mainSetUserDefaultOption(key: key, value: value);
+      setState(() {});
+    }
+
+    return _Card(title: 'Network Transport', children: [
+      _Radio(context,
+          value: 'native',
+          groupValue: groupValue,
+          label: 'TCP / WebSocket compatibility (default)',
+          onChanged: isOptFixed ? null : onChanged),
+      _Radio(context,
+          value: 'auto',
+          groupValue: groupValue,
+          label: 'Auto (QUIC / KCP UDP, TCP fallback)',
+          onChanged: isOptFixed ? null : onChanged),
+      _Radio(context,
+          value: 'quic',
+          groupValue: groupValue,
+          label: 'Prefer QUIC',
+          onChanged: isOptFixed ? null : onChanged),
+      _Radio(context,
+          value: 'kcp',
+          groupValue: groupValue,
+          label: 'Prefer KCP UDP',
+          onChanged: isOptFixed ? null : onChanged),
+    ]);
+  }
+
+  Widget streamMedia(BuildContext context) {
+    const datagramKey = 'stream-media-datagram';
+    const fecKey = 'stream-media-fec';
+    bool enabled(String key) {
+      final value = bind.mainGetUserDefaultOption(key: key).toLowerCase();
+      return value == '1' || value == 'true' || value == 'y' || value == 'yes';
+    }
+
+    Future<void> set(String key, bool value) async {
+      await bind.mainSetUserDefaultOption(key: key, value: value ? '1' : '0');
+      setState(() {});
+    }
+
+    final datagram = enabled(datagramKey);
+    final fec = enabled(fecKey);
+    return _Card(title: 'Experimental Media Transport', children: [
+      SwitchListTile(
+        contentPadding: const EdgeInsets.symmetric(horizontal: 16),
+        title: const Text('QUIC datagrams for ordinary video frames'),
+        subtitle: const Text(
+            'The controller requests this after a QUIC connection. Control messages and keyframes stay on the reliable stream.'),
+        value: datagram,
+        onChanged: isOptionFixed(datagramKey)
+            ? null
+            : (value) => set(datagramKey, value),
+      ),
+      SwitchListTile(
+        contentPadding: const EdgeInsets.symmetric(horizontal: 16),
+        title: const Text('XOR FEC for media datagrams'),
+        subtitle: const Text(
+            'Repairs one lost fragment per group. Keep this off unless the link shows fragment loss.'),
+        value: fec,
+        onChanged: !datagram || isOptionFixed(fecKey)
+            ? null
+            : (value) => set(fecKey, value),
       ),
     ]);
   }

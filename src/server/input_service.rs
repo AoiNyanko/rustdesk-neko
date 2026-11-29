@@ -947,6 +947,8 @@ pub fn fix_key_down_timeout_at_exit() {
         return;
     }
     EXITING.store(true, Ordering::SeqCst);
+    #[cfg(windows)]
+    crate::server::portable_service::client::reset_game_mouse(None);
     fix_key_down_timeout(true);
     log::info!("fix_key_down_timeout_at_exit");
 }
@@ -1260,6 +1262,11 @@ pub fn handle_mouse_(
     _show_cursor: bool,
 ) {
     if simulate {
+        if evt.mask & MOUSE_TYPE_MASK == MOUSE_TYPE_RELATIVE_END {
+            clear_relative_mouse_active(conn);
+            #[cfg(windows)]
+            crate::platform::windows::game_mouse::end_mode(conn);
+        }
         handle_mouse_simulation_(evt, conn);
     }
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
@@ -1270,7 +1277,11 @@ pub fn handle_mouse_(
         // incorrect cursor/whiteboard updates. We check both is_relative_mouse_active(conn)
         // (connection already in relative mode from prior events) and evt_type (current
         // event is relative) to guard against the first relative event before the flag is set.
-        if _show_cursor && !is_relative_mouse_active(conn) && evt_type != MOUSE_TYPE_MOVE_RELATIVE {
+        if _show_cursor
+            && !is_relative_mouse_active(conn)
+            && evt_type != MOUSE_TYPE_MOVE_RELATIVE
+            && evt_type != MOUSE_TYPE_RELATIVE_END
+        {
             handle_mouse_show_cursor_(evt, conn, _username, _argb);
         }
     }
@@ -1314,7 +1325,23 @@ pub fn handle_mouse_simulation_(evt: &MouseEvent, conn: i32) {
             }
         }
     }
+    #[cfg(windows)]
+    let game_mouse_handled = crate::platform::windows::game_mouse::handle(evt, conn);
+    #[cfg(not(windows))]
+    let game_mouse_handled = false;
+    if game_mouse_handled && evt_type == MOUSE_TYPE_MOVE_RELATIVE {
+        set_relative_mouse_active(conn, true);
+        if let Some((x, y)) = crate::get_cursor_pos() {
+            *LATEST_PEER_INPUT_CURSOR.lock().unwrap() = Input {
+                conn,
+                time: get_time(),
+                x,
+                y,
+            };
+        }
+    }
     match evt_type {
+        _ if game_mouse_handled => {}
         MOUSE_TYPE_MOVE => {
             // Switching back to absolute movement implicitly disables relative mouse mode.
             set_relative_mouse_active(conn, false);

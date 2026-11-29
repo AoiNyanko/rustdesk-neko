@@ -423,6 +423,25 @@ impl VideoQoS {
         }
     }
 
+    pub fn fps_for_user(&self, id: i32) -> u32 {
+        self.users
+            .get(&id)
+            .map(|user| {
+                user.delay
+                    .fps
+                    .unwrap_or(INIT_FPS)
+                    .clamp(MIN_FPS, user.fps_cap())
+            })
+            .unwrap_or_else(|| self.fps())
+    }
+
+    pub fn quality_for_user(&self, id: i32) -> f32 {
+        self.users
+            .get(&id)
+            .and_then(|user| user.quality.map(|(_, quality)| quality.ratio()))
+            .unwrap_or(self.ratio)
+    }
+
     pub fn user_auto_adjust_fps(&mut self, id: i32, fps: u32) {
         if fps < MIN_FPS || fps > MAX_FPS {
             return;

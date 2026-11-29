@@ -18,6 +18,7 @@
 #include <memory>
 
 #include "win32_desktop.h"
+#include "raw_mouse_input_plugin.h"
 
 namespace {
 
@@ -103,6 +104,8 @@ bool FlutterWindow::OnCreate() {
     return false;
   }
   RegisterPlugins(flutter_controller_->engine());
+  RegisterRawMouseInputPlugin(flutter_controller_->engine()->GetRegistrarForPlugin(
+      "RawMouseInputPlugin"));
 
   flutter::MethodChannel<> channel(
     flutter_controller_->engine()->messenger(),
@@ -149,6 +152,8 @@ bool FlutterWindow::OnCreate() {
     auto *flutter_view_controller =
         reinterpret_cast<flutter::FlutterViewController *>(controller);
     auto *registry = flutter_view_controller->engine();
+    RegisterRawMouseInputPlugin(
+        registry->GetRegistrarForPlugin("RawMouseInputPlugin"));
     TextureRgbaRendererPluginCApiRegisterWithRegistrar(
         registry->GetRegistrarForPlugin("TextureRgbaRendererPlugin"));
     FlutterGpuTextureRendererPluginCApiRegisterWithRegistrar(

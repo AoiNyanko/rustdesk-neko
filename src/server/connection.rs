@@ -256,6 +256,8 @@ struct InputMouse {
 }
 
 enum MessageInput {
+    #[cfg(windows)]
+    ResetGameMouse(i32),
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
     Mouse(InputMouse),
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
@@ -442,6 +444,11 @@ pub struct Connection {
     authed_conn_id: Option<self::raii::AuthedConnID>,
     file_remove_log_control: FileRemoveLogControl,
     last_supported_encoding: Option<SupportedEncoding>,
+    media_datagrams: Option<hbb_common::media_datagram::MediaDatagramChannel>,
+    media_datagram_enabled: bool,
+    media_fec: bool,
+    media_frame_id: u64,
+    media_transport_sampler: Option<crate::stream_transport::TransportStatsSampler>,
     services_subed: bool,
     delayed_read_dir: Option<(String, bool)>,
     #[cfg(target_os = "macos")]
@@ -529,10 +536,19 @@ fn drm_can_serve_login_screen() -> bool {
     false
 }
 
+fn video_message_has_key_frame(frame: &VideoFrame) -> bool {
+    use video_frame::Union::*;
+    match &frame.union {
+        Some(Vp8s(frames) | Vp9s(frames) | Av1s(frames) | H264s(frames) | H265s(frames)) => {
+            frames.frames.iter().any(|frame| frame.key)
+        }
+        _ => false,
+    }
+}
 impl Connection {
     pub async fn start(
         addr: SocketAddr,
-        stream: super::Stream,
+        mut stream: super::Stream,
         id: i32,
         server: super::ServerPtrWeak,
         meta: super::ConnectionMeta,
@@ -570,6 +586,13 @@ impl Connection {
 
         #[cfg(not(any(target_os = "android", target_os = "ios")))]
         let tx_cloned = tx.clone();
+        let media_datagrams = stream.take_media_datagrams();
+        let media_transport_sampler = media_datagrams.as_ref().map(|media| {
+            crate::stream_transport::TransportStatsSampler::new(
+                media.stats_handle(),
+                crate::stream_transport::next_transport_epoch(),
+            )
+        });
         let mut conn = Self {
             inner: ConnInner {
                 id,
@@ -654,6 +677,11 @@ impl Connection {
             authed_conn_id: None,
             file_remove_log_control: FileRemoveLogControl::new(id),
             last_supported_encoding: None,
+            media_datagrams,
+            media_datagram_enabled: false,
+            media_fec: false,
+            media_frame_id: 0,
+            media_transport_sampler,
             services_subed: false,
             delayed_read_dir: None,
             #[cfg(target_os = "macos")]
@@ -816,6 +844,12 @@ impl Connection {
                             }
                             if &name == "keyboard" {
                                 conn.keyboard = enabled;
+                                #[cfg(windows)]
+                                if !enabled {
+                                    conn.tx_input
+                                        .send(MessageInput::ResetGameMouse(conn.inner.id()))
+                                        .ok();
+                                }
                                 conn.send_permission(Permission::Keyboard, enabled).await;
                                 // Until authorized, only record the value; try_sub_monitor_services subscribes from it.
                                 if let Some(s) = conn.server.upgrade().filter(|_| conn.authorized) {
@@ -1101,15 +1135,32 @@ impl Connection {
                             video_service::notify_video_frame_fetched(vf.display as usize, id, Some(instant.into()));
                         }
                     }
-                    if let Err(err) = conn.stream.send(&value as &Message).await {
-                        conn.on_close(&err.to_string(), false).await;
-                        break;
+                    if !conn.send_video_datagram(&value) {
+                        if let Err(err) = conn.stream.send(&value as &Message).await {
+                            conn.on_close(&err.to_string(), false).await;
+                            break;
+                        }
                     }
                 },
                 Some((instant, value)) = rx.recv() => {
                     let latency = instant.elapsed().as_millis() as i64;
                     #[allow(unused_mut)]
                     let mut msg = value;
+                    if let Some(sampler) = conn.media_transport_sampler.as_mut() {
+                        if let Some(message::Union::Misc(misc)) = &mut Arc::make_mut(&mut msg).union {
+                            if let Some(misc::Union::StreamTelemetry(telemetry)) = &mut misc.union {
+                                if let Some(stats) = sampler.sample_if_due(
+                                    std::time::Instant::now(),
+                                    Duration::from_millis(900),
+                                ) {
+                                    telemetry.rtt_ms = stats.rtt_ms;
+                                    telemetry.jitter_ms = stats.jitter_ms;
+                                    telemetry.raw_loss_ppm = stats.raw_loss_ppm;
+                                    telemetry.transport_epoch = stats.transport_epoch;
+                                }
+                            }
+                        }
+                    }
 
                     if latency > 1000 {
                         match &msg.union {
@@ -1274,6 +1325,7 @@ impl Connection {
         conn.post_conn_audit(json!({
             "action": "close",
         }));
+        video_service::remove_stream_profile(conn.inner.id());
         if let Some(s) = conn.server.upgrade() {
             let mut s = s.write().unwrap();
             s.remove_connection(&conn.inner);
@@ -1297,6 +1349,11 @@ impl Connection {
         loop {
             match receiver.recv_timeout(std::time::Duration::from_millis(500)) {
                 Ok(v) => match v {
+                    #[cfg(windows)]
+                    MessageInput::ResetGameMouse(conn) => {
+                        clear_relative_mouse_active(conn);
+                        super::portable_service::client::reset_game_mouse(Some(conn));
+                    }
                     MessageInput::Mouse(mouse_input) => {
                         handle_mouse(
                             &mouse_input.msg,
@@ -1432,6 +1489,59 @@ impl Connection {
         Ok(())
     }
 
+    /// Sends one ordinary video frame as unreliable media datagrams. Keyframes stay on the
+    /// reliable stream so a lost datagram can always be repaired by the next keyframe.
+    fn send_video_datagram(&mut self, value: &Message) -> bool {
+        if !self.media_datagram_enabled {
+            return false;
+        }
+        let Some(media) = self.media_datagrams.as_ref() else {
+            return false;
+        };
+        let Some(message::Union::VideoFrame(frame)) = &value.union else {
+            return false;
+        };
+        if video_message_has_key_frame(frame) {
+            return false;
+        }
+        let Ok(bytes) = value.write_to_bytes() else {
+            return false;
+        };
+        if bytes.is_empty() {
+            return false;
+        }
+        self.media_frame_id = self.media_frame_id.wrapping_add(1);
+        let fec_group = if self.media_fec {
+            crate::stream_transport::MEDIA_FEC_DEFAULT_GROUP
+        } else {
+            0
+        };
+        let Ok(packets) = crate::stream_transport::fragment_frame(
+            frame.display.max(0) as u16,
+            self.media_frame_id,
+            0,
+            0,
+            &bytes,
+            media.max_datagram_size(),
+            fec_group,
+        ) else {
+            return false;
+        };
+        let mut sent_any = false;
+        for packet in packets {
+            let Ok(encoded) = packet.encode() else {
+                continue;
+            };
+            match media.send(encoded) {
+                Ok(()) => sent_any = true,
+                Err(err) => {
+                    log::debug!("media datagram refused, using the stream instead: {err}");
+                    break;
+                }
+            }
+        }
+        sent_any
+    }
     async fn send_permission(&mut self, permission: Permission, enabled: bool) {
         let mut misc = Misc::new();
         misc.set_permission_info(PermissionInfo {
@@ -2133,6 +2243,15 @@ impl Connection {
             privacy_mode: privacy_mode::is_privacy_mode_supported(),
             #[cfg(not(any(target_os = "android", target_os = "ios")))]
             terminal,
+            stream_capabilities: Some(StreamCapabilities {
+                independent_profiles: true,
+                native_udp: true,
+                kcp: true,
+                quic: true,
+                telemetry: true,
+                ..Default::default()
+            })
+            .into(),
             ..Default::default()
         })
         .into();
@@ -2929,7 +3048,24 @@ impl Connection {
                 return false;
             }
         }
-        if self.authorized {
+        // The controller advertises datagram media right after the secure handshake and
+        // before login, so handle it outside the authorized-only message match.
+        if let Some(message::Union::Misc(misc)) = &msg.union {
+            if let Some(misc::Union::DatagramMedia(dm)) = &misc.union {
+                self.media_datagram_enabled = dm.enabled && self.media_datagrams.is_some();
+                self.media_fec = dm.fec;
+                log::info!(
+                    "media datagrams {} for connection {}",
+                    if self.media_datagram_enabled {
+                        "enabled"
+                    } else {
+                        "disabled"
+                    },
+                    self.inner.id()
+                );
+                return true;
+            }
+        }        if self.authorized {
             if matches!(msg.union.as_ref(), Some(message::Union::LoginRequest(_))) {
                 return true;
             }
@@ -3165,6 +3301,58 @@ impl Connection {
             }
         } else if let Some(message::Union::TestDelay(t)) = msg.union {
             if t.from_client {
+                if t.received_frames > 0
+                    || t.max_queued_frames > 0
+                    || t.decoded_fps_x100 > 0
+                {
+                    let mut telemetry = StreamTelemetry::new();
+                    telemetry.display = t.display;
+                    telemetry.source = if t.profile_source.is_empty() {
+                        if self.view_camera {
+                            "camera".to_owned()
+                        } else {
+                            "monitor".to_owned()
+                        }
+                    } else {
+                        t.profile_source.clone()
+                    };
+                    telemetry.encoder_fps_x100 = video_service::VIDEO_QOS
+                        .lock()
+                        .unwrap()
+                        .fps()
+                        .saturating_mul(100);
+                    telemetry.rendered_fps_x100 = t.decoded_fps_x100;
+                    telemetry.queue_frames = t.max_queued_frames;
+                    telemetry.application_drop_ppm = if t.application_drop_ppm > 0 {
+                        t.application_drop_ppm
+                    } else {
+                        t.max_queued_frames.min(10).saturating_mul(100_000)
+                    };
+                    telemetry.rtt_ms = t.rtt_ms;
+                    telemetry.jitter_ms = t.jitter_ms;
+                    telemetry.raw_loss_ppm = t.raw_loss_ppm;
+                    telemetry.repaired_loss_ppm = t.repaired_loss_ppm;
+                    telemetry.transport_epoch = t.transport_epoch;
+                    telemetry.direct = t.direct;
+                    telemetry.ipv6 = t.ipv6;
+                    telemetry.transport = if t.ipv6 {
+                        "IPv6".to_owned()
+                    } else if t.direct {
+                        "direct".to_owned()
+                    } else {
+                        "relay".to_owned()
+                    };
+                    video_service::observe_stream_telemetry(self.inner.id(), telemetry);
+                    let feedback_fps = if t.decoded_fps_x100 == 0 {
+                        video_service::VIDEO_QOS.lock().unwrap().fps()
+                    } else {
+                        (t.decoded_fps_x100 / 100).max(1)
+                    };
+                    video_service::VIDEO_QOS
+                        .lock()
+                        .unwrap()
+                        .user_auto_adjust_fps(self.inner.id(), feedback_fps);
+                }
                 let mut msg_out = Message::new();
                 msg_out.set_test_delay(t);
                 self.inner.send(msg_out.into());
@@ -3952,6 +4140,20 @@ impl Connection {
                         let add = displays.add.iter().map(|d| *d as usize).collect::<Vec<_>>();
                         let sub = displays.sub.iter().map(|d| *d as usize).collect::<Vec<_>>();
                         let set = displays.set.iter().map(|d| *d as usize).collect::<Vec<_>>();
+                        for display in sub.iter().chain(set.iter()) {
+                            video_service::remove_stream_profile_display(
+                                self.inner.id(),
+                                self.video_source(),
+                                *display,
+                            );
+                        }
+                        for display in &add {
+                            video_service::remove_stream_profile_display(
+                                self.inner.id(),
+                                self.video_source(),
+                                *display,
+                            );
+                        }
                         self.capture_displays(&add, &sub, &set).await;
                     }
                     #[cfg(windows)]
@@ -4070,6 +4272,26 @@ impl Connection {
                         if !self.view_camera {
                             self.change_resolution(Some(dr.display as _), &dr.resolution);
                         }
+                    }
+                    Some(misc::Union::StreamConfig(config)) => {
+                        if config.display >= 0
+                            && (config.source.is_empty()
+                                || self.view_camera == (config.source == "camera"))
+                        {
+                            video_service::apply_stream_config(
+                                self.inner.id(),
+                                self.video_source(),
+                                config.display as usize,
+                                config.mode.enum_value_or_default() as i32,
+                                config.width,
+                                config.height,
+                                config.fps,
+                            );
+                        }
+                    }
+
+                    Some(misc::Union::StreamTelemetry(telemetry)) => {
+                        video_service::observe_stream_telemetry(self.inner.id(), telemetry);
                     }
                     Some(misc::Union::AutoAdjustFps(fps)) => video_service::VIDEO_QOS
                         .lock()
@@ -4652,6 +4874,11 @@ impl Connection {
 
     async fn handle_switch_display(&mut self, s: SwitchDisplay) {
         let display_idx = s.display as usize;
+        video_service::remove_stream_profile_display(
+            self.inner.id(),
+            self.video_source(),
+            display_idx,
+        );
         if self.display_idx != display_idx {
             if let Some(server) = self.server.upgrade() {
                 if !self.switch_display_to(display_idx, server.clone()) {
@@ -6220,7 +6447,9 @@ impl Connection {
             | Some(misc::Union::TogglePrivacyMode(_))
             | Some(misc::Union::ToggleVirtualDisplay(_))
             | Some(misc::Union::ChangeResolution(_))
-            | Some(misc::Union::ChangeDisplayResolution(_)) => true,
+            | Some(misc::Union::ChangeDisplayResolution(_))
+            | Some(misc::Union::StreamConfig(_))
+            | Some(misc::Union::StreamTelemetry(_)) => true,
             Some(misc::Union::Option(option)) => Self::is_view_camera_scoped_option(option),
             #[cfg(windows)]
             Some(misc::Union::SelectedSid(_)) => true,
@@ -6342,6 +6571,8 @@ impl Connection {
             Some(misc::Union::MessageQuery(_)) => "misc.message_query",
             Some(misc::Union::FollowCurrentDisplay(_)) => "misc.follow_current_display",
             Some(misc::Union::SwitchSidesRequest(_)) => "misc.switch_sides_request",
+            Some(misc::Union::StreamConfig(_)) => "misc.stream_config",
+            Some(misc::Union::StreamTelemetry(_)) => "misc.stream_telemetry",
             Some(_) => "misc.other",
             None => "misc.empty",
         }

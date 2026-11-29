@@ -190,6 +190,13 @@ impl Frame<'_> {
         }
     }
 
+    pub fn texture(&self) -> Option<(*mut c_void, usize)> {
+        match self {
+            Frame::PixelBuffer(_) => None,
+            Frame::Texture(texture) => Some(*texture),
+        }
+    }
+
     pub fn to<'a>(
         &'a self,
         yuvfmt: EncodeYuvFormat,

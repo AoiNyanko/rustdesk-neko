@@ -734,6 +734,66 @@ impl InvokeUiSession for FlutterHandler {
                     &status.codec_format.map_or(NULL, |it| it.to_string()),
                 ),
                 ("chroma", &status.chroma.map_or(NULL, |it| it.to_string())),
+                ("loss", &status.loss.map_or(NULL, |it| it.to_string())),
+                ("transport", &status.transport.map_or(NULL, |it| it)),
+                ("direct", &status.direct.map_or(NULL, |it| it.to_string())),
+                ("ipv6", &status.ipv6.map_or(NULL, |it| it.to_string())),
+                ("frame_id", &status.frame_id.map_or(NULL, |it| it.to_string())),
+                (
+                    "desktop_size",
+                    &status.desktop_size.map_or(NULL, |it| format!("{}x{}", it.0, it.1)),
+                ),
+                (
+                    "encoded_size",
+                    &status.encoded_size.map_or(NULL, |it| format!("{}x{}", it.0, it.1)),
+                ),
+                ("target_fps", &status.target_fps.map_or(NULL, |it| it.to_string())),
+                ("encoded_fps", &status.encoded_fps.map_or(NULL, |it| it.to_string())),
+                ("rendered_fps", &status.rendered_fps.map_or(NULL, |it| it.to_string())),
+                (
+                    "actual_bitrate_kbps",
+                    &status.actual_bitrate_kbps.map_or(NULL, |it| it.to_string()),
+                ),
+                ("rtt_ms", &status.rtt_ms.map_or(NULL, |it| it.to_string())),
+                ("jitter_ms", &status.jitter_ms.map_or(NULL, |it| it.to_string())),
+                ("queue_frames", &status.queue_frames.map_or(NULL, |it| it.to_string())),
+                (
+                    "repaired_loss",
+                    &status.repaired_loss_ppm.map_or(NULL, |it| format!("{:.3}", it as f64 / 10_000.0)),
+                ),
+                (
+                    "application_drop",
+                    &status.application_drop_ppm.map_or(NULL, |it| format!("{:.3}", it as f64 / 10_000.0)),
+                ),
+                (
+                    "transport_epoch",
+                    &status.transport_epoch.map_or(NULL, |it| it.to_string()),
+                ),
+                ("generation", &status.generation.map_or(NULL, |it| it.to_string())),
+                (
+                    "quality",
+                    &status.quality_ratio_x1000.map_or(NULL, |it| format!("{:.1}%", it as f64 / 10.0)),
+                ),
+                (
+                    "udp_relay_sent_datagrams",
+                    &status.udp_relay_sent_datagrams.map_or(NULL, |it| it.to_string()),
+                ),
+                (
+                    "udp_relay_received_datagrams",
+                    &status.udp_relay_received_datagrams.map_or(NULL, |it| it.to_string()),
+                ),
+                (
+                    "udp_relay_sent_bytes",
+                    &status.udp_relay_sent_bytes.map_or(NULL, |it| it.to_string()),
+                ),
+                (
+                    "udp_relay_received_bytes",
+                    &status.udp_relay_received_bytes.map_or(NULL, |it| it.to_string()),
+                ),
+                (
+                    "udp_relay_dropped_datagrams",
+                    &status.udp_relay_dropped_datagrams.map_or(NULL, |it| it.to_string()),
+                ),
             ],
             &[],
         );

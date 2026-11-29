@@ -322,6 +322,10 @@ pub enum DataPortableService {
     AuthResult(bool),
     ConnCount(Option<usize>),
     Mouse((Vec<u8>, i32, String, u32, bool, bool)),
+    #[cfg(windows)]
+    GameMouse((Vec<u8>, i32, String, u32, bool, bool)),
+    #[cfg(windows)]
+    ResetGameMouse(Option<i32>),
     Pointer((Vec<u8>, i32)),
     Key(Vec<u8>),
     RequestStart,
@@ -1089,6 +1093,8 @@ async fn handle(data: Data, stream: &mut Connection) {
                 if let Some(v) = value.get("privacy-mode-impl-key") {
                     crate::privacy_mode::switch(v);
                 }
+                #[cfg(windows)]
+                let reset_game_mouse = crate::platform::windows::game_mouse::should_reset_for_options(&value);
                 if let Err(error) = crate::trusted_devices::config::update_options(value).await {
                     allow_err!(
                         stream
@@ -1096,6 +1102,10 @@ async fn handle(data: Data, stream: &mut Connection) {
                             .await
                     );
                     return;
+                }
+                #[cfg(windows)]
+                if reset_game_mouse {
+                    crate::server::portable_service::client::reset_game_mouse_for_option_change();
                 }
                 allow_err!(stream.send(&Data::Options(None)).await);
             }

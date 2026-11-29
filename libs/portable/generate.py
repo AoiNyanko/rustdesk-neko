@@ -3,6 +3,7 @@
 import os
 import optparse
 import subprocess
+import sys
 from hashlib import md5
 import brotli
 import datetime
@@ -23,6 +24,8 @@ def normalize(path: str) -> str:
 
 
 def generate_md5_table(folder: str, level, exclude: str = None) -> dict:
+    subprocess.run([sys.executable, os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                    '../../res/packaging/check_bundle.py'), folder], check=True)
     res: dict = dict()
     skip = normalize(exclude) if exclude else None
     excluded = False

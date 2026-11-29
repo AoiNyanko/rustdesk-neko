@@ -1126,23 +1126,28 @@ impl Client {
                         // coordinates a FRESH uuid via the rendezvous server, so it works even if
                         // the raced create_relay already consumed the original uuid pairing.
                         let relay_server_rr = rr.relay_server.clone();
-                        let fut = Self::create_relay(
+                        let udp_relay = Self::allow_udp_relay()
+                            && rr.udp
+                            && rr.udp_attempt != 0;
+                        let udp_attempt = rr.udp_attempt;
+                        let udp_port = rr.udp_port;
+                        let fut = Self::create_relay_transport(
                             &peer,
                             rr.uuid,
                             rr.relay_server,
                             &key,
                             conn_type,
                             my_addr.is_ipv4(),
+                            udp_relay,
+                            udp_attempt,
+                            udp_port,
+                            Self::allow_quic_relay() && rr.quic,
+                            &rr.quic_fingerprint,
                         );
                         connect_futures.push(
                             async move {
-                                let conn = fut.await?;
-                                Ok((
-                                    conn,
-                                    None,
-                                    if use_ws() { "WebSocket" } else { "Relay" },
-                                    false,
-                                ))
+                                let (conn, kcp, label) = fut.await?;
+                                Ok((conn, kcp, label, false))
                             }
                             .boxed(),
                         );
@@ -1194,7 +1199,7 @@ impl Client {
                         }
                         // The ? / secure_connection failures below return early; webrtc_guard stays
                         // in scope and closes the offerer on any such exit (loss, error, cancellation).
-                        let (mut conn, kcp, mut typ, mut direct) = race_result?;
+                        let (mut conn, mut kcp, mut typ, mut direct) = race_result?;
                         feedback = rr.feedback;
                         log::info!("{:?} used to establish {typ} connection", start.elapsed());
                         let pk = match Self::secure_connection(
@@ -1217,7 +1222,7 @@ impl Client {
                                     e
                                 );
                                 drop(webrtc_guard.take());
-                                let mut relay_conn = Self::request_relay(
+                                let (mut relay_conn, relay_kcp, relay_typ) = Self::request_relay(
                                     &peer,
                                     relay_server_rr,
                                     &rendezvous_server,
@@ -1243,7 +1248,8 @@ impl Client {
                                 )
                                 .await?;
                                 conn = relay_conn;
-                                typ = if use_ws() { "WebSocket" } else { "Relay" };
+                                kcp = relay_kcp;
+                                typ = relay_typ;
                                 // The transport is now a relay: the WebRTC win it replaced must
                                 // not carry its direct flag into the return, or the relay is
                                 // reported P2P and the outer race treats it as one.
@@ -1535,7 +1541,7 @@ impl Client {
             (None, false) => select_ok(direct_futures).await.map(|c| c.0),
             (None, true) => Err(anyhow!("No direct transport available")),
         };
-        let (mut conn, kcp, mut typ, mut direct) = match direct_result {
+        let (mut conn, mut kcp, mut typ, mut direct) = match direct_result {
             Ok((conn, kcp, typ, direct)) => (Ok(conn), kcp, typ, direct),
             Err(e) => (Err(e), None, "", false),
         };
@@ -1552,7 +1558,7 @@ impl Client {
         if (interface.is_force_relay() && typ != "WebRTC") || conn.is_err() {
             if !relay_server.is_empty() {
                 let switch_code = interface.get_switch_code();
-                conn = Self::request_relay(
+                match Self::request_relay(
                     peer_id,
                     relay_server.to_owned(),
                     rendezvous_server,
@@ -1562,13 +1568,19 @@ impl Client {
                     conn_type,
                     &switch_code,
                 )
-                .await;
-                if let Err(e) = conn {
-                    // this direct is mainly used by on_establish_connection_error, so we update it here before bail
-                    interface.update_direct(Some(false));
-                    bail!("Failed to connect via relay server: {}", e);
+                .await
+                {
+                    Ok((relay_conn, relay_kcp, relay_typ)) => {
+                        conn = Ok(relay_conn);
+                        kcp = relay_kcp;
+                        typ = relay_typ;
+                    }
+                    Err(e) => {
+                        // this direct is mainly used by on_establish_connection_error, so we update it here before bail
+                        interface.update_direct(Some(false));
+                        bail!("Failed to connect via relay server: {}", e);
+                    }
                 }
-                typ = "Relay";
                 direct = false;
             } else {
                 bail!("Failed to make direct connection to remote desktop");
@@ -1601,13 +1613,14 @@ impl Client {
                 )
                 .await
                 {
-                    Ok(mut relay_conn) => {
+                    Ok((mut relay_conn, relay_kcp, relay_typ)) => {
                         match Self::secure_connection(peer_id, signed_id_pk, key, &mut relay_conn)
                             .await
                         {
                             Ok(pk) => {
                                 conn = relay_conn;
-                                typ = "Relay";
+                                kcp = relay_kcp;
+                                typ = relay_typ;
                                 direct = false;
                                 pk
                             }
@@ -1786,6 +1799,131 @@ impl Client {
         Ok(option_pk)
     }
 
+    // Experimental UDP transports stay off until an operator opts in, so an unset option keeps
+    // the historical TCP/WebSocket behaviour for upgraded installations.
+    /// The transport choice written by the Flutter settings page lives in the user
+    /// defaults, while a hand-edited client config may set it directly. Prefer the
+    /// explicit user choice and fall back to the client option.
+    fn stream_transport_option() -> String {
+        let user = hbb_common::config::UserDefaultConfig::load().get("stream-transport");
+        if user.is_empty() {
+            Config::get_option("stream-transport")
+        } else {
+            user
+        }
+    }
+    fn allow_udp_relay() -> bool {
+        if crate::is_udp_disabled() || use_ws() || Config::is_proxy() {
+            return false;
+        }
+        matches!(
+            Self::stream_transport_option().as_str(),
+            "auto" | "kcp" | "kcp-relay" | "udp-relay"
+        )
+    }
+
+    fn allow_quic_relay() -> bool {
+        if crate::is_udp_disabled() || use_ws() || Config::is_proxy() {
+            return false;
+        }
+        matches!(
+            Self::stream_transport_option().as_str(),
+            "auto" | "quic" | "quic-relay"
+        )
+    }
+
+    async fn create_relay_transport(
+        peer: &str,
+        uuid: String,
+        relay_server: String,
+        key: &str,
+        conn_type: ConnType,
+        ipv4: bool,
+        udp: bool,
+        udp_attempt: u32,
+        udp_port: i32,
+        quic: bool,
+        quic_fingerprint: &str,
+    ) -> ResultType<(Stream, Option<KcpStream>, &'static str)> {
+        if quic && udp_attempt != 0 && !quic_fingerprint.is_empty() {
+            match hbb_common::udp_relay::resolve_relay_udp(
+                &relay_server,
+                RELAY_PORT as u16,
+                udp_port,
+                ipv4,
+            )
+            .await
+            {
+                Ok(relay_udp_addr) => {
+                    let quic_timeout = Duration::from_millis(CONNECT_TIMEOUT as _);
+                    match tokio::time::timeout(
+                        quic_timeout + Duration::from_secs(1),
+                        crate::quic_stream::connect_via_udp_relay(
+                            relay_udp_addr,
+                            &uuid,
+                            key,
+                            udp_attempt,
+                            quic_fingerprint,
+                            quic_timeout,
+                        ),
+                    )
+                    .await
+                    {
+                        Ok(Ok(stream)) => return Ok((stream, None, "QUIC relay")),
+                        Ok(Err(err)) => {
+                            log::warn!("QUIC relay failed, trying the next relay transport: {err}");
+                        }
+                        Err(_) => {
+                            log::warn!("QUIC relay handshake timed out, trying the next relay transport");
+                        }
+                    }
+                }
+                Err(err) => {
+                    log::warn!("QUIC relay address is unavailable: {err}");
+                }
+            }
+        }
+        if udp && udp_attempt != 0 {
+            match hbb_common::udp_relay::resolve_relay_udp(
+                &relay_server,
+                RELAY_PORT as u16,
+                udp_port,
+                ipv4,
+            )
+            .await
+            {
+                Ok(relay_udp_addr) => {
+                    match KcpStream::connect_via_udp_relay(
+                        relay_udp_addr,
+                        &uuid,
+                        key,
+                        udp_attempt,
+                        Duration::from_millis(CONNECT_TIMEOUT as _),
+                    )
+                    .await
+                    {
+                        Ok((kcp, stream)) => {
+                            return Ok((stream, Some(kcp), crate::stream_transport::TransportKind::KcpRelay.label()));
+                        }
+                        Err(err) => {
+                            log::warn!("UDP relay failed, falling back to TCP relay: {err}");
+                        }
+                    }
+                }
+                Err(err) => {
+                    log::warn!("UDP relay address is unavailable, using TCP relay: {err}");
+                }
+            }
+        }
+        let conn = Self::create_relay(peer, uuid, relay_server, key, conn_type, ipv4).await?;
+        let label = if use_ws() {
+            crate::stream_transport::TransportKind::WebSocket.label()
+        } else {
+            crate::stream_transport::TransportKind::TcpRelay.label()
+        };
+        Ok((conn, None, label))
+    }
+
     /// Request a relay connection to the server.
     async fn request_relay(
         peer: &str,
@@ -1796,10 +1934,13 @@ impl Client {
         token: &str,
         conn_type: ConnType,
         switch_code: &str,
-    ) -> ResultType<Stream> {
+    ) -> ResultType<(Stream, Option<KcpStream>, &'static str)> {
         let mut succeed = false;
         let mut uuid = "".to_owned();
         let mut ipv4 = true;
+        let mut relay_response = None;
+        let try_udp = Self::allow_udp_relay();
+        let try_quic = Self::allow_quic_relay();
 
         for i in 1..=3 {
             // use different socket due to current hbbs implementation requiring different nat address for each attempt
@@ -1814,13 +1955,24 @@ impl Client {
             ipv4 = socket.local_addr().is_ipv4();
             let mut msg_out = RendezvousMessage::new();
             uuid = Uuid::new_v4().to_string();
+            let udp_attempt = if try_udp || try_quic {
+                loop {
+                    let attempt = rand::random::<u32>();
+                    if attempt != 0 {
+                        break attempt;
+                    }
+                }
+            } else {
+                0
+            };
             log::info!(
-                "#{} request relay attempt, id: {}, uuid: {}, relay_server: {}, secure: {}",
+                "#{} request relay attempt, id: {}, uuid: {}, relay_server: {}, secure: {}, udp: {}",
                 i,
                 peer,
                 uuid,
                 relay_server,
                 secure,
+                try_udp,
             );
             msg_out.set_request_relay(RequestRelay {
                 id: peer.to_owned(),
@@ -1829,6 +1981,10 @@ impl Client {
                 relay_server: relay_server.clone(),
                 secure,
                 switch_code: switch_code.to_owned(),
+                udp: try_udp || try_quic,
+                udp_initiator: try_udp || try_quic,
+                udp_attempt,
+                quic: try_quic,
                 ..Default::default()
             });
             socket.send(&msg_out).await?;
@@ -1841,6 +1997,7 @@ impl Client {
                         bail!(rs.refuse_reason);
                     }
                     succeed = true;
+                    relay_response = Some(rs);
                     break;
                 }
             }
@@ -1848,7 +2005,21 @@ impl Client {
         if !succeed {
             bail!("Timeout");
         }
-        Self::create_relay(peer, uuid, relay_server, key, conn_type, ipv4).await
+        let response = relay_response.unwrap_or_default();
+        Self::create_relay_transport(
+            peer,
+            uuid,
+            relay_server,
+            key,
+            conn_type,
+            ipv4,
+            try_udp && response.udp && response.udp_attempt != 0,
+            response.udp_attempt,
+            response.udp_port,
+            try_quic && response.quic,
+            &response.quic_fingerprint,
+        )
+        .await
     }
 
     /// Create a relay connection to the server.
@@ -4040,6 +4211,8 @@ pub fn start_video_thread<F, T>(
                             }
                         };
                         let display = vf.display as usize;
+                        let encoded_width = vf.encoded_width.max(0) as u32;
+                        let encoded_height = vf.encoded_height.max(0) as u32;
                         let start = std::time::Instant::now();
                         let format = CodecFormat::from(&vf);
                         if video_handler.is_none() {
@@ -4058,6 +4231,25 @@ pub fn start_video_thread<F, T>(
                             let format_changed = handler.decoder.format() != format;
                             match handler.handle_frame(vf, &mut pixelbuffer, &mut tmp_chroma) {
                                 Ok(true) => {
+                                    let rendered_width = if pixelbuffer {
+                                        handler.rgb.w
+                                    } else {
+                                        handler.texture.w
+                                    };
+                                    let rendered_height = if pixelbuffer {
+                                        handler.rgb.h
+                                    } else {
+                                        handler.texture.h
+                                    };
+                                    let wire_width = encoded_width.max(rendered_width as u32);
+                                    let wire_height = encoded_height.max(rendered_height as u32);
+                                    session.update_stream_frame_size(
+                                        display,
+                                        wire_width,
+                                        wire_height,
+                                        rendered_width as u32,
+                                        rendered_height as u32,
+                                    );
                                     video_callback(
                                         display,
                                         &mut handler.rgb,
@@ -4985,6 +5177,17 @@ pub trait Interface: Send + Clone + 'static + Sized {
         self.get_lch().write().unwrap().direct = direct;
     }
 
+    fn update_stream_frame_size(
+        &self,
+        display: usize,
+        wire_width: u32,
+        wire_height: u32,
+        rendered_width: u32,
+        rendered_height: u32,
+    ) {
+        let _ = (display, wire_width, wire_height, rendered_width, rendered_height);
+    }
+
     fn update_received(&self, received: bool) {
         self.get_lch().write().unwrap().received = received;
     }
@@ -5063,6 +5266,7 @@ pub enum Data {
     CloseVoiceCall,
     ContinueInsecureConnection,
     ResetDecoder(Option<usize>),
+    StreamProfileChanged,
     RenameFile((i32, String, String, bool)),
     TakeScreenshot((i32, String)),
 }

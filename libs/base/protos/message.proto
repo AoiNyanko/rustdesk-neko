@@ -33,6 +33,8 @@ message VideoFrame {
     EncodedVideoFrames av1s = 13;
   }
   int32 display = 14;
+  int32 encoded_width = 15;
+  int32 encoded_height = 16;
 }
 
 message DisplayInfo {
@@ -104,6 +106,7 @@ message Features {
   bool privacy_mode = 1;
   bool terminal = 2;
   bool port_forward_mux = 3;
+  StreamCapabilities stream_capabilities = 4;
 }
 
 message CodecAbility {
@@ -707,6 +710,19 @@ message TestDelay {
   bool from_client = 2;
   uint32 last_delay = 3;
   uint32 target_bitrate = 4;
+  uint32 received_frames = 5;
+  uint32 max_queued_frames = 6;
+  uint32 decoded_fps_x100 = 7;
+  int32 display = 8;
+  bool direct = 9;
+  bool ipv6 = 10;
+  string profile_source = 11;
+  uint32 rtt_ms = 12;
+  uint32 raw_loss_ppm = 13;
+  uint32 repaired_loss_ppm = 14;
+  uint32 application_drop_ppm = 15;
+  uint32 jitter_ms = 16;
+  uint32 transport_epoch = 17;
 }
 
 message PublicKey {
@@ -872,7 +888,70 @@ message Misc {
     // is rebuilt, and held again, the next time it is shown, before any connection names it
     // by id again, so the shape just selected is always there to give.
     uint64 request_cursor_data = 39;
+    StreamConfig stream_config = 40;
+    StreamTelemetry stream_telemetry = 41;
+    DatagramMedia datagram_media = 42;
   }
+}
+
+message DatagramMedia {
+  bool enabled = 1;
+  bool fec = 2;
+  uint32 max_datagram = 3;
+}
+message StreamCapabilities {
+  bool independent_profiles = 1;
+  bool native_udp = 2;
+  bool kcp = 3;
+  bool quic = 4;
+  bool telemetry = 5;
+}
+
+message StreamConfig {
+  enum Mode {
+    NATIVE = 0;
+    FIXED = 1;
+    AUTO = 2;
+  }
+  int32 display = 1;
+  Mode mode = 2;
+  int32 width = 3;
+  int32 height = 4;
+  uint32 fps = 5;
+  int64 generation = 6;
+  bool force_keyframe = 7;
+  string source = 8;
+}
+
+message StreamTelemetry {
+  int32 display = 1;
+  bool direct = 2;
+  string transport = 3;
+  bool ipv6 = 4;
+  uint32 rtt_ms = 5;
+  uint32 bitrate_kbps = 6;
+  uint32 raw_loss_ppm = 7;
+  uint32 repaired_loss_ppm = 8;
+  uint32 application_drop_ppm = 9;
+  int32 desktop_width = 10;
+  int32 desktop_height = 11;
+  int32 encoded_width = 12;
+  int32 encoded_height = 13;
+  uint32 encoder_fps_x100 = 14;
+  uint32 rendered_fps_x100 = 15;
+  int64 generation = 16;
+  bool telemetry_bridge = 17;
+  string source = 18;
+  string codec = 19;
+  string chroma = 20;
+  uint32 target_fps_x100 = 21;
+  uint32 target_bitrate_kbps = 22;
+  uint32 quality_ratio_x1000 = 23;
+  uint64 frame_id = 24 [jstype = JS_STRING];
+  uint32 jitter_ms = 25;
+  uint32 queue_frames = 26;
+  uint32 sample_window_ms = 27;
+  uint32 transport_epoch = 28;
 }
 
 message VoiceCallRequest {
