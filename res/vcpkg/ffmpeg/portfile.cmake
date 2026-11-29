@@ -102,10 +102,17 @@ if(VCPKG_TARGET_IS_LINUX)
 --target-os=linux \
 --enable-pthreads \
 --disable-vdpau \
+--enable-vaapi \
+--enable-libdrm \
+--enable-hwaccel=h264_vaapi \
+--enable-hwaccel=hevc_vaapi \
+--enable-encoder=h264_vaapi \
+--enable-encoder=hevc_vaapi \
 ")
 
-    if(VCPKG_TARGET_ARCHITECTURE STREQUAL "arm")
-    else()
+    # NVENC needs the CUDA toolkit and FFmpeg NV headers, which are absent on most Linux build
+    # hosts; requesting them without those headers fails the whole configure. Keep them opt-in.
+    if(DEFINED ENV{CUDA_PATH} OR DEFINED ENV{CUDA_HOME})
         string(APPEND OPTIONS "\
 --enable-cuda \
 --enable-ffnvcodec \
@@ -113,20 +120,7 @@ if(VCPKG_TARGET_IS_LINUX)
 --enable-encoder=hevc_nvenc \
 --enable-hwaccel=h264_nvdec \
 --enable-hwaccel=hevc_nvdec \
---enable-amf  \
---enable-encoder=h264_amf \
---enable-encoder=hevc_amf \
---enable-hwaccel=h264_vaapi \
---enable-hwaccel=hevc_vaapi \
---enable-encoder=h264_vaapi \
---enable-encoder=hevc_vaapi \
 ")
-
-        if(VCPKG_TARGET_ARCHITECTURE STREQUAL "x64")
-            string(APPEND OPTIONS "\
-    --enable-cuda_llvm \
-")
-        endif()
     endif()
 elseif(VCPKG_TARGET_IS_WINDOWS)
     string(APPEND OPTIONS "\
