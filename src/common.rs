@@ -2923,6 +2923,49 @@ fn punch_tid(packet: &[u8], tag: &[u8; 4]) -> Option<u64> {
     packet[4..].try_into().ok().map(u64::from_le_bytes)
 }
 
+// Direct QUIC rides the same punched UDP socket as KCP. The controller sends a hello and the
+// listener answers with its one-time certificate fingerprint, then both sides start QUIC. These
+// tags never match the probe/ack tags, so an old peer treats them as ordinary non-KCP data and
+// falls back safely to the relay.
+const PUNCH_QUIC_HELLO: [u8; 4] = *b"RDQ?";
+const PUNCH_QUIC_OFFER: [u8; 4] = *b"RDQC";
+const PUNCH_QUIC_OFFER_LEN: usize = 4 + 8 + 64;
+
+pub fn quic_hello(tid: u64) -> [u8; PUNCH_PACKET_LEN] {
+    punch_packet(&PUNCH_QUIC_HELLO, tid)
+}
+
+pub fn quic_hello_tid(packet: &[u8]) -> Option<u64> {
+    if packet.len() != PUNCH_PACKET_LEN || packet[..4] != PUNCH_QUIC_HELLO[..] {
+        return None;
+    }
+    packet[4..].try_into().ok().map(u64::from_le_bytes)
+}
+
+pub fn is_quic_hello(packet: &[u8]) -> bool {
+    quic_hello_tid(packet).is_some()
+}
+
+pub fn quic_offer(tid: u64, fingerprint: &str) -> ResultType<Vec<u8>> {
+    if fingerprint.len() != 64 {
+        bail!("direct QUIC fingerprint must be 64 hex characters");
+    }
+    let mut out = Vec::with_capacity(PUNCH_QUIC_OFFER_LEN);
+    out.extend_from_slice(&PUNCH_QUIC_OFFER);
+    out.extend_from_slice(&tid.to_le_bytes());
+    out.extend_from_slice(fingerprint.as_bytes());
+    Ok(out)
+}
+
+pub fn parse_quic_offer(packet: &[u8]) -> Option<(u64, &str)> {
+    if packet.len() != PUNCH_QUIC_OFFER_LEN || packet[..4] != PUNCH_QUIC_OFFER[..] {
+        return None;
+    }
+    let tid = u64::from_le_bytes(packet[4..12].try_into().ok()?);
+    let fingerprint = std::str::from_utf8(&packet[12..]).ok()?;
+    Some((tid, fingerprint))
+}
+
 /// Punch until one of our own probes is acknowledged. Both ends run this identically - each
 /// probes, each answers the other's probes - and each returns only once a reply carrying its own
 /// transaction id comes back, the one thing that proves the pair carries traffic both ways.
@@ -3656,5 +3699,19 @@ mod tests {
         // `decode_id_pk` is the same blob minus the fingerprint, so the field is invisible to
         // non-WebRTC handshakes.
         assert_eq!(decode_id_pk(&signed, &pk).unwrap(), (id, their_pk));
+    }
+
+    #[test]
+    fn quic_punch_helpers_roundtrip_and_reject_mismatches() {
+        let tid = 0x0102030405060708u64;
+        let hello = quic_hello(tid);
+        assert_eq!(quic_hello_tid(&hello), Some(tid));
+        assert!(is_quic_hello(&hello));
+        assert!(!is_quic_hello(b"RDP?xxxxxxxx"));
+        let fingerprint = "f".repeat(64);
+        let offer = quic_offer(tid, &fingerprint).unwrap();
+        assert_eq!(parse_quic_offer(&offer), Some((tid, fingerprint.as_str())));
+        assert!(quic_offer(7, "short").is_err());
+        assert!(parse_quic_offer(&hello).is_none());
     }
 }

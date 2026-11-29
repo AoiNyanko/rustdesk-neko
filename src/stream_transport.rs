@@ -373,6 +373,23 @@ fn xor_group(fragments: &[MediaPacket]) -> Bytes {
     Bytes::from(parity)
 }
 
+/// The transport preference chosen on the settings page (user defaults) or, when absent, the
+/// hand-edited client option.
+pub fn stream_transport_pref() -> String {
+    let user = hbb_common::config::UserDefaultConfig::load().get("stream-transport");
+    if user.is_empty() {
+        hbb_common::config::Config::get_option("stream-transport")
+    } else {
+        user
+    }
+}
+
+/// Whether a direct QUIC attempt over a punched UDP socket is enabled. This is the same opt-in
+/// as QUIC relay (`auto` or `quic`), and stays off for an unset option.
+pub fn quic_direct_enabled() -> bool {
+    matches!(stream_transport_pref().trim(), "auto" | "quic")
+}
+
 /// Whether this installation opts into unreliable video datagrams on transports that have them.
 pub fn datagram_media_enabled() -> bool {
     config_flag("stream-media-datagram")

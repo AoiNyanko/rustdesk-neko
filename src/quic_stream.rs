@@ -362,6 +362,43 @@ pub async fn connect_direct(
         media,
     ))
 }
+/// Controller half of the direct QUIC punch: sends a hello, waits briefly for the listener's
+/// certificate offer, then connects with the pinned fingerprint. Any failure returns an error so
+/// the caller can fall back to KCP on the same socket.
+pub async fn connect_direct_with_offer(
+    socket: Arc<UdpSocket>,
+    connect_timeout: std::time::Duration,
+) -> ResultType<Stream> {
+    let tid = ((hbb_common::time_based_rand() as u64) << 32)
+        | hbb_common::time_based_rand() as u64;
+    let remote_addr = socket.peer_addr()?;
+    socket.send(&crate::common::quic_hello(tid)).await?;
+    let offer_window = connect_timeout.min(Duration::from_millis(1500));
+    let deadline = tokio::time::Instant::now() + offer_window;
+    let mut buf = [0u8; 512];
+    while tokio::time::Instant::now() < deadline {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            break;
+        }
+        let n = match tokio::time::timeout(remaining, socket.recv(&mut buf)).await {
+            Ok(Ok(n)) => n,
+            Ok(Err(err)) => {
+                hbb_common::log::debug!("direct QUIC offer recv error: {err}");
+                tokio::time::sleep(Duration::from_millis(10)).await;
+                continue;
+            }
+            Err(_) => continue,
+        };
+        if let Some((offer_tid, fingerprint)) = crate::common::parse_quic_offer(&buf[..n]) {
+            if offer_tid != tid {
+                continue;
+            }
+            return connect_direct(socket, remote_addr, fingerprint, connect_timeout).await;
+        }
+    }
+    bail!("direct QUIC offer not received");
+}
 /// Builds the unreliable media side channel for one QUIC connection. Returns `None` when
 /// the peer did not enable QUIC datagrams, in which case video stays on the reliable stream.
 fn media_datagram_channel(
@@ -908,5 +945,55 @@ mod tests {
             .expect("direct datagram receive timed out")
             .expect("direct datagram channel closed");
         assert_eq!(&datagram[..], b"direct-dgram");
+    }
+
+    #[tokio::test]
+    async fn direct_quic_offer_exchange_and_roundtrip() {
+        let material = server_material().expect("server material");
+        let fingerprint = material.fingerprint().to_owned();
+        let server_socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let server_addr = server_socket.local_addr().unwrap();
+        let client_socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let client_addr = client_socket.local_addr().unwrap();
+        server_socket.connect(client_addr).await.unwrap();
+        client_socket.connect(server_addr).await.unwrap();
+
+        let server_task = tokio::spawn(async move {
+            let mut buf = [0u8; 512];
+            let n = server_socket.recv(&mut buf).await.unwrap();
+            let tid = crate::common::quic_hello_tid(&buf[..n]).expect("QUIC hello");
+            let offer = crate::common::quic_offer(tid, &fingerprint).unwrap();
+            server_socket.send(&offer).await.unwrap();
+            accept_direct(
+                material,
+                Arc::new(server_socket),
+                client_addr,
+                Duration::from_secs(8),
+            )
+            .await
+        });
+
+        let mut client = connect_direct_with_offer(Arc::new(client_socket), Duration::from_secs(8))
+            .await
+            .expect("direct QUIC client via offer");
+        let mut server = server_task.await.unwrap().expect("direct QUIC server");
+
+        client
+            .send_bytes(Bytes::from_static(b"offer-hello"))
+            .await
+            .unwrap();
+        let received = server.next_timeout(5000).await.unwrap().unwrap();
+        assert_eq!(&received[..], b"offer-hello");
+
+        let mut server_media = server.take_media_datagrams().expect("server datagrams");
+        let client_media = client.take_media_datagrams().expect("client datagrams");
+        client_media
+            .send(Bytes::from_static(b"offer-dgram"))
+            .expect("send datagram");
+        let datagram = tokio::time::timeout(Duration::from_secs(2), server_media.recv())
+            .await
+            .expect("datagram receive timed out")
+            .expect("datagram channel closed");
+        assert_eq!(&datagram[..], b"offer-dgram");
     }
 }

@@ -5785,6 +5785,19 @@ async fn udp_nat_connect(
             log::debug!("{err}");
             anyhow!(err)
         })?;
+    if crate::stream_transport::quic_direct_enabled() {
+        match direct_quic_connect(socket.clone(), std::time::Duration::from_millis(ms_timeout))
+            .await
+        {
+            Ok(stream) => {
+                let label = if typ == "IPv6" { "QUIC/IPv6" } else { "QUIC" };
+                return Ok((stream, None, label));
+            }
+            Err(err) => {
+                log::debug!("direct QUIC failed, falling back to KCP: {err}");
+            }
+        }
+    }
     let res = KcpStream::connect(socket, Duration::from_millis(ms_timeout))
         .await
         .map_err(|err| {
@@ -5792,6 +5805,16 @@ async fn udp_nat_connect(
             anyhow!(err)
         })?;
     Ok((res.1, Some(res.0), typ))
+}
+
+/// Attempts direct QUIC over a punched, peer-connected socket: the shared offer exchange lives in
+/// `quic_stream`, so this is a thin wrapper. On any failure the caller keeps the socket and falls
+/// back to KCP.
+async fn direct_quic_connect(
+    socket: Arc<UdpSocket>,
+    connect_timeout: std::time::Duration,
+) -> ResultType<Stream> {
+    crate::quic_stream::connect_direct_with_offer(socket, connect_timeout).await
 }
 
 #[cfg(test)]

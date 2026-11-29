@@ -1592,6 +1592,27 @@ async fn udp_nat_listen(
     let func = async {
         socket.connect(peer_addr).await?;
         let init_packet = crate::punch_udp(socket.clone(), true).await?;
+        // Direct QUIC shares the punched socket with KCP: a new controller sends a hello after
+        // the punch, and we answer with our one-time certificate fingerprint before starting QUIC.
+        if crate::stream_transport::quic_direct_enabled() {
+            if let Some(tid) = init_packet.as_deref().and_then(crate::quic_hello_tid) {
+                let material = crate::quic_stream::server_material()?;
+                let offer = crate::quic_offer(tid, material.fingerprint())?;
+                socket.send(&offer).await?;
+                drop(slot);
+                let stream = crate::quic_stream::accept_direct(
+                    material,
+                    socket,
+                    peer_addr,
+                    Duration::from_millis(CONNECT_TIMEOUT as _),
+                )
+                .await?;
+                return crate::server::create_tcp_connection(
+                    server, stream, peer_addr_v4, true, meta,
+                )
+                .await;
+            }
+        }
         let stream = crate::kcp_stream::KcpStream::accept(
             socket,
             Duration::from_millis(CONNECT_TIMEOUT as _),
