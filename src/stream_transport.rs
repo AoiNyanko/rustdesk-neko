@@ -180,6 +180,31 @@ pub struct TransportCandidate {
     pub transport_epoch: u32,
 }
 
+impl TransportCandidate {
+    /// Record the route that won the race. `priority` is a monotonic race order where a
+    /// lower value is tried first: direct before relay, IPv6 before IPv4 (the 200 ms
+    /// happy-eyeballs head start), then QUIC/KCP before WebRTC before TCP. The epoch is
+    /// assigned when the transport is established, so a route record starts at 0.
+    pub fn for_route(kind: TransportKind, family: IpFamily, direct: bool) -> Self {
+        let direct_rank = if direct { 0 } else { 100 };
+        let kind_rank = match kind {
+            TransportKind::QuicDirect | TransportKind::QuicRelay => 0,
+            TransportKind::KcpDirect | TransportKind::KcpRelay => 10,
+            TransportKind::WebRtc => 20,
+            TransportKind::Tcp | TransportKind::TcpRelay => 30,
+            TransportKind::WebSocket => 40,
+        };
+        let family_rank = if family == IpFamily::V6 { 0 } else { 1 };
+        Self {
+            kind,
+            family,
+            priority: direct_rank + family_rank + kind_rank,
+            relay_server: None,
+            transport_epoch: 0,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct TransportStats {
     pub rtt_ms: u32,
@@ -726,6 +751,21 @@ mod tests {
         assert!(!TransportKind::QuicRelay.is_direct());
         assert!(TransportKind::QuicRelay.is_udp());
         assert_eq!(TransportKind::QuicRelay.label(), "QUIC relay");
+    }
+
+    #[test]
+    fn route_priority_orders_direct_and_ipv6_first() {
+        let quic_v6 = TransportCandidate::for_route(TransportKind::QuicDirect, IpFamily::V6, true);
+        let quic_v4 = TransportCandidate::for_route(TransportKind::QuicDirect, IpFamily::V4, true);
+        let kcp_v6 = TransportCandidate::for_route(TransportKind::KcpDirect, IpFamily::V6, true);
+        let tcp_v4 = TransportCandidate::for_route(TransportKind::Tcp, IpFamily::V4, true);
+        let relay = TransportCandidate::for_route(TransportKind::KcpRelay, IpFamily::V4, false);
+        assert!(quic_v6.priority < quic_v4.priority);
+        assert!(quic_v4.priority < kcp_v6.priority);
+        assert!(kcp_v6.priority < tcp_v4.priority);
+        assert!(tcp_v4.priority < relay.priority);
+        assert_eq!(quic_v6.kind, TransportKind::QuicDirect);
+        assert_eq!(quic_v6.family, IpFamily::V6);
     }
 
     #[test]

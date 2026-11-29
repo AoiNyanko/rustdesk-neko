@@ -8,7 +8,7 @@ use crate::{
         QualityStatus, MILLI1, SEC30,
     },
     common::get_default_sound_input,
-    stream_transport::{IpFamily, TransportKind},
+    stream_transport::{IpFamily, TransportCandidate, TransportKind},
     ui_session_interface::{InvokeUiSession, Session},
 };
 
@@ -282,6 +282,8 @@ impl<T: InvokeUiSession> Remote<T> {
                 }
                 self.handler
                     .set_connection_type(is_secured, direct, stream_type.label()); // flutter -> connection_ready
+                let route = TransportCandidate::for_route(stream_type, family, direct);
+                log::info!("selected transport route: {route:?}");
                 if !is_secured
                     && !crate::common::is_direct_ip_access(&self.handler.get_id())
                     && !client::confirm_insecure_connection(&self.handler, &mut self.receiver).await
