@@ -8,6 +8,7 @@ use crate::{
         QualityStatus, MILLI1, SEC30,
     },
     common::get_default_sound_input,
+    stream_transport::{IpFamily, TransportKind},
     ui_session_interface::{InvokeUiSession, Session},
 };
 
@@ -248,7 +249,7 @@ impl<T: InvokeUiSession> Remote<T> {
         )
         .await
         {
-            Ok(((mut peer, direct, pk, kcp, stream_type), (feedback, rendezvous_server))) => {
+            Ok(((mut peer, direct, pk, kcp, stream_type, mut family), (feedback, rendezvous_server))) => {
                 self.handler
                     .connection_round_state
                     .lock()
@@ -271,16 +272,16 @@ impl<T: InvokeUiSession> Remote<T> {
                         return;
                     }
                 }
-                // Only WebRTC needs refining: its label names the transport that won the race,
-                // not the family ICE ended up nominating, and it is the one path where the two
-                // can disagree with the address the rendezvous observed.
-                let stream_type = if peer.webrtc_remote_ipv6().await.unwrap_or(false) {
-                    "WebRTC/IPv6"
-                } else {
-                    stream_type
-                };
+                // Only WebRTC resolves its address family after the race; the UDP/QUIC direct
+                // paths know the family from the socket that won. Refine WebRTC's placeholder
+                // here so the IPv6 flag matches the nominated pair.
+                if stream_type == TransportKind::WebRtc
+                    && peer.webrtc_remote_ipv6().await.unwrap_or(false)
+                {
+                    family = IpFamily::V6;
+                }
                 self.handler
-                    .set_connection_type(is_secured, direct, stream_type); // flutter -> connection_ready
+                    .set_connection_type(is_secured, direct, stream_type.label()); // flutter -> connection_ready
                 if !is_secured
                     && !crate::common::is_direct_ip_access(&self.handler.get_id())
                     && !client::confirm_insecure_connection(&self.handler, &mut self.receiver).await
@@ -523,7 +524,7 @@ impl<T: InvokeUiSession> Remote<T> {
                                 &fps,
                                 elapsed,
                                 direct,
-                                &stream_type,
+                                family == IpFamily::V6,
                                 transport_sample,
                                 repaired_loss_ppm,
                                 application_drop_ppm,
@@ -556,9 +557,9 @@ impl<T: InvokeUiSession> Remote<T> {
                                 fps,
                                 chroma,
                                 codec_format,
-                                transport: Some(stream_type.to_owned()),
+                                transport: Some(stream_type.label().to_owned()),
                                 direct: Some(direct),
-                                ipv6: Some(stream_type.contains("IPv6")),
+                                ipv6: Some(family == IpFamily::V6),
                                 rendered_fps: Some(rendered_fps),
                                 queue_frames: Some(max_queued_frames),
                                 udp_relay_sent_datagrams: relay_stats
@@ -1815,7 +1816,7 @@ impl<T: InvokeUiSession> Remote<T> {
         fps: &HashMap<usize, i32>,
         elapsed_ms: u128,
         direct: bool,
-        stream_type: &str,
+        ipv6: bool,
         transport: Option<crate::stream_transport::TransportStats>,
         repaired_loss_ppm: u32,
         application_drop_ppm: u32,
@@ -1844,7 +1845,7 @@ impl<T: InvokeUiSession> Remote<T> {
         sample.decoded_fps_x100 = decoded_fps.saturating_mul(100);
         sample.display = display as i32;
         sample.direct = direct;
-        sample.ipv6 = stream_type.contains("IPv6");
+        sample.ipv6 = ipv6;
         sample.profile_source = if self.handler.is_view_camera() {
             "camera".to_owned()
         } else {

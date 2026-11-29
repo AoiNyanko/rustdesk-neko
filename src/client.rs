@@ -32,6 +32,7 @@ use crate::{
     is_keyboard_mode_supported,
     kcp_stream::KcpStream,
     secure_tcp, secure_tcp_required,
+    stream_transport::{IpFamily, TransportKind},
     ui_interface::{get_builtin_option, resolve_avatar_url, use_texture_render},
     ui_session_interface::{InvokeUiSession, Session},
 };
@@ -383,7 +384,8 @@ impl Client {
             bool,
             Option<Vec<u8>>,
             Option<KcpStream>,
-            &'static str,
+            TransportKind,
+            IpFamily,
         ),
         (i32, String),
     )> {
@@ -428,7 +430,8 @@ impl Client {
             bool,
             Option<Vec<u8>>,
             Option<KcpStream>,
-            &'static str,
+            TransportKind,
+            IpFamily,
         ),
         (i32, String),
         bool,
@@ -445,7 +448,8 @@ impl Client {
                     true,
                     None,
                     None,
-                    "TCP",
+                    TransportKind::Tcp,
+                    IpFamily::V4,
                 ),
                 (0, "".to_owned()),
                 false,
@@ -459,7 +463,8 @@ impl Client {
                     true,
                     None,
                     None,
-                    "TCP",
+                    TransportKind::Tcp,
+                    IpFamily::V4,
                 ),
                 (0, "".to_owned()),
                 false,
@@ -827,7 +832,8 @@ impl Client {
             bool,
             Option<Vec<u8>>,
             Option<KcpStream>,
-            &'static str,
+            TransportKind,
+            IpFamily,
         ),
         (i32, String),
         bool,
@@ -1078,9 +1084,9 @@ impl Client {
                                 if s.connect(addr).await.is_ok() {
                                     connect_futures.push(
                                         async move {
-                                            let (conn, kcp, typ) =
-                                                udp_nat_connect(s, "IPv6", CONNECT_TIMEOUT).await?;
-                                            Ok((conn, kcp, typ, true))
+                                            let (conn, kcp, typ, family) =
+                                                udp_nat_connect(s, CONNECT_TIMEOUT, IpFamily::V6).await?;
+                                            Ok((conn, kcp, typ, true, family))
                                         }
                                         .boxed(),
                                     );
@@ -1160,8 +1166,8 @@ impl Client {
                         );
                         connect_futures.push(
                             async move {
-                                let (conn, kcp, label) = fut.await?;
-                                Ok((conn, kcp, label, false))
+                                let (conn, kcp, kind) = fut.await?;
+                                Ok((conn, kcp, kind, false, IpFamily::V4))
                             }
                             .boxed(),
                         );
@@ -1181,7 +1187,7 @@ impl Client {
                                 // cancels a genuine direct attempt still in flight — the same
                                 // inversion the preference window exists to prevent, one level up.
                                 let relayed = raced.is_relayed().await.unwrap_or(true);
-                                Ok((Stream::WebRTC(raced), None, "WebRTC", !relayed))
+                                Ok((Stream::WebRTC(raced), None, TransportKind::WebRtc, !relayed, IpFamily::V4))
                             }
                             .boxed();
                             if interface.is_policy_relay() {
@@ -1213,9 +1219,9 @@ impl Client {
                         }
                         // The ? / secure_connection failures below return early; webrtc_guard stays
                         // in scope and closes the offerer on any such exit (loss, error, cancellation).
-                        let (mut conn, mut kcp, mut typ, mut direct) = race_result?;
+                        let (mut conn, mut kcp, mut typ, mut direct, mut family) = race_result?;
                         feedback = rr.feedback;
-                        log::info!("{:?} used to establish {typ} connection", start.elapsed());
+                        log::info!("{:?} used to establish {} connection", start.elapsed(), typ.label());
                         let pk = match Self::secure_connection(
                             &peer,
                             signed_id_pk.clone(),
@@ -1225,7 +1231,7 @@ impl Client {
                         .await
                         {
                             Ok(pk) => pk,
-                            Err(e) if typ == "WebRTC" => {
+                            Err(e) if typ == TransportKind::WebRtc => {
                                 // WebRTC won the race but identity/DTLS binding failed. Fall back
                                 // to a freshly-coordinated relay (request_relay negotiates a new
                                 // uuid, immune to the raced create_relay having consumed the
@@ -1264,6 +1270,7 @@ impl Client {
                                 conn = relay_conn;
                                 kcp = relay_kcp;
                                 typ = relay_typ;
+                                family = IpFamily::V4;
                                 // The transport is now a relay: the WebRTC win it replaced must
                                 // not carry its direct flag into the return, or the relay is
                                 // reported P2P and the outer race treats it as one.
@@ -1275,13 +1282,13 @@ impl Client {
                         // `direct` came from the winning future, which resolved it while the pc was
                         // definitely alive — the race needed it to pick a winner at all.
                         // Secured and WebRTC won: disarm so the returned conn keeps the pc alive.
-                        if typ == "WebRTC" {
+                        if typ == TransportKind::WebRtc {
                             if let Some(guard) = webrtc_guard.take() {
                                 let _ = guard.into_inner();
                             }
                         }
                         return Ok((
-                            (conn, direct, pk, kcp, typ),
+                            (conn, direct, pk, kcp, typ, family),
                             (feedback, rendezvous_server),
                             false,
                         ));
@@ -1442,7 +1449,8 @@ impl Client {
         bool,
         Option<Vec<u8>>,
         Option<KcpStream>,
-        &'static str,
+        TransportKind,
+        IpFamily,
     )> {
         // Guard the offerer for the whole of connect(): any early return — cancellation during the
         // awaits below, the relay override, or a secure_connection failure — closes its pc via the
@@ -1491,7 +1499,7 @@ impl Client {
             direct_futures.push(
                 async move {
                     let conn = fut.await?;
-                    Ok((conn, None, "TCP", true))
+                    Ok((conn, None, TransportKind::Tcp, true, IpFamily::V4))
                 }
                 .boxed(),
             );
@@ -1509,9 +1517,9 @@ impl Client {
                     if !head_start.is_zero() {
                         tokio::time::sleep(head_start).await;
                     }
-                    let (conn, kcp, typ) =
-                        udp_nat_connect(udp_socket_nat, "UDP", connect_timeout).await?;
-                    Ok((conn, kcp, typ, true))
+                    let (conn, kcp, typ, family) =
+                        udp_nat_connect(udp_socket_nat, connect_timeout, IpFamily::V4).await?;
+                    Ok((conn, kcp, typ, true, family))
                 }
                 .boxed(),
             );
@@ -1519,9 +1527,9 @@ impl Client {
         if let Some(udp_socket_v6) = udp_socket_v6 {
             direct_futures.push(
                 async move {
-                    let (conn, kcp, typ) =
-                        udp_nat_connect(udp_socket_v6, "IPv6", connect_timeout).await?;
-                    Ok((conn, kcp, typ, true))
+                    let (conn, kcp, typ, family) =
+                        udp_nat_connect(udp_socket_v6, connect_timeout, IpFamily::V6).await?;
+                    Ok((conn, kcp, typ, true, family))
                 }
                 .boxed(),
             );
@@ -1544,7 +1552,7 @@ impl Client {
                     // Resolve the pair here: a TURN win is relayed, not direct, and must be held
                     // behind still-racing direct attempts rather than committed as P2P.
                     let relayed = raced.is_relayed().await.unwrap_or(true);
-                    Ok((Stream::WebRTC(raced), None, "WebRTC", !relayed))
+                    Ok((Stream::WebRTC(raced), None, TransportKind::WebRtc, !relayed, IpFamily::V4))
                 }
                 .boxed()
             });
@@ -1573,9 +1581,9 @@ impl Client {
         .await
         .map_err(|_| anyhow!("direct candidate race exceeded the total attempt window"))
         .and_then(|r| r);
-        let (mut conn, mut kcp, mut typ, mut direct) = match direct_result {
-            Ok((conn, kcp, typ, direct)) => (Ok(conn), kcp, typ, direct),
-            Err(e) => (Err(e), None, "", false),
+        let (mut conn, mut kcp, mut typ, mut direct, mut family) = match direct_result {
+            Ok((conn, kcp, typ, direct, family)) => (Ok(conn), kcp, typ, direct, family),
+            Err(e) => (Err(e), None, TransportKind::Tcp, false, IpFamily::V4),
         };
         if let Some(stop) = webrtc_bridge_stop {
             let _ = stop.send(());
@@ -1587,7 +1595,7 @@ impl Client {
         // policy the pc was built with Relay-only ICE (TURN configured), which already honors
         // the relay requirement, and under ws-forced relay a direct full-ICE connection is the
         // preferred outcome, not a violation.
-        if (interface.is_force_relay() && typ != "WebRTC") || conn.is_err() {
+        if (interface.is_force_relay() && typ != TransportKind::WebRtc) || conn.is_err() {
             if !relay_server.is_empty() {
                 let switch_code = interface.get_switch_code();
                 match Self::request_relay(
@@ -1606,6 +1614,7 @@ impl Client {
                         conn = Ok(relay_conn);
                         kcp = relay_kcp;
                         typ = relay_typ;
+                        family = IpFamily::V4;
                     }
                     Err(e) => {
                         // this direct is mainly used by on_establish_connection_error, so we update it here before bail
@@ -1620,14 +1629,15 @@ impl Client {
         }
         let mut conn = conn?;
         log::info!(
-            "{:?} used to establish {typ} connection with {} punch",
+            "{:?} used to establish {} connection with {} punch",
             start.elapsed(),
+            typ.label(),
             punch_type
         );
         let res = Self::secure_connection(peer_id, signed_id_pk.clone(), key, &mut conn).await;
         let pk: Option<Vec<u8>> = match res {
             Ok(pk) => pk,
-            Err(e) if typ == "WebRTC" && !relay_server.is_empty() => {
+            Err(e) if typ == TransportKind::WebRtc && !relay_server.is_empty() => {
                 // WebRTC won the race but identity/DTLS binding failed; fall back to a freshly
                 // coordinated relay instead of failing the whole attempt. The guard is dropped
                 // first so the bad pc is closed promptly.
@@ -1653,6 +1663,7 @@ impl Client {
                                 conn = relay_conn;
                                 kcp = relay_kcp;
                                 typ = relay_typ;
+                                family = IpFamily::V4;
                                 direct = false;
                                 pk
                             }
@@ -1680,7 +1691,7 @@ impl Client {
                 bail!(e);
             }
         };
-        if typ == "WebRTC" {
+        if typ == TransportKind::WebRtc {
             // WebRTC through a TURN server (force_relay, or a TURN pair winning under All
             // policy) is relayed traffic; report the direct flag accordingly. An unknown answer
             // counts as relayed — claiming a P2P path needs evidence of one.
@@ -1693,7 +1704,7 @@ impl Client {
             }
         }
         log::debug!("{} punch secure_connection ok", punch_type);
-        Ok((conn, direct, pk, kcp, typ))
+        Ok((conn, direct, pk, kcp, typ, family))
     }
 
     /// Establish secure connection with the server.
@@ -1876,7 +1887,7 @@ impl Client {
         udp_port: i32,
         quic: bool,
         quic_fingerprint: &str,
-    ) -> ResultType<(Stream, Option<KcpStream>, &'static str)> {
+    ) -> ResultType<(Stream, Option<KcpStream>, TransportKind)> {
         if quic && udp_attempt != 0 && !quic_fingerprint.is_empty() {
             match hbb_common::udp_relay::resolve_relay_udp(
                 &relay_server,
@@ -1901,7 +1912,7 @@ impl Client {
                     )
                     .await
                     {
-                        Ok(Ok(stream)) => return Ok((stream, None, "QUIC relay")),
+                        Ok(Ok(stream)) => return Ok((stream, None, TransportKind::QuicRelay)),
                         Ok(Err(err)) => {
                             log::warn!("QUIC relay failed, trying the next relay transport: {err}");
                         }
@@ -1935,7 +1946,7 @@ impl Client {
                     .await
                     {
                         Ok((kcp, stream)) => {
-                            return Ok((stream, Some(kcp), crate::stream_transport::TransportKind::KcpRelay.label()));
+                            return Ok((stream, Some(kcp), TransportKind::KcpRelay));
                         }
                         Err(err) => {
                             log::warn!("UDP relay failed, falling back to TCP relay: {err}");
@@ -1948,12 +1959,12 @@ impl Client {
             }
         }
         let conn = Self::create_relay(peer, uuid, relay_server, key, conn_type, ipv4).await?;
-        let label = if use_ws() {
-            crate::stream_transport::TransportKind::WebSocket.label()
+        let kind = if use_ws() {
+            TransportKind::WebSocket
         } else {
-            crate::stream_transport::TransportKind::TcpRelay.label()
+            TransportKind::TcpRelay
         };
-        Ok((conn, None, label))
+        Ok((conn, None, kind))
     }
 
     /// Request a relay connection to the server.
@@ -1966,7 +1977,7 @@ impl Client {
         token: &str,
         conn_type: ConnType,
         switch_code: &str,
-    ) -> ResultType<(Stream, Option<KcpStream>, &'static str)> {
+    ) -> ResultType<(Stream, Option<KcpStream>, TransportKind)> {
         let mut succeed = false;
         let mut uuid = "".to_owned();
         let mut ipv4 = true;
@@ -5808,9 +5819,9 @@ async fn test_udp_uat(
 #[inline]
 async fn udp_nat_connect(
     socket: Arc<UdpSocket>,
-    typ: &'static str,
     ms_timeout: u64,
-) -> ResultType<(Stream, Option<KcpStream>, &'static str)> {
+    family: IpFamily,
+) -> ResultType<(Stream, Option<KcpStream>, TransportKind, IpFamily)> {
     crate::punch_udp(socket.clone(), false)
         .await
         .map_err(|err| {
@@ -5822,8 +5833,7 @@ async fn udp_nat_connect(
             .await
         {
             Ok(stream) => {
-                let label = if typ == "IPv6" { "QUIC/IPv6" } else { "QUIC" };
-                return Ok((stream, None, label));
+                return Ok((stream, None, TransportKind::QuicDirect, family));
             }
             Err(err) => {
                 log::debug!("direct QUIC failed, falling back to KCP: {err}");
@@ -5836,7 +5846,7 @@ async fn udp_nat_connect(
             log::debug!("Failed to connect KCP stream: {}", err);
             anyhow!(err)
         })?;
-    Ok((res.1, Some(res.0), typ))
+    Ok((res.1, Some(res.0), TransportKind::KcpDirect, family))
 }
 
 /// Attempts direct QUIC over a punched, peer-connected socket: the shared offer exchange lives in
