@@ -573,20 +573,44 @@ impl Client {
         // TCP punching closes the rendezvous socket before binding a new connection to the same
         // local address; a WebRTC ICE bridge would retain that socket and break the port reuse.
         // The preferred request retains its own socket for WebRTC signaling.
-        let fallback_fut = Self::_start_inner(
-            peer.to_owned(),
-            key.to_owned(),
-            token.to_owned(),
-            conn_type,
-            interface,
-            (None, None),
-            None,
-            None,
-            None,
-            rendezvous_server,
-            servers,
-            contained,
-        )
+        // When the user prefers a native UDP transport ("auto"/"kcp"/"quic"), give the native
+        // round a head start so it wins on fast links, then let the TCP punch still race as the
+        // fallback the relay order expects instead of racing it head-to-head and always losing to
+        // a loopback/LAN TCP connect.
+        let native_pref = matches!(
+            crate::stream_transport::stream_transport_pref().trim(),
+            "auto" | "kcp" | "quic"
+        );
+        let tcp_fallback_delay = if native_pref {
+            Duration::from_millis(Self::TCP_AFTER_NATIVE_DELAY_MS)
+        } else {
+            Duration::ZERO
+        };
+        // Convert to owned strings before the delay so the fallback future does not borrow
+        // `other_server` (peer/key/token are &str into it) across the sleep.
+        let fallback_peer = peer.to_owned();
+        let fallback_key = key.to_owned();
+        let fallback_token = token.to_owned();
+        let fallback_fut = async move {
+            if !tcp_fallback_delay.is_zero() {
+                tokio::time::sleep(tcp_fallback_delay).await;
+            }
+            Self::_start_inner(
+                fallback_peer,
+                fallback_key,
+                fallback_token,
+                conn_type,
+                interface,
+                (None, None),
+                None,
+                None,
+                None,
+                rendezvous_server,
+                servers,
+                contained,
+            )
+            .await
+        }
         .boxed();
         if has_webrtc_offerer {
             return race_transports_prefer_webrtc(
@@ -653,6 +677,12 @@ impl Client {
     /// NAT or aggressive ICE, so an outer cap keeps the whole punch round bounded. The plan's
     /// locked constant is 8 s.
     const TOTAL_ATTEMPT_WINDOW_MS: u64 = 8_000;
+
+    /// When a native UDP transport is preferred ("auto"/"kcp"/"quic"), how long the pure TCP
+    /// punch round waits before it joins the race. Enough for a UDP punch + KCP/QUIC handshake
+    /// to win on a fast link, short enough that a UDP-blocked network still reaches the TCP
+    /// fallback without a long stall.
+    const TCP_AFTER_NATIVE_DELAY_MS: u64 = 800;
 
     /// The delay as the user configured it, falling back to `RELAY_FALLBACK_DELAY_MS`. The
     /// settings field holds seconds, which is what a user reasons about; everything here is
