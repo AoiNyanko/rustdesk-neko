@@ -362,18 +362,6 @@ fn request_allows_tcp_punch(webrtc_sdp_offer: &str) -> bool {
 /// materialize (no public v6 address, offerer setup error) leaves this alone, because the
 /// relay fallback already covers a round that ends up with no usable direct transport.
 fn tcp_punch_allowed() -> bool {
-    // The plan's "auto"/"kcp"/"quic" order is QUIC/KCP direct, then relay, then TCP/WS last. When
-    // the user picks a native UDP preference AND a native punch is actually enabled, the direct
-    // TCP punch must not race ahead of it and win on fast links (it is faster on a LAN/localhost).
-    // It still runs when no native punch exists, so TCP stays the only-direct-path backstop; the
-    // relay fallback in request_relay still covers a native round that does not materialize.
-    let native_pref = matches!(
-        crate::stream_transport::stream_transport_pref().trim(),
-        "auto" | "kcp" | "quic"
-    );
-    if native_pref && (crate::get_udp_punch_enabled() || crate::get_ipv6_punch_enabled()) {
-        return false;
-    }
     crate::get_tcp_punch_enabled()
         || !(crate::get_udp_punch_enabled()
             || crate::get_ipv6_punch_enabled()
