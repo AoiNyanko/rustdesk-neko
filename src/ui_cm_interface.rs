@@ -556,6 +556,10 @@ impl<T: InvokeUiCM> IpcTaskRunner<T> {
         self.running = false;
         loop {
             tokio::select! {
+                _ = CM_IPC_STOP.notified(), if self.conn_id == 0 => {
+                    log::info!("CM IPC closing before login on new pipe client; closing immediately");
+                    break;
+                }
                 res = self.stream.next() => {
                     match res {
                         Err(err) => {
@@ -565,6 +569,10 @@ impl<T: InvokeUiCM> IpcTaskRunner<T> {
                         Ok(Some(data)) => {
                             match data {
                                 Data::Login{id, is_file_transfer, is_view_camera, is_terminal, port_forward, peer_id, name, avatar, authorized, keyboard, clipboard, audio, file, file_transfer_enabled: _file_transfer_enabled, restart, recording, block_input, privacy_mode, from_switch} => {
+                                    if CM_IPC_CLOSING.load(Ordering::SeqCst) {
+                                        log::info!("Rejecting late CM login for conn_id {} while CM is closing", id);
+                                        break;
+                                    }
                                     log::debug!("conn_id: {}", id);
                                     self.cm.add_connection(id, is_file_transfer, is_view_camera, is_terminal, port_forward, peer_id, name, avatar, authorized, keyboard, clipboard, audio, file, restart, recording, block_input, privacy_mode, from_switch, self.tx.clone());
                                     self.conn_id = id;
@@ -870,7 +878,7 @@ pub async fn start_ipc<T: InvokeUiCM>(cm: ConnectionManager<T>) {
     // so an immediately reconnecting session does not hit ERROR_ACCESS_DENIED (os error 5).
     let mut listener = None;
     let mut last_err = None;
-    for attempt in 0..60u32 {
+    for attempt in 0..120u32 {
         if CM_IPC_CLOSING.load(Ordering::SeqCst) {
             return;
         }
@@ -884,7 +892,7 @@ pub async fn start_ipc<T: InvokeUiCM>(cm: ConnectionManager<T>) {
                     log::debug!("cm ipc listener busy ({err}), retrying...");
                 }
                 last_err = Some(err);
-                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                tokio::time::sleep(std::time::Duration::from_millis(25)).await;
             }
         }
     }
@@ -921,6 +929,16 @@ pub async fn start_ipc<T: InvokeUiCM>(cm: ConnectionManager<T>) {
                 }
             }
             drop(incoming);
+            if CM_IPC_CLOSING.load(Ordering::SeqCst) {
+                // Keep the runtime alive briefly after dropping the listener so existing
+                // IPC tasks can finish flushing Data::Close before the CM process exits.
+                for _ in 0..10u32 {
+                    if CLIENTS.read().unwrap().is_empty() {
+                        break;
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+                }
+            }
         }
         None => {
             if let Some(err) = last_err {

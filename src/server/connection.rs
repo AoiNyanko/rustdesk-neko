@@ -398,6 +398,8 @@ pub struct Connection {
     network_delay: u32,
     lock_after_session_end: bool,
     show_remote_cursor: bool,
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    relative_mouse_cursor_active: bool,
     // by peer
     ip: String,
     // by peer
@@ -491,6 +493,7 @@ pub struct Connection {
 struct MigratedTransport {
     stream: Stream,
     media_datagrams: Option<hbb_common::media_datagram::MediaDatagramChannel>,
+    token: String,
     epoch: u32,
     _keepalive: oneshot::Sender<()>,
 }
@@ -714,6 +717,8 @@ impl Connection {
             network_delay: 0,
             lock_after_session_end: false,
             show_remote_cursor: false,
+            #[cfg(not(any(target_os = "android", target_os = "ios")))]
+            relative_mouse_cursor_active: false,
             follow_remote_cursor: false,
             follow_remote_window: false,
             multi_ui_session: false,
@@ -857,7 +862,7 @@ impl Connection {
             (_tx_clip, rx_clip) = mpsc::unbounded_channel::<i32>();
         }
 
-        let mut adopted_migration: Option<(oneshot::Sender<MigratedTransport>, u32)> = None;
+        let mut adopted_migration: Option<(oneshot::Sender<MigratedTransport>, String, u32)> = None;
         loop {
             tokio::select! {
                 migrated = async {
@@ -876,14 +881,32 @@ impl Connection {
                                 new_epoch,
                             )
                         });
-                        conn.stream = migrated.stream;
-                        conn.media_datagrams = new_media;
+                        // Keep the old transport alive briefly after adopting the new one so a
+                        // fast old-path FIN / QUIC CONNECTION_CLOSE never races ahead of our ACK
+                        // on a slower new path and falsely trips the controller's error handler.
+                        let old_stream = std::mem::replace(&mut conn.stream, migrated.stream);
+                        let old_media = std::mem::replace(&mut conn.media_datagrams, new_media);
+                        let old_keepalive = conn._migrated_keepalive.replace(migrated._keepalive);
+                        tokio::spawn(async move {
+                            tokio::time::sleep(Duration::from_secs(3)).await;
+                            drop(old_media);
+                            drop(old_stream);
+                            drop(old_keepalive);
+                        });
                         conn.media_transport_sampler = new_sampler;
                         conn.media_datagram_enabled = conn.media_datagram_enabled && conn.media_datagrams.is_some();
-                        conn._migrated_keepalive = Some(migrated._keepalive);
                         conn.media_codec.clear();
                         conn.media_codec_generation.clear();
                         last_recv_time = Instant::now();
+                        let mut ack = TransportMigration::new();
+                        ack.action = transport_migration::Action::ACK.into();
+                        ack.token = migrated.token;
+                        ack.transport_epoch = new_epoch;
+                        let mut ack_misc = Misc::new();
+                        ack_misc.set_transport_migration(ack);
+                        let mut ack_msg = Message::new();
+                        ack_msg.set_misc(ack_misc);
+                        allow_err!(conn.stream.send(&ack_msg).await);
                         conn.refresh_video_display(None);
                         log::info!("#{} hot-switched live transport to epoch {}", id, new_epoch);
                     }
@@ -1206,18 +1229,8 @@ impl Connection {
                                             if let Some(misc::Union::TransportMigration(tm)) = &misc.union {
                                                 if tm.action == transport_migration::Action::ADOPT.into() {
                                                     if let Some(sender) = take_pending_transport_migration(&tm.token, tm.transport_epoch) {
-                                                        let mut ack = TransportMigration::new();
-                                                        ack.action = transport_migration::Action::ACK.into();
-                                                        ack.token = tm.token.clone();
-                                                        ack.transport_epoch = tm.transport_epoch;
-                                                        let mut ack_misc = Misc::new();
-                                                        ack_misc.set_transport_migration(ack);
-                                                        let mut ack_msg = Message::new();
-                                                        ack_msg.set_misc(ack_misc);
-                                                        if conn.stream.send(&ack_msg).await.is_ok() {
-                                                            adopted_migration = Some((sender, tm.transport_epoch));
-                                                            break;
-                                                        }
+                                                        adopted_migration = Some((sender, tm.token.clone(), tm.transport_epoch));
+                                                        break;
                                                     } else {
                                                         let mut rej = TransportMigration::new();
                                                         rej.action = transport_migration::Action::REJECT.into();
@@ -1466,7 +1479,7 @@ impl Connection {
                 let _ = Self::turn_off_privacy_to_msg(id, String::new());
             }
         }
-        if let Some((tx, epoch)) = adopted_migration {
+        if let Some((tx, token, epoch)) = adopted_migration {
             if let Some(s) = conn.server.upgrade() {
                 let mut s = s.write().unwrap();
                 s.remove_connection(&conn.inner);
@@ -1489,6 +1502,7 @@ impl Connection {
                 .send(MigratedTransport {
                     stream,
                     media_datagrams,
+                    token,
                     epoch,
                     _keepalive: keepalive_tx,
                 })
@@ -3728,6 +3742,46 @@ impl Connection {
                     }
                     #[cfg(not(any(target_os = "android", target_os = "ios")))]
                     if self.peer_keyboard_enabled() {
+                        let evt_type = me.mask & crate::input::MOUSE_TYPE_MASK;
+                        let next_rel_cursor = if evt_type == crate::input::MOUSE_TYPE_MOVE_RELATIVE
+                            || evt_type == crate::input::MOUSE_TYPE_GAME_MODE_START
+                        {
+                            Some(true)
+                        } else if evt_type == crate::input::MOUSE_TYPE_RELATIVE_END {
+                            Some(false)
+                        } else {
+                            None
+                        };
+                        if let Some(active) = next_rel_cursor {
+                            if self.relative_mouse_cursor_active != active {
+                                self.relative_mouse_cursor_active = active;
+                                if let Some(s) = self.server.upgrade() {
+                                    s.write().unwrap().subscribe(
+                                        NAME_CURSOR,
+                                        self.inner.clone(),
+                                        self.peer_keyboard_enabled()
+                                            || self.show_remote_cursor
+                                            || active,
+                                    );
+                                    s.write().unwrap().subscribe(
+                                        NAME_POS,
+                                        self.inner.clone(),
+                                        self.show_remote_cursor || active,
+                                    );
+                                }
+                                if active {
+                                    if let Some((x, y)) = crate::get_cursor_pos() {
+                                        let mut pos_msg = Message::new();
+                                        pos_msg.set_cursor_position(CursorPosition {
+                                            x,
+                                            y,
+                                            ..Default::default()
+                                        });
+                                        self.send(pos_msg).await;
+                                    }
+                                }
+                            }
+                        }
                         if is_left_up(&me) {
                             CLICK_TIME.store(get_time(), Ordering::SeqCst);
                         } else {
@@ -5541,7 +5595,7 @@ impl Connection {
                     s.write().unwrap().subscribe(
                         NAME_POS,
                         self.inner.clone(),
-                        self.show_remote_cursor,
+                        self.show_remote_cursor || self.relative_mouse_cursor_active,
                     );
                 }
             }
@@ -7094,17 +7148,18 @@ async fn launch_cm_process() -> ResultType<()> {
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 async fn connect_or_launch_cm(
 ) -> ResultType<crate::ipc::ConnectionTmpl<parity_tokio_ipc::ConnectionClient>> {
-    if let Ok(s) = crate::ipc::connect(250, "_cm").await {
+    if let Ok(s) = crate::ipc::connect(80, "_cm").await {
         return Ok(s);
     }
-    // Try up to two launches: if an immediately preceding `--cm` was still releasing its
-    // named pipe when the first launch started, the second launch recovers cleanly.
+    // Try up to two launches with tight polling: if an immediately preceding `--cm` was still
+    // releasing its named pipe when the first launch started, recover within ~1s instead of
+    // stalling 3–8 seconds on long connect timeouts.
     for round in 0..2 {
         launch_cm_process().await?;
-        let polls = if round == 0 { 25 } else { 35 };
+        let polls = if round == 0 { 16 } else { 40 };
         for _ in 0..polls {
-            sleep(0.1).await;
-            if let Ok(s) = crate::ipc::connect(250, "_cm").await {
+            sleep(0.05).await;
+            if let Ok(s) = crate::ipc::connect(80, "_cm").await {
                 return Ok(s);
             }
         }

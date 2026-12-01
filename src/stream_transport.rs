@@ -209,7 +209,12 @@ impl TransportPolicy {
         if !peer_proto.trim().is_empty() {
             policy.protocol = ProtocolPreference::parse(peer_proto);
         }
-        if force_relay_flag && !matches!(policy.path, PathMode::P2pOnly | PathMode::LanOnly) {
+        // Peer-card "Always connect via relay" (`force-always-relay`), `id/r`, and the
+        // reconnect dialog's "Connect via relay" button MUST override P2P/LAN-only during
+        // initial connect so an operator can never be permanently locked out of an
+        // unattended server. Live hot-switching after connect uses `HotSwitchInterface`
+        // with its own explicit `TransportPolicy`, so post-connect P2P switching stays free.
+        if force_relay_flag {
             policy.path = PathMode::ForceRelay;
         }
         if matches!(
@@ -360,6 +365,106 @@ impl TransportPolicy {
             self.protocol,
             ProtocolPreference::Auto | ProtocolPreference::Quic | ProtocolPreference::Kcp
         )
+    }
+
+    pub fn display_label(self) -> String {
+        let proto = match self.protocol {
+            ProtocolPreference::Native => "TCP",
+            ProtocolPreference::Auto => "QUIC / KCP",
+            ProtocolPreference::Quic => "QUIC",
+            ProtocolPreference::QuicRelay => "QUIC Relay",
+            ProtocolPreference::Kcp => "KCP",
+            ProtocolPreference::KcpRelay => "KCP Relay",
+            ProtocolPreference::WebRtc => "WebRTC",
+            ProtocolPreference::WebSocket => "WebSocket",
+            ProtocolPreference::Tcp => "TCP",
+        };
+        let path = match self.path {
+            PathMode::Auto => "",
+            PathMode::P2pOnly => "P2P",
+            PathMode::LanOnly => "LAN",
+            PathMode::RelayOnly => "Relay",
+            PathMode::ForceRelay => "Force Relay",
+        };
+        let ip = match self.ip {
+            IpPreference::Auto => "",
+            IpPreference::V4Only => "IPv4",
+            IpPreference::V6Only => "IPv6",
+        };
+        let mut parts = Vec::new();
+        if !path.is_empty() && !proto.contains("Relay") {
+            parts.push(path);
+        }
+        parts.push(proto);
+        if !ip.is_empty() {
+            parts.push(ip);
+        }
+        parts.join(" · ")
+    }
+
+    /// Validates whether a newly established transport actually satisfies an explicit
+    /// hot-switch target policy, preventing silent downgrade (e.g. KCP Relay -> TCP Relay).
+    pub fn verify_hot_switch_outcome(
+        self,
+        kind: TransportKind,
+        direct: bool,
+        family: IpFamily,
+    ) -> std::result::Result<(), String> {
+        if matches!(self.path, PathMode::P2pOnly | PathMode::LanOnly) && !direct {
+            return Err(format!("P2P direct failed (got {})", kind.label()));
+        }
+        if self.ip == IpPreference::V4Only && family != IpFamily::V4 {
+            return Err("IPv4 target not achieved (got IPv6)".to_owned());
+        }
+        if self.ip == IpPreference::V6Only && family != IpFamily::V6 {
+            return Err("IPv6 target not achieved (got IPv4)".to_owned());
+        }
+        match self.protocol {
+            ProtocolPreference::Quic => {
+                if !matches!(kind, TransportKind::QuicDirect | TransportKind::QuicRelay) {
+                    return Err(format!("QUIC unavailable (fell back to {})", kind.label()));
+                }
+            }
+            ProtocolPreference::QuicRelay => {
+                if kind != TransportKind::QuicRelay {
+                    return Err(format!(
+                        "QUIC Relay unavailable (fell back to {})",
+                        kind.label()
+                    ));
+                }
+            }
+            ProtocolPreference::Kcp => {
+                if !matches!(kind, TransportKind::KcpDirect | TransportKind::KcpRelay) {
+                    return Err(format!("KCP unavailable (fell back to {})", kind.label()));
+                }
+            }
+            ProtocolPreference::KcpRelay => {
+                if kind != TransportKind::KcpRelay {
+                    return Err(format!(
+                        "KCP Relay unavailable (fell back to {})",
+                        kind.label()
+                    ));
+                }
+            }
+            ProtocolPreference::WebRtc => {
+                if kind != TransportKind::WebRtc {
+                    return Err(format!(
+                        "WebRTC unavailable (fell back to {})",
+                        kind.label()
+                    ));
+                }
+            }
+            ProtocolPreference::WebSocket => {
+                if kind != TransportKind::WebSocket {
+                    return Err(format!(
+                        "WebSocket unavailable (fell back to {})",
+                        kind.label()
+                    ));
+                }
+            }
+            ProtocolPreference::Tcp | ProtocolPreference::Auto | ProtocolPreference::Native => {}
+        }
+        Ok(())
     }
 }
 
@@ -1600,5 +1705,50 @@ mod tests {
         assert!(is_lan_ip("fe80::1".parse().unwrap()));
         assert!(is_lan_ip("fd12:3456::1".parse().unwrap()));
         assert!(!is_lan_ip("8.8.8.8".parse().unwrap()));
+    }
+
+    #[test]
+    fn hot_switch_outcome_rejects_silent_tcp_downgrade() {
+        let kcp_relay = TransportPolicy::parse_compact("relay|auto|kcp-relay");
+        assert!(kcp_relay
+            .verify_hot_switch_outcome(TransportKind::KcpRelay, false, IpFamily::V4)
+            .is_ok());
+        assert!(kcp_relay
+            .verify_hot_switch_outcome(TransportKind::TcpRelay, false, IpFamily::V4)
+            .is_err());
+
+        let quic_relay = TransportPolicy::parse_compact("relay|auto|quic-relay");
+        assert!(quic_relay
+            .verify_hot_switch_outcome(TransportKind::QuicRelay, false, IpFamily::V6)
+            .is_ok());
+        assert!(quic_relay
+            .verify_hot_switch_outcome(TransportKind::TcpRelay, false, IpFamily::V4)
+            .is_err());
+
+        let webrtc = TransportPolicy::parse_compact("auto|auto|webrtc");
+        assert!(webrtc
+            .verify_hot_switch_outcome(TransportKind::WebRtc, true, IpFamily::V4)
+            .is_ok());
+        assert!(webrtc
+            .verify_hot_switch_outcome(TransportKind::TcpRelay, false, IpFamily::V4)
+            .is_err());
+
+        let p2p_v6 = TransportPolicy::parse_compact("p2p|ipv6|auto");
+        assert!(p2p_v6
+            .verify_hot_switch_outcome(TransportKind::QuicDirect, true, IpFamily::V6)
+            .is_ok());
+        assert!(p2p_v6
+            .verify_hot_switch_outcome(TransportKind::QuicDirect, true, IpFamily::V4)
+            .is_err());
+        assert!(p2p_v6
+            .verify_hot_switch_outcome(TransportKind::QuicRelay, false, IpFamily::V6)
+            .is_err());
+
+        // Peer-card force_relay_flag MUST override P2P/LAN-only to avoid unattended host lockout.
+        let forced_over_p2p = TransportPolicy::from_peer_and_global("p2p", "auto", "quic", true);
+        assert_eq!(forced_over_p2p.path, PathMode::ForceRelay);
+        assert!(forced_over_p2p.is_relay_forced());
+        let forced_over_lan = TransportPolicy::from_peer_and_global("lan", "auto", "auto", true);
+        assert_eq!(forced_over_lan.path, PathMode::ForceRelay);
     }
 }

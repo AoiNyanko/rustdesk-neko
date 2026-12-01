@@ -1011,6 +1011,11 @@ Future<void> triggerHotSwitchTransport(FFI ffi, String spec) async {
       sessionId: ffi.sessionId, name: 'hot-switch-transport', value: spec);
 }
 
+Future<void> cancelHotSwitchTransport(FFI ffi) async {
+  await bind.sessionPeerOption(
+      sessionId: ffi.sessionId, name: 'hot-switch-cancel', value: '');
+}
+
 Future<List<TRadioMenu<String>>> toolbarPeerTransportOption(
     BuildContext context, FFI ffi, String optionKey, List<MapEntry<String, String>> entries) async {
   final sessionId = ffi.sessionId;

@@ -691,6 +691,11 @@ impl Client {
     /// user lowering that knob does not also abort WebRTC setup early.
     const WEBRTC_CONNECT_FLOOR_MS: u64 = 2500;
 
+    /// When the user explicitly selects WebRTC as the target transport, hold relay fallback long
+    /// enough for STUN timeouts + ICE connectivity checks + DTLS handshake to complete instead of
+    /// letting a 600ms TCP relay preempt WebRTC.
+    const WEBRTC_EXPLICIT_PREFERENCE_MS: u64 = 6000;
+
     /// Dual-stack IPv4/IPv6 race delay: 0ms lets both families race concurrently so the
     /// OS/network picks whichever direct path completes first without artificially penalizing
     /// IPv4 or requiring IPv6.
@@ -1283,14 +1288,24 @@ impl Client {
                                 connect_futures.push(webrtc_fut);
                                 select_ok(connect_futures).await.map(|r| r.0)
                             } else {
-                                // The peer answered WebRTC: prefer P2P. The relay result is held
-                                // for the preference window so WebRTC can win even though a relay
-                                // TCP connect completes much faster than ICE + DTLS setup.
+                                // The peer answered WebRTC: prefer P2P (or explicit WebRTC).
+                                // Hold relay fallback longer when the user explicitly selected
+                                // WebRTC so ICE+DTLS is not preempted by a fast TCP relay connect.
+                                let webrtc_window_ms = if policy.force_webrtc() {
+                                    Self::relay_fallback_delay_ms()
+                                        .max(Self::WEBRTC_EXPLICIT_PREFERENCE_MS)
+                                } else {
+                                    Self::relay_fallback_delay_ms()
+                                };
                                 race_transports_prefer_webrtc(
                                     webrtc_fut,
                                     connect_futures,
-                                    Self::relay_fallback_delay_ms(),
-                                    |result| result.3,
+                                    webrtc_window_ms,
+                                    |result| {
+                                        result.3
+                                            || (policy.force_webrtc()
+                                                && result.2 == TransportKind::WebRtc)
+                                    },
                                 )
                                 .await
                             }
@@ -1653,7 +1668,11 @@ impl Client {
                 // so a viable P2P path is not abandoned before it can complete; TCP/UDP keep the
                 // tighter timeout, so a working direct connection still wins immediately, and the
                 // relay fallback only waits the extra time when direct attempts all failed.
-                let webrtc_timeout = connect_timeout.max(Self::WEBRTC_CONNECT_FLOOR_MS);
+                let webrtc_timeout = if policy.force_webrtc() {
+                    connect_timeout.max(Self::WEBRTC_EXPLICIT_PREFERENCE_MS)
+                } else {
+                    connect_timeout.max(Self::WEBRTC_CONNECT_FLOOR_MS)
+                };
                 async move {
                     raced.wait_connected(webrtc_timeout).await?;
                     // Resolve the pair here: a TURN win is relayed, not direct, and must be held
@@ -1676,11 +1695,17 @@ impl Client {
             async move {
                 match (webrtc_fut, direct_futures.is_empty()) {
                     (Some(webrtc_fut), false) => {
+                        let webrtc_window_ms = if policy.force_webrtc() {
+                            Self::relay_fallback_delay_ms()
+                                .max(Self::WEBRTC_EXPLICIT_PREFERENCE_MS)
+                        } else {
+                            Self::relay_fallback_delay_ms()
+                        };
                         race_transports_prefer_webrtc(
                             webrtc_fut,
                             direct_futures,
-                            Self::relay_fallback_delay_ms(),
-                            |r| r.3,
+                            webrtc_window_ms,
+                            |r| r.3 || (policy.force_webrtc() && r.2 == TransportKind::WebRtc),
                         )
                         .await
                     }
@@ -1709,6 +1734,7 @@ impl Client {
         // preferred outcome, not a violation.
         if (interface.is_force_relay() && typ != TransportKind::WebRtc) || conn.is_err() {
             if !policy.allow_relay_fallback() {
+                interface.update_direct(Some(true));
                 bail!("Direct P2P/LAN connection failed (relay fallback disabled by transport policy)");
             }
             if !relay_server.is_empty() {
@@ -2010,8 +2036,8 @@ impl Client {
         quic_fingerprint: &str,
         policy: crate::stream_transport::TransportPolicy,
     ) -> ResultType<(Stream, Option<KcpStream>, TransportKind)> {
-        const UDP_RELAY_HANDSHAKE_TIMEOUT: Duration = Duration::from_millis(1200);
-        let mut udp_relay_timed_out = false;
+        const UDP_RELAY_HANDSHAKE_TIMEOUT: Duration = Duration::from_millis(3500);
+        let mut udp_relay_pairing_timed_out = false;
         let relay_ipv4 = policy.prefer_ipv4_for_relay(ipv4);
         if quic && udp_attempt != 0 && !quic_fingerprint.is_empty() {
             match hbb_common::udp_relay::resolve_relay_udp(
@@ -2023,8 +2049,14 @@ impl Client {
             .await
             {
                 Ok(relay_udp_addr) => {
+                    log::info!(
+                        "Trying QUIC relay via {} (attempt={}, prefer_ipv4={})",
+                        relay_udp_addr,
+                        udp_attempt,
+                        relay_ipv4
+                    );
                     match tokio::time::timeout(
-                        UDP_RELAY_HANDSHAKE_TIMEOUT + Duration::from_millis(300),
+                        UDP_RELAY_HANDSHAKE_TIMEOUT + Duration::from_millis(500),
                         crate::quic_stream::connect_via_udp_relay(
                             relay_udp_addr,
                             &uuid,
@@ -2038,13 +2070,13 @@ impl Client {
                     {
                         Ok(Ok(stream)) => return Ok((stream, None, TransportKind::QuicRelay)),
                         Ok(Err(err)) => {
-                            if err.to_string().to_ascii_lowercase().contains("timed out") {
-                                udp_relay_timed_out = true;
+                            let lower = err.to_string().to_ascii_lowercase();
+                            if lower.contains("pairing") {
+                                udp_relay_pairing_timed_out = true;
                             }
                             log::warn!("QUIC relay failed, trying the next relay transport: {err}");
                         }
                         Err(_) => {
-                            udp_relay_timed_out = true;
                             log::warn!("QUIC relay handshake timed out, trying the next relay transport");
                         }
                     }
@@ -2054,7 +2086,7 @@ impl Client {
                 }
             }
         }
-        if udp && udp_attempt != 0 && !udp_relay_timed_out {
+        if udp && udp_attempt != 0 && !udp_relay_pairing_timed_out {
             // Whenever the host advertised QUIC (`!quic_fingerprint.is_empty()`), it listens
             // for QUIC on `udp_attempt` and concurrently for KCP on `udp_attempt + 1`.
             let kcp_attempt = if !quic_fingerprint.is_empty() {
@@ -2071,6 +2103,13 @@ impl Client {
             .await
             {
                 Ok(relay_udp_addr) => {
+                    log::info!(
+                        "Trying KCP UDP relay via {} (attempt={}, quic_offered={}, prefer_ipv4={})",
+                        relay_udp_addr,
+                        kcp_attempt,
+                        !quic_fingerprint.is_empty(),
+                        relay_ipv4
+                    );
                     match KcpStream::connect_via_udp_relay(
                         relay_udp_addr,
                         &uuid,
@@ -5387,6 +5426,12 @@ pub trait Interface: Send + Clone + 'static + Sized {
             &peer_proto,
             lch.peer_relay,
         );
+        // Peer-card "Always connect via relay" (`peer_relay`) and reconnect-via-relay
+        // take highest priority for initial connection; only non-peer transport relay
+        // (`use_ws()` / proxy) yields to explicit P2P/LAN policy.
+        if lch.peer_relay {
+            return true;
+        }
         if matches!(
             policy.path,
             crate::stream_transport::PathMode::P2pOnly | crate::stream_transport::PathMode::LanOnly
@@ -5470,7 +5515,12 @@ pub trait Interface: Send + Clone + 'static + Sized {
         // force relay
         let errno = errno::errno().0;
         log::error!("Connection closed: {err}({errno})");
-        if direct == Some(true)
+        if err.contains("relay fallback disabled by transport policy")
+            || err.contains("Failed to make direct connection")
+        {
+            relay_hint = true;
+            relay_hint_type = "relay-hint2";
+        } else if direct == Some(true)
             && ((cfg!(windows) && (errno == 10054 || err.contains("10054")))
                 || (!cfg!(windows) && (errno == 104 || err.contains("104")))
                 || (!err.contains("Failed") && err.contains("deadline")))
@@ -5525,6 +5575,7 @@ pub enum Data {
     ResetDecoder(Option<usize>),
     StreamProfileChanged,
     HotSwitchTransport(crate::stream_transport::TransportPolicy),
+    CancelHotSwitchTransport,
     RenameFile((i32, String, String, bool)),
     TakeScreenshot((i32, String)),
 }

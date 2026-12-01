@@ -593,13 +593,31 @@ class QualityMonitor extends StatelessWidget {
   }
 
   String _route(QualityMonitorData data) {
-    final transport = data.transport ?? '-';
+    final rawTransport = (data.transport ?? '').trim();
+    final lower = rawTransport.toLowerCase();
+    final String protocol;
+    if (rawTransport.isEmpty) {
+      protocol = '-';
+    } else if (lower == 'relay' || lower == 'tcp relay' || lower == 'tcp') {
+      protocol = 'TCP';
+    } else if (lower == 'quic relay' || lower == 'quic') {
+      protocol = 'QUIC';
+    } else if (lower == 'relay udp' ||
+        lower == 'kcp relay' ||
+        lower == 'udp relay' ||
+        lower == 'kcp') {
+      protocol = 'KCP';
+    } else if (lower == 'websocket' || lower == 'ws') {
+      protocol = 'WS';
+    } else {
+      protocol = rawTransport;
+    }
     final path = data.direct == 'true'
         ? 'P2P'
         : (data.direct == 'false' ? 'Relay' : '-');
     final family =
         data.ipv6 == 'true' ? 'IPv6' : (data.ipv6 == 'false' ? 'IPv4' : '-');
-    return '$transport · $path · $family';
+    return '$protocol · $path · $family';
   }
 
   @override
@@ -630,12 +648,12 @@ class QualityMonitor extends StatelessWidget {
                           "Bitrate",
                           "${qualityMonitorModel.data.actualBitrate ?? '-'} / "
                               "${qualityMonitorModel.data.targetBitrate ?? '-'} kb/s"),
-                      _row("RTT / Jitter",
-                          "${qualityMonitorModel.data.rtt ?? '-'} / ${qualityMonitorModel.data.jitter ?? '-'} ms"),
                       _row(
                           "Delay",
                           "${qualityMonitorModel.data.delay == null ? '-' : (qualityMonitorModel.data.fps ?? "").replaceAll(' ', '').replaceAll('0', '').isEmpty ? 0 : qualityMonitorModel.data.delay}ms",
                           rightColor: Colors.green),
+                      _row("Net",
+                          "${qualityMonitorModel.data.rtt ?? '-'} / ${qualityMonitorModel.data.jitter ?? '-'} ms"),
                       _row(
                           "Raw loss",
                           qualityMonitorModel.data.loss == null

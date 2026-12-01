@@ -150,6 +150,8 @@ pub struct Remote<T: InvokeUiSession> {
     trusted_device: crate::trusted_devices::client::Session,
     stream_capabilities: Option<StreamCapabilities>,
     profile_dirty: bool,
+    last_test_delay_ms: Option<u32>,
+    test_delay_jitter_ms: f64,
 }
 
 #[derive(Default)]
@@ -206,6 +208,8 @@ impl<T: InvokeUiSession> Remote<T> {
             trusted_device: Default::default(),
             stream_capabilities: None,
             profile_dirty: false,
+            last_test_delay_ms: None,
+            test_delay_jitter_ms: 0.0,
         }
     }
 
@@ -396,6 +400,25 @@ impl<T: InvokeUiSession> Remote<T> {
                 let mut hot_switch_rx: Option<
                     hbb_common::tokio::sync::oneshot::Receiver<ResultType<HotSwitchOutcome>>,
                 > = None;
+                let mut hot_switch_task: Option<tokio::task::JoinHandle<()>> = None;
+                let mut hot_switch_target = String::new();
+
+                fn format_hot_switch_route(
+                    kind: TransportKind,
+                    direct: bool,
+                    family: IpFamily,
+                ) -> String {
+                    let proto = match kind {
+                        TransportKind::QuicDirect | TransportKind::QuicRelay => "QUIC",
+                        TransportKind::KcpDirect | TransportKind::KcpRelay => "KCP",
+                        TransportKind::WebRtc => "WebRTC",
+                        TransportKind::WebSocket => "WS",
+                        TransportKind::TcpRelay | TransportKind::Tcp => "TCP",
+                    };
+                    let path = if direct { "P2P" } else { "Relay" };
+                    let ip = if family == IpFamily::V6 { "IPv6" } else { "IPv4" };
+                    format!("{proto} · {path} · {ip}")
+                }
 
                 loop {
                     tokio::select! {
@@ -406,6 +429,8 @@ impl<T: InvokeUiSession> Remote<T> {
                             }
                         } => {
                             hot_switch_rx = None;
+                            hot_switch_task = None;
+                            let target_label = std::mem::take(&mut hot_switch_target);
                             match switched {
                                 Ok(Ok(mut outcome)) => {
                                     if outcome.stream_type == TransportKind::WebRtc
@@ -446,6 +471,8 @@ impl<T: InvokeUiSession> Remote<T> {
                                     reliable_video_codec.clear();
                                     media_video_generation.clear();
                                     last_expired_frames = 0;
+                                    self.last_test_delay_ms = None;
+                                    self.test_delay_jitter_ms = 0.0;
                                     media_transport_sampler = new_stats.map(|stats| {
                                         crate::stream_transport::TransportStatsSampler::new(
                                             stats,
@@ -463,6 +490,13 @@ impl<T: InvokeUiSession> Remote<T> {
                                         direct,
                                         stream_type.label(),
                                     );
+                                    let actual_route =
+                                        format_hot_switch_route(stream_type, direct, family);
+                                    self.handler.update_hot_switch_status(
+                                        "succeeded",
+                                        &target_label,
+                                        &actual_route,
+                                    );
                                     let mut refresh_misc = Misc::new();
                                     refresh_misc.set_refresh_video(true);
                                     let mut refresh_msg = Message::new();
@@ -479,11 +513,22 @@ impl<T: InvokeUiSession> Remote<T> {
                                     drop(old_kcp);
                                 }
                                 Ok(Err(err)) => {
+                                    let detail = err.to_string();
+                                    self.handler.update_hot_switch_status(
+                                        "failed",
+                                        &target_label,
+                                        &detail,
+                                    );
                                     log::warn!(
-                                        "Make-before-break hot switch failed (active stream preserved): {err}"
+                                        "Make-before-break hot switch failed (active stream preserved): {detail}"
                                     );
                                 }
                                 Err(_) => {
+                                    self.handler.update_hot_switch_status(
+                                        "cancelled",
+                                        &target_label,
+                                        "",
+                                    );
                                     log::warn!(
                                         "Make-before-break hot switch worker cancelled (active stream preserved)"
                                     );
@@ -494,6 +539,93 @@ impl<T: InvokeUiSession> Remote<T> {
                             if let Some(res) = res {
                                 match res {
                                     Err(err) => {
+                                        // If a make-before-break hot switch is committing right as
+                                        // the old transport drops, finish adopting the new stream
+                                        // instead of falsely aborting the session with stream closed.
+                                        if let Some(rx) = hot_switch_rx.take() {
+                                            hot_switch_task = None;
+                                            let target_label = std::mem::take(&mut hot_switch_target);
+                                            if let Ok(Ok(Ok(mut outcome))) =
+                                                tokio::time::timeout(Duration::from_secs(4), rx).await
+                                            {
+                                                if outcome.stream_type == TransportKind::WebRtc
+                                                    && outcome.stream.webrtc_remote_ipv6().await.unwrap_or(false)
+                                                {
+                                                    outcome.family = IpFamily::V6;
+                                                }
+                                                let new_secured = outcome.stream.is_secured();
+                                                let mut new_media = outcome.stream.take_media_datagrams();
+                                                let new_stats = new_media.as_ref().map(|m| m.stats_handle());
+                                                if new_media.is_some()
+                                                    && crate::stream_transport::datagram_media_enabled()
+                                                {
+                                                    let max_datagram = new_media
+                                                        .as_ref()
+                                                        .map(|m| m.max_datagram_size())
+                                                        .unwrap_or_default();
+                                                    let mut dm = DatagramMedia::new();
+                                                    dm.enabled = true;
+                                                    dm.fec = crate::stream_transport::media_fec_enabled();
+                                                    dm.max_datagram = max_datagram as u32;
+                                                    let mut misc = Misc::new();
+                                                    misc.set_datagram_media(dm);
+                                                    let mut msg = Message::new();
+                                                    msg.set_misc(misc);
+                                                    allow_err!(outcome.stream.send(&msg).await);
+                                                } else {
+                                                    new_media = None;
+                                                }
+                                                let old_peer = std::mem::replace(&mut peer, outcome.stream);
+                                                let old_kcp = std::mem::replace(&mut kcp, outcome.kcp);
+                                                direct = outcome.direct;
+                                                stream_type = outcome.stream_type;
+                                                family = outcome.family;
+                                                media_datagrams = new_media;
+                                                media_reassembler.clear();
+                                                reliable_video_codec.clear();
+                                                media_video_generation.clear();
+                                                last_expired_frames = 0;
+                                                self.last_test_delay_ms = None;
+                                                self.test_delay_jitter_ms = 0.0;
+                                                media_transport_sampler = new_stats.map(|stats| {
+                                                    crate::stream_transport::TransportStatsSampler::new(
+                                                        stats,
+                                                        outcome.epoch,
+                                                    )
+                                                });
+                                                media_loss_sampler =
+                                                    crate::stream_transport::MediaLossSampler::default();
+                                                last_rx_progress = peer.rx_progress();
+                                                webrtc_suspect_since = None;
+                                                last_recv_time = Instant::now();
+                                                self.handler.update_direct(Some(direct));
+                                                self.handler.set_connection_type(
+                                                    new_secured,
+                                                    direct,
+                                                    stream_type.label(),
+                                                );
+                                                let actual_route =
+                                                    format_hot_switch_route(stream_type, direct, family);
+                                                self.handler.update_hot_switch_status(
+                                                    "succeeded",
+                                                    &target_label,
+                                                    &actual_route,
+                                                );
+                                                let mut refresh_misc = Misc::new();
+                                                refresh_misc.set_refresh_video(true);
+                                                let mut refresh_msg = Message::new();
+                                                refresh_msg.set_misc(refresh_misc);
+                                                allow_err!(peer.send(&refresh_msg).await);
+                                                drop(old_peer);
+                                                drop(old_kcp);
+                                                continue;
+                                            }
+                                            self.handler.update_hot_switch_status(
+                                                "failed",
+                                                &target_label,
+                                                &err.to_string(),
+                                            );
+                                        }
                                         self.handler.on_establish_connection_error(err.to_string());
                                         break;
                                     }
@@ -517,6 +649,90 @@ impl<T: InvokeUiSession> Remote<T> {
                                     }
                                 }
                             } else {
+                                if let Some(rx) = hot_switch_rx.take() {
+                                    hot_switch_task = None;
+                                    let target_label = std::mem::take(&mut hot_switch_target);
+                                    if let Ok(Ok(Ok(mut outcome))) =
+                                        tokio::time::timeout(Duration::from_secs(4), rx).await
+                                    {
+                                        if outcome.stream_type == TransportKind::WebRtc
+                                            && outcome.stream.webrtc_remote_ipv6().await.unwrap_or(false)
+                                        {
+                                            outcome.family = IpFamily::V6;
+                                        }
+                                        let new_secured = outcome.stream.is_secured();
+                                        let mut new_media = outcome.stream.take_media_datagrams();
+                                        let new_stats = new_media.as_ref().map(|m| m.stats_handle());
+                                        if new_media.is_some()
+                                            && crate::stream_transport::datagram_media_enabled()
+                                        {
+                                            let max_datagram = new_media
+                                                .as_ref()
+                                                .map(|m| m.max_datagram_size())
+                                                .unwrap_or_default();
+                                            let mut dm = DatagramMedia::new();
+                                            dm.enabled = true;
+                                            dm.fec = crate::stream_transport::media_fec_enabled();
+                                            dm.max_datagram = max_datagram as u32;
+                                            let mut misc = Misc::new();
+                                            misc.set_datagram_media(dm);
+                                            let mut msg = Message::new();
+                                            msg.set_misc(misc);
+                                            allow_err!(outcome.stream.send(&msg).await);
+                                        } else {
+                                            new_media = None;
+                                        }
+                                        let old_peer = std::mem::replace(&mut peer, outcome.stream);
+                                        let old_kcp = std::mem::replace(&mut kcp, outcome.kcp);
+                                        direct = outcome.direct;
+                                        stream_type = outcome.stream_type;
+                                        family = outcome.family;
+                                        media_datagrams = new_media;
+                                        media_reassembler.clear();
+                                        reliable_video_codec.clear();
+                                        media_video_generation.clear();
+                                        last_expired_frames = 0;
+                                        self.last_test_delay_ms = None;
+                                        self.test_delay_jitter_ms = 0.0;
+                                        media_transport_sampler = new_stats.map(|stats| {
+                                            crate::stream_transport::TransportStatsSampler::new(
+                                                stats,
+                                                outcome.epoch,
+                                            )
+                                        });
+                                        media_loss_sampler =
+                                            crate::stream_transport::MediaLossSampler::default();
+                                        last_rx_progress = peer.rx_progress();
+                                        webrtc_suspect_since = None;
+                                        last_recv_time = Instant::now();
+                                        self.handler.update_direct(Some(direct));
+                                        self.handler.set_connection_type(
+                                            new_secured,
+                                            direct,
+                                            stream_type.label(),
+                                        );
+                                        let actual_route =
+                                            format_hot_switch_route(stream_type, direct, family);
+                                        self.handler.update_hot_switch_status(
+                                            "succeeded",
+                                            &target_label,
+                                            &actual_route,
+                                        );
+                                        let mut refresh_misc = Misc::new();
+                                        refresh_misc.set_refresh_video(true);
+                                        let mut refresh_msg = Message::new();
+                                        refresh_msg.set_misc(refresh_misc);
+                                        allow_err!(peer.send(&refresh_msg).await);
+                                        drop(old_peer);
+                                        drop(old_kcp);
+                                        continue;
+                                    }
+                                    self.handler.update_hot_switch_status(
+                                        "failed",
+                                        &target_label,
+                                        "Reset by the peer",
+                                    );
+                                }
                                 if self.handler.is_restarting_remote_device() {
                                     log::info!("Restart remote device");
                                     self.handler.msgbox("restarting", "Restarting remote device", "Connection in progress. Please wait.", "");
@@ -584,11 +800,31 @@ impl<T: InvokeUiSession> Remote<T> {
                             }
                         }                        d = self.receiver.recv() => {
                             if let Some(d) = d {
+                                if let Data::CancelHotSwitchTransport = d {
+                                    if let Some(handle) = hot_switch_task.take() {
+                                        handle.abort();
+                                    }
+                                    hot_switch_rx = None;
+                                    let target_label = std::mem::take(&mut hot_switch_target);
+                                    if !target_label.is_empty() {
+                                        self.handler.update_hot_switch_status(
+                                            "cancelled",
+                                            &target_label,
+                                            "",
+                                        );
+                                        log::info!(
+                                            "Cancelled in-flight make-before-break hot switch to {}",
+                                            target_label
+                                        );
+                                    }
+                                    continue;
+                                }
                                 if let Data::HotSwitchTransport(target_policy) = d {
                                     if hot_switch_rx.is_some() {
                                         log::info!("Make-before-break hot switch already in progress, ignoring duplicate request");
                                         continue;
                                     }
+                                    let target_label = target_policy.display_label();
                                     let token_bytes: [u8; 16] = hbb_common::rand::random();
                                     let migration_token = hex::encode(token_bytes);
                                     let next_epoch = crate::stream_transport::next_transport_epoch();
@@ -602,10 +838,21 @@ impl<T: InvokeUiSession> Remote<T> {
                                     prep_msg.set_misc(prep_misc);
                                     if let Err(err) = peer.send(&prep_msg).await {
                                         log::warn!("Failed to send hot-switch PREPARE: {err}");
+                                        self.handler.update_hot_switch_status(
+                                            "failed",
+                                            &target_label,
+                                            &err.to_string(),
+                                        );
                                         continue;
                                     }
                                     let (tx, rx) = hbb_common::tokio::sync::oneshot::channel();
                                     hot_switch_rx = Some(rx);
+                                    hot_switch_target = target_label.clone();
+                                    self.handler.update_hot_switch_status(
+                                        "trying",
+                                        &target_label,
+                                        "",
+                                    );
                                     let peer_id = self.handler.get_id();
                                     let dial_key = key.to_owned();
                                     let dial_token = token.to_owned();
@@ -619,10 +866,10 @@ impl<T: InvokeUiSession> Remote<T> {
                                         next_epoch,
                                         stream_type.label()
                                     );
-                                    tokio::spawn(async move {
+                                    hot_switch_task = Some(tokio::spawn(async move {
                                         let res: ResultType<HotSwitchOutcome> = async {
                                             let (
-                                                (mut new_stream, new_direct, _pk, new_kcp, new_type, new_family),
+                                                (mut new_stream, new_direct, _pk, new_kcp, new_type, mut new_family),
                                                 _,
                                             ) = tokio::time::timeout(
                                                 Duration::from_secs(12),
@@ -636,6 +883,19 @@ impl<T: InvokeUiSession> Remote<T> {
                                             )
                                             .await
                                             .map_err(|_| hbb_common::anyhow::anyhow!("hot-switch dial timed out"))??;
+
+                                            if new_type == TransportKind::WebRtc
+                                                && new_stream.webrtc_remote_ipv6().await.unwrap_or(false)
+                                            {
+                                                new_family = IpFamily::V6;
+                                            }
+                                            if let Err(reason) = target_policy
+                                                .verify_hot_switch_outcome(new_type, new_direct, new_family)
+                                            {
+                                                drop(new_stream);
+                                                drop(new_kcp);
+                                                hbb_common::bail!(reason);
+                                            }
 
                                             let mut adopt = TransportMigration::new();
                                             adopt.action = transport_migration::Action::ADOPT.into();
@@ -691,7 +951,7 @@ impl<T: InvokeUiSession> Remote<T> {
                                         }
                                         .await;
                                         let _ = tx.send(res);
-                                    });
+                                    }));
                                     continue;
                                 }
                                 if !self.handle_msg_from_ui(d, &mut peer).await {
@@ -815,6 +1075,16 @@ impl<T: InvokeUiSession> Remote<T> {
                             let relay_stats = kcp
                                 .as_ref()
                                 .and_then(|stream| stream.udp_relay_stats());
+                            let fallback_rtt = self.last_test_delay_ms;
+                            let fallback_jitter = fallback_rtt
+                                .map(|_| self.test_delay_jitter_ms.round().max(0.0) as u32);
+                            let effective_rtt = transport_sample
+                                .map(|s| s.rtt_ms)
+                                .filter(|&v| v > 0)
+                                .or(fallback_rtt);
+                            let effective_jitter = transport_sample
+                                .and_then(|s| (s.rtt_ms > 0 || s.jitter_ms > 0).then_some(s.jitter_ms))
+                                .or(fallback_jitter);
                             self.handler.update_quality_status(QualityStatus {
                                 speed: Some(speed),
                                 fps,
@@ -825,8 +1095,8 @@ impl<T: InvokeUiSession> Remote<T> {
                                 ipv6: Some(family == IpFamily::V6),
                                 rendered_fps: Some(rendered_fps),
                                 queue_frames: Some(max_queued_frames),
-                                rtt_ms: transport_sample.map(|s| s.rtt_ms),
-                                jitter_ms: transport_sample.map(|s| s.jitter_ms),
+                                rtt_ms: effective_rtt,
+                                jitter_ms: effective_jitter,
                                 loss: transport_sample
                                     .map(|s| s.raw_loss_ppm as f64 / 10_000.0),
                                 repaired_loss_ppm: media_datagrams
@@ -1826,7 +2096,7 @@ impl<T: InvokeUiSession> Remote<T> {
             Data::StreamProfileChanged => {
                 self.profile_dirty = true;
             }
-            Data::HotSwitchTransport(_) => {}
+            Data::HotSwitchTransport(_) | Data::CancelHotSwitchTransport => {}
             Data::TakeScreenshot((display, sid)) => {
                 let mut msg = Message::new();
                 msg.set_screenshot_request(ScreenshotRequest {
@@ -3054,6 +3324,19 @@ impl<T: InvokeUiSession> Remote<T> {
                     _ => {}
                 },
                 Some(message::Union::TestDelay(t)) => {
+                    if !t.from_client && t.last_delay > 0 {
+                        let rtt = t.last_delay as u32;
+                        if let Some(prev) = self.last_test_delay_ms {
+                            let delta = rtt.abs_diff(prev) as f64;
+                            self.test_delay_jitter_ms += (delta - self.test_delay_jitter_ms) / 4.0;
+                        }
+                        self.last_test_delay_ms = Some(rtt);
+                        self.handler.update_quality_status(QualityStatus {
+                            rtt_ms: Some(rtt),
+                            jitter_ms: Some(self.test_delay_jitter_ms.round().max(0.0) as u32),
+                            ..Default::default()
+                        });
+                    }
                     self.handler.handle_test_delay(t, peer).await;
                 }
                 Some(message::Union::AudioFrame(frame)) => {

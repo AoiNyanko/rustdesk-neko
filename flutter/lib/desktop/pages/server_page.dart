@@ -89,6 +89,12 @@ class _DesktopServerPageState extends State<DesktopServerPage>
     _closingCm = true;
     Future<void> teardown() async {
       if (!fromEmptyTabs) {
+        if (isWindows) {
+          // Stop accepting new incoming sessions on \\.\pipe\RustDesk\query_cm BEFORE
+          // waiting for closeAll()'s flush delay, while keeping existing client pipe tasks
+          // alive so Data::Close flushes cleanly.
+          await bind.cmCloseConnectionWindow(connId: 0);
+        }
         // Other platforms keep the old behaviour exactly: the ambiguity this guards against is a
         // Linux session logout, which closes every window in the session.
         final byOperator = _cmClosedByOperator || !isLinux;

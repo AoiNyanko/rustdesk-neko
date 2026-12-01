@@ -655,6 +655,10 @@ impl<T: InvokeUiSession> Session<T> {
             self.send(Data::HotSwitchTransport(policy));
             return;
         }
+        if k.eq("hot-switch-cancel") {
+            self.send(Data::CancelHotSwitchTransport);
+            return;
+        }
         if k.eq("stream-profile-session") {
             let mut lc = self.lc.write().unwrap();
             let trimmed = v.trim();
@@ -1746,6 +1750,7 @@ pub trait InvokeUiSession: Send + Sync + Clone + 'static + Sized + Default {
     fn set_permission(&self, name: &str, value: bool);
     fn close_success(&self);
     fn update_quality_status(&self, qs: QualityStatus);
+    fn update_hot_switch_status(&self, _state: &str, _target: &str, _detail: &str) {}
     fn set_connection_type(&self, is_secured: bool, direct: bool, stream_type: &str);
     fn set_fingerprint(&self, fingerprint: String);
     fn job_error(&self, id: i32, err: String, file_num: i32);

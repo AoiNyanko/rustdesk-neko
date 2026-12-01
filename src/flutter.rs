@@ -804,6 +804,14 @@ impl InvokeUiSession for FlutterHandler {
         );
     }
 
+    fn update_hot_switch_status(&self, state: &str, target: &str, detail: &str) {
+        self.push_event(
+            "hot_switch_status",
+            &[("state", state), ("target", target), ("detail", detail)],
+            &[],
+        );
+    }
+
     fn set_connection_type(&self, is_secured: bool, direct: bool, stream_type: &str) {
         self.push_event(
             "connection_ready",

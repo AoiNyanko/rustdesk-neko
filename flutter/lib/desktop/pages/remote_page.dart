@@ -1016,7 +1016,8 @@ class _RemotePageState extends State<RemotePage>
     ];
 
     if (!_ffi.canvasModel.cursorEmbedded) {
-      paints.add(Obx(() => _showRemoteCursor.isFalse ||
+      paints.add(Obx(() => (!_showRemoteCursor.isTrue &&
+                  !_ffi.inputModel.relativeMouseMode.value) ||
               (_remoteCursorMoved.isFalse &&
                   !_ffi.inputModel.relativeMouseMode.value)
           ? Offstage()
@@ -1031,6 +1032,16 @@ class _RemotePageState extends State<RemotePage>
         right: 10,
         child: IgnorePointer(
           child: QualityMonitor(_ffi.qualityMonitorModel),
+        ),
+      ),
+    );
+    paints.add(
+      Positioned(
+        top: 46,
+        left: 0,
+        right: 0,
+        child: Center(
+          child: _HotSwitchBanner(ffi: _ffi),
         ),
       ),
     );
@@ -1532,6 +1543,124 @@ class CursorPaint extends StatelessWidget {
         x: x,
         y: y,
         scale: scale,
+      ),
+    );
+  }
+}
+
+class _HotSwitchBanner extends StatelessWidget {
+  final FFI ffi;
+  const _HotSwitchBanner({required this.ffi});
+
+  @override
+  Widget build(BuildContext context) {
+    return ChangeNotifierProvider.value(
+      value: ffi.qualityMonitorModel,
+      child: Consumer<QualityMonitorModel>(
+        builder: (context, model, child) {
+          final state = model.hotSwitchState;
+          if (state == 'idle') {
+            return const SizedBox.shrink();
+          }
+          final target = model.hotSwitchTarget;
+          final detail = model.hotSwitchDetail;
+          final Color accent;
+          final Widget leading;
+          final String text;
+          if (state == 'trying') {
+            accent = Colors.lightBlueAccent;
+            leading = const SizedBox(
+              width: 14,
+              height: 14,
+              child: CircularProgressIndicator(
+                strokeWidth: 2,
+                color: Colors.lightBlueAccent,
+              ),
+            );
+            text =
+                '${translate('Trying to switch transport to')} ${target.isEmpty ? '...' : target}';
+          } else if (state == 'succeeded') {
+            accent = Colors.greenAccent;
+            leading = const Icon(Icons.check_circle_outline,
+                size: 16, color: Colors.greenAccent);
+            text =
+                '${translate('Switched transport seamlessly to')} ${detail.isEmpty ? target : detail}';
+          } else if (state == 'cancelled') {
+            accent = Colors.white70;
+            leading = const Icon(Icons.info_outline,
+                size: 16, color: Colors.white70);
+            text = translate('Transport switch cancelled (active connection kept)');
+          } else {
+            accent = Colors.amberAccent;
+            leading = const Icon(Icons.warning_amber_rounded,
+                size: 16, color: Colors.amberAccent);
+            final prefix =
+                translate('Transport switch failed (active connection kept)');
+            text = detail.isEmpty ? prefix : '$prefix: $detail';
+          }
+          final content = Material(
+            color: Colors.transparent,
+            child: Container(
+              constraints: const BoxConstraints(maxWidth: 520),
+              padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 7),
+              decoration: BoxDecoration(
+                color: const Color(0xD9181A1F),
+                borderRadius: BorderRadius.circular(20),
+                border: Border.all(color: accent.withOpacity(0.55), width: 1),
+                boxShadow: const [
+                  BoxShadow(
+                    color: Colors.black38,
+                    blurRadius: 10,
+                    offset: Offset(0, 3),
+                  ),
+                ],
+              ),
+              child: Row(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  leading,
+                  const SizedBox(width: 8),
+                  Flexible(
+                    child: Text(
+                      text,
+                      style: const TextStyle(
+                        color: Colors.white,
+                        fontSize: 12.5,
+                        fontWeight: FontWeight.w500,
+                      ),
+                      maxLines: 2,
+                      overflow: TextOverflow.ellipsis,
+                    ),
+                  ),
+                  if (state == 'trying') ...[
+                    const SizedBox(width: 10),
+                    InkWell(
+                      onTap: () => cancelHotSwitchTransport(ffi),
+                      borderRadius: BorderRadius.circular(12),
+                      child: Container(
+                        padding: const EdgeInsets.symmetric(
+                            horizontal: 8, vertical: 3),
+                        decoration: BoxDecoration(
+                          color: Colors.white.withOpacity(0.14),
+                          borderRadius: BorderRadius.circular(12),
+                        ),
+                        child: Text(
+                          translate('Cancel'),
+                          style: const TextStyle(
+                            color: Colors.white,
+                            fontSize: 12,
+                            fontWeight: FontWeight.w600,
+                          ),
+                        ),
+                      ),
+                    ),
+                  ],
+                ],
+              ),
+            ),
+          );
+          return state == 'trying' ? content : IgnorePointer(child: content);
+        },
       ),
     );
   }

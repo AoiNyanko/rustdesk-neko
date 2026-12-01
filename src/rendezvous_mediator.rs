@@ -890,6 +890,10 @@ impl RendezvousMediator {
             }
         }
         let uuid = Uuid::new_v4().to_string();
+        let offer_udp_relay = !relay && !crate::is_udp_disabled();
+        let offer_quic_relay =
+            offer_udp_relay && crate::stream_transport::quic_listener_allowed();
+        let udp_attempt = if offer_udp_relay { 1 } else { 0 };
         self.create_relay(
             fla.socket_addr.into(),
             relay_server,
@@ -900,9 +904,9 @@ impl RendezvousMediator {
             socket_addr_v6,
             String::new(),
             meta,
-            false,
-            0,
-            false,
+            offer_udp_relay,
+            udp_attempt,
+            offer_quic_relay,
         )
         .await
     }

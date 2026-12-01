@@ -395,6 +395,8 @@ class FfiModel with ChangeNotifier {
         parent.target?.serverModel.onClientRemove(evt);
       } else if (name == 'update_quality_status') {
         parent.target?.qualityMonitorModel.updateQualityStatus(evt);
+      } else if (name == 'hot_switch_status') {
+        parent.target?.qualityMonitorModel.updateHotSwitchStatus(evt);
       } else if (name == 'update_block_input_state') {
         updateBlockInputState(evt, peerId);
       } else if (name == 'update_privacy_mode') {
@@ -3929,9 +3931,58 @@ class QualityMonitorModel with ChangeNotifier {
   QualityMonitorModel(this.parent);
   var _show = false;
   final _data = QualityMonitorData();
+  String _hotSwitchState = 'idle';
+  String _hotSwitchTarget = '';
+  String _hotSwitchDetail = '';
+  Timer? _hotSwitchDismissTimer;
 
   bool get show => _show;
   QualityMonitorData get data => _data;
+  String get hotSwitchState => _hotSwitchState;
+  String get hotSwitchTarget => _hotSwitchTarget;
+  String get hotSwitchDetail => _hotSwitchDetail;
+
+  void updateHotSwitchStatus(Map<String, dynamic> evt) {
+    final state = (evt['state'] ?? '').toString();
+    final target = (evt['target'] ?? '').toString();
+    final detail = (evt['detail'] ?? '').toString();
+    _hotSwitchDismissTimer?.cancel();
+    _hotSwitchDismissTimer = null;
+    _hotSwitchState = state.isEmpty ? 'idle' : state;
+    _hotSwitchTarget = target;
+    _hotSwitchDetail = detail;
+    notifyListeners();
+    if (_hotSwitchState == 'succeeded' ||
+        _hotSwitchState == 'failed' ||
+        _hotSwitchState == 'cancelled') {
+      final delay = _hotSwitchState == 'failed'
+          ? const Duration(milliseconds: 4500)
+          : const Duration(milliseconds: 2800);
+      _hotSwitchDismissTimer = Timer(delay, () {
+        _hotSwitchState = 'idle';
+        _hotSwitchTarget = '';
+        _hotSwitchDetail = '';
+        notifyListeners();
+      });
+    }
+  }
+
+  void dismissHotSwitchStatus() {
+    _hotSwitchDismissTimer?.cancel();
+    _hotSwitchDismissTimer = null;
+    if (_hotSwitchState != 'idle') {
+      _hotSwitchState = 'idle';
+      _hotSwitchTarget = '';
+      _hotSwitchDetail = '';
+      notifyListeners();
+    }
+  }
+
+  @override
+  void dispose() {
+    _hotSwitchDismissTimer?.cancel();
+    super.dispose();
+  }
 
   // Only a WebRTC session on the web names its transport here: web has no
   // session tab to show it on (the desktop tab's tooltip already does), and

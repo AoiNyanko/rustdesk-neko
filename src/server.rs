@@ -434,8 +434,8 @@ async fn create_relay_connection_(
     } else {
         None
     };
-    const UDP_RELAY_HANDSHAKE_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(2500);
-    const TCP_RELAY_HEADSTART_DELAY: std::time::Duration = std::time::Duration::from_millis(200);
+    const UDP_RELAY_HANDSHAKE_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(4500);
+    const TCP_RELAY_HEADSTART_DELAY: std::time::Duration = std::time::Duration::from_millis(600);
     if let Some(relay_udp_addr) = relay_udp_addr {
         let quic_offered = quic_material.is_some();
         let kcp_attempt = if quic_offered {
