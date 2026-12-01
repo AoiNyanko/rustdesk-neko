@@ -50,12 +50,35 @@ impl std::error::Error for SendError {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ProbeResult {
+    Ready,
+    NotFound,
+    OpenFailed,
+}
+
 pub(crate) struct GvInputDevice {
     handle: OwnedHandle,
     own_buttons: u8,
+    own_modifiers: u8,
+    own_keys: [u8; 6],
 }
 
 impl GvInputDevice {
+    pub(crate) fn probe() -> ProbeResult {
+        match unique_device_path() {
+            Ok(path) => match open_path(&path, GENERIC_WRITE) {
+                Ok(handle) => match matches_device(&handle) {
+                    Ok(true) => ProbeResult::Ready,
+                    _ => ProbeResult::OpenFailed,
+                },
+                Err(_) => ProbeResult::OpenFailed,
+            },
+            Err(err) if err.kind() == io::ErrorKind::NotFound => ProbeResult::NotFound,
+            Err(_) => ProbeResult::OpenFailed,
+        }
+    }
+
     pub(crate) fn open() -> io::Result<Self> {
         let path = unique_device_path()?;
         let handle = open_path(&path, GENERIC_WRITE)?;
@@ -68,6 +91,8 @@ impl GvInputDevice {
         Ok(Self {
             handle,
             own_buttons: 0,
+            own_modifiers: 0,
+            own_keys: [0; 6],
         })
     }
 
@@ -84,7 +109,7 @@ impl GvInputDevice {
         })?;
         let mut completed_reports = 0;
         for report in reports {
-            self.submit(&report).map_err(|error| SendError {
+            self.submit_mouse(&report).map_err(|error| SendError {
                 error,
                 completed_reports,
             })?;
@@ -93,18 +118,40 @@ impl GvInputDevice {
         Ok(completed_reports)
     }
 
+    pub(crate) fn send_keyboard(&mut self, modifiers: u8, keys: [u8; 6]) -> io::Result<()> {
+        if keys.iter().any(|&usage| usage > MAX_HID_KEYBOARD_USAGE) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "gvinput keyboard usage exceeds legacy descriptor range (0x00..=0x65)",
+            ));
+        }
+        let report = encode_keyboard_report(modifiers, &keys);
+        self.submit_keyboard(&report)
+    }
+
     pub(crate) fn release(&mut self) -> io::Result<()> {
+        let mut first_err = None;
         if self.own_buttons != 0 {
-            self.submit(&encode_report(0, 0, 0, 0))?;
+            if let Err(err) = self.submit_mouse(&encode_report(0, 0, 0, 0)) {
+                first_err = Some(err);
+            }
+        }
+        if self.own_modifiers != 0 || self.own_keys != [0; 6] {
+            if let Err(err) = self.submit_keyboard(&encode_keyboard_report(0, &[0; 6])) {
+                if first_err.is_none() {
+                    first_err = Some(err);
+                }
+            }
+        }
+        if let Some(err) = first_err {
+            return Err(err);
         }
         Ok(())
     }
 
-    fn submit(&mut self, report: &Report) -> io::Result<()> {
+    fn write_report(&mut self, report: &Report) -> io::Result<()> {
         let mut written = 0;
-        // A failed write can still be ambiguous; retain any possibly pressed buttons
-        // until a successful state snapshot confirms their release.
-        self.own_buttons |= report[3];
+        let inner_len = u32::from(report[1]);
         // This is a synchronous normal HID output report; no buffer outlives the call.
         let success = unsafe {
             WriteFile(
@@ -118,13 +165,38 @@ impl GvInputDevice {
         if success == 0 {
             return Err(io::Error::last_os_error());
         }
-        if written != 5 && written != 65 {
+        if written != inner_len && written != 65 {
             return Err(io::Error::new(
                 io::ErrorKind::WriteZero,
-                format!("unexpected gvinput report completion length: {written}"),
+                format!(
+                    "unexpected gvinput report completion length: {written} (expected {inner_len} or 65)"
+                ),
             ));
         }
+        Ok(())
+    }
+
+    fn submit_mouse(&mut self, report: &Report) -> io::Result<()> {
+        // A failed write can still be ambiguous; retain any possibly pressed buttons
+        // until a successful state snapshot confirms their release.
+        self.own_buttons |= report[3];
+        self.write_report(report)?;
         self.own_buttons = report[3];
+        Ok(())
+    }
+
+    fn submit_keyboard(&mut self, report: &Report) -> io::Result<()> {
+        self.own_modifiers |= report[3];
+        for &usage in &report[5..11] {
+            if usage != 0 && !self.own_keys.contains(&usage) {
+                if let Some(slot) = self.own_keys.iter_mut().find(|k| **k == 0) {
+                    *slot = usage;
+                }
+            }
+        }
+        self.write_report(report)?;
+        self.own_modifiers = report[3];
+        self.own_keys.copy_from_slice(&report[5..11]);
         Ok(())
     }
 }
@@ -137,9 +209,18 @@ impl Drop for GvInputDevice {
     }
 }
 
+pub(crate) const MAX_HID_KEYBOARD_USAGE: u8 = 0x65;
+
 fn encode_report(buttons: u8, dx: i8, dy: i8, wheel: i8) -> Report {
     let mut report = [0; 65];
     report[..7].copy_from_slice(&[0x40, 5, 4, buttons, dx as u8, dy as u8, wheel as u8]);
+    report
+}
+
+fn encode_keyboard_report(modifiers: u8, keys: &[u8; 6]) -> Report {
+    let mut report = [0; 65];
+    report[..5].copy_from_slice(&[0x40, 9, 7, modifiers, 0]);
+    report[5..11].copy_from_slice(keys);
     report
 }
 
@@ -383,6 +464,16 @@ mod tests {
         let reports: Vec<_> = Reports::new(1, 0, 0, 0).unwrap().collect();
         assert_eq!(reports.len(), 1);
         assert_eq!(&reports[0][..7], &[0x40, 5, 4, 1, 0, 0, 0]);
+    }
+
+    #[test]
+    fn encodes_keyboard_report_with_modifiers_and_6kro_keys() {
+        let report = encode_keyboard_report(0x03, &[0x1A, 0x04, 0x16, 0x07, 0x2C, 0x00]);
+        assert_eq!(
+            &report[..11],
+            &[0x40, 9, 7, 0x03, 0x00, 0x1A, 0x04, 0x16, 0x07, 0x2C, 0x00]
+        );
+        assert!(report[11..].iter().all(|v| *v == 0));
     }
 
     #[test]

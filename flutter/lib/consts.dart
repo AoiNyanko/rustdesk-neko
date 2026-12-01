@@ -29,6 +29,13 @@ const String kPlatformAdditionsAmyuniVirtualDisplays =
 const String kPlatformAdditionsHasFileClipboard = "has_file_clipboard";
 const String kPlatformAdditionsSupportedPrivacyModeImpl =
     "supported_privacy_mode_impl";
+const String kPlatformAdditionsGameMouseVhidStatus = "game_mouse_vhid_status";
+
+const String kGameMouseVhidReady = 'ready';
+const String kGameMouseVhidDisabled = 'disabled';
+const String kGameMouseVhidDriverMissing = 'driver_missing';
+const String kGameMouseVhidAccessError = 'access_error';
+const String kGameMouseVhidUnsupportedPlatform = 'unsupported_platform';
 
 const String kPrivacyModeImplMag = 'privacy_mode_impl_mag';
 const String kPrivacyModeImplExcludeFromCapture =

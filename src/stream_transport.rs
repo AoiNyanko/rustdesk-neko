@@ -16,6 +16,9 @@ pub const MEDIA_FRAGMENT_PAYLOAD_MAX: usize = MEDIA_DATAGRAM_MAX - MEDIA_PACKET_
 pub const MEDIA_FLAG_KEYFRAME: u16 = 1 << 0;
 pub const MEDIA_FLAG_FEC_PRESENT: u16 = 1 << 1;
 pub const MEDIA_FLAG_FEC_PARITY: u16 = 1 << 2;
+/// Marks a parity packet encoded with GF(2^8) Cauchy Reed-Solomon (`fec_parity_index`,
+/// `fec_parity_count` carried in header bytes 38..40). When unset, legacy single-parity XOR applies.
+pub const MEDIA_FLAG_FEC_RS: u16 = 1 << 3;
 pub const MEDIA_FEC_DEFAULT_GROUP: usize = 8;
 const MEDIA_COMPLETED_CACHE_MAX: usize = 256;
 
@@ -64,6 +67,316 @@ impl TransportKind {
 pub enum IpFamily {
     V4,
     V6,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum PathMode {
+    #[default]
+    Auto,
+    P2pOnly,
+    LanOnly,
+    RelayOnly,
+    ForceRelay,
+}
+
+impl PathMode {
+    pub fn parse(raw: &str) -> Self {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "p2p" | "p2p-only" | "direct" => Self::P2pOnly,
+            "lan" | "lan-only" => Self::LanOnly,
+            "relay" | "relay-only" => Self::RelayOnly,
+            "force-relay" | "forcerelay" | "force_relay" => Self::ForceRelay,
+            _ => Self::Auto,
+        }
+    }
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::P2pOnly => "p2p",
+            Self::LanOnly => "lan",
+            Self::RelayOnly => "relay",
+            Self::ForceRelay => "force-relay",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum IpPreference {
+    #[default]
+    Auto,
+    V4Only,
+    V6Only,
+}
+
+impl IpPreference {
+    pub fn parse(raw: &str) -> Self {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "ipv4" | "v4" | "4" => Self::V4Only,
+            "ipv6" | "v6" | "6" => Self::V6Only,
+            _ => Self::Auto,
+        }
+    }
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::V4Only => "ipv4",
+            Self::V6Only => "ipv6",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ProtocolPreference {
+    #[default]
+    Native,
+    Auto,
+    Quic,
+    QuicRelay,
+    Kcp,
+    KcpRelay,
+    WebRtc,
+    WebSocket,
+    Tcp,
+}
+
+impl ProtocolPreference {
+    pub fn parse(raw: &str) -> Self {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "auto" => Self::Auto,
+            "quic" => Self::Quic,
+            "quic-relay" | "quic_relay" => Self::QuicRelay,
+            "kcp" => Self::Kcp,
+            "kcp-relay" | "kcp_relay" | "udp-relay" | "udp_relay" => Self::KcpRelay,
+            "webrtc" => Self::WebRtc,
+            "ws" | "websocket" => Self::WebSocket,
+            "tcp" | "traditional" => Self::Tcp,
+            _ => Self::Native,
+        }
+    }
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Native => "native",
+            Self::Auto => "auto",
+            Self::Quic => "quic",
+            Self::QuicRelay => "quic-relay",
+            Self::Kcp => "kcp",
+            Self::KcpRelay => "kcp-relay",
+            Self::WebRtc => "webrtc",
+            Self::WebSocket => "ws",
+            Self::Tcp => "tcp",
+        }
+    }
+}
+
+/// Structured per-connection transport selection policy supporting orthogonal control over
+/// route path (Auto / P2P / LAN / Relay / ForceRelay), IP family (Auto / IPv4 / IPv6),
+/// and wire protocol (Auto / QUIC / KCP / WebRTC / WS / TCP).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct TransportPolicy {
+    pub path: PathMode,
+    pub ip: IpPreference,
+    pub protocol: ProtocolPreference,
+}
+
+impl TransportPolicy {
+    pub fn from_global() -> Self {
+        let path_raw = config_string("stream-path-mode");
+        let ip_raw = config_string("stream-ip-family");
+        let proto_raw = stream_transport_pref();
+        Self {
+            path: PathMode::parse(&path_raw),
+            ip: IpPreference::parse(&ip_raw),
+            protocol: ProtocolPreference::parse(&proto_raw),
+        }
+    }
+
+    pub fn from_peer_and_global(
+        peer_path: &str,
+        peer_ip: &str,
+        peer_proto: &str,
+        force_relay_flag: bool,
+    ) -> Self {
+        let mut policy = Self::from_global();
+        if !peer_path.trim().is_empty() {
+            policy.path = PathMode::parse(peer_path);
+        }
+        if !peer_ip.trim().is_empty() {
+            policy.ip = IpPreference::parse(peer_ip);
+        }
+        if !peer_proto.trim().is_empty() {
+            policy.protocol = ProtocolPreference::parse(peer_proto);
+        }
+        if force_relay_flag && !matches!(policy.path, PathMode::P2pOnly | PathMode::LanOnly) {
+            policy.path = PathMode::ForceRelay;
+        }
+        if matches!(
+            policy.protocol,
+            ProtocolPreference::QuicRelay | ProtocolPreference::KcpRelay
+        ) && policy.path == PathMode::Auto
+        {
+            policy.path = PathMode::RelayOnly;
+        }
+        policy
+    }
+
+    /// Parses compact `"path|ip|protocol"` representation used by hot-switch UI commands.
+    pub fn parse_compact(spec: &str) -> Self {
+        let mut parts = spec.split('|');
+        let path = parts.next().map(PathMode::parse).unwrap_or_default();
+        let ip = parts.next().map(IpPreference::parse).unwrap_or_default();
+        let protocol = parts
+            .next()
+            .map(ProtocolPreference::parse)
+            .unwrap_or(ProtocolPreference::Auto);
+        Self { path, ip, protocol }
+    }
+
+    pub fn to_compact(self) -> String {
+        format!(
+            "{}|{}|{}",
+            self.path.as_str(),
+            self.ip.as_str(),
+            self.protocol.as_str()
+        )
+    }
+
+    pub fn is_relay_forced(self) -> bool {
+        matches!(self.path, PathMode::RelayOnly | PathMode::ForceRelay)
+    }
+
+    pub fn allow_direct(self) -> bool {
+        !self.is_relay_forced() && self.protocol != ProtocolPreference::WebSocket
+    }
+
+    pub fn allow_relay_fallback(self) -> bool {
+        !matches!(self.path, PathMode::P2pOnly | PathMode::LanOnly)
+    }
+
+    pub fn is_lan_only(self) -> bool {
+        self.path == PathMode::LanOnly
+    }
+
+    pub fn allow_ipv4(self) -> bool {
+        self.ip != IpPreference::V6Only
+    }
+
+    pub fn allow_ipv6(self) -> bool {
+        self.ip != IpPreference::V4Only
+    }
+
+    pub fn prefer_ipv4_for_relay(self, default_ipv4: bool) -> bool {
+        match self.ip {
+            IpPreference::V4Only => true,
+            IpPreference::V6Only => false,
+            IpPreference::Auto => default_ipv4,
+        }
+    }
+
+    pub fn allow_quic_direct(self) -> bool {
+        self.allow_direct()
+            && matches!(
+                self.protocol,
+                ProtocolPreference::Auto | ProtocolPreference::Quic
+            )
+    }
+
+    pub fn allow_quic_relay(self) -> bool {
+        self.allow_relay_fallback()
+            && matches!(
+                self.protocol,
+                ProtocolPreference::Auto
+                    | ProtocolPreference::Quic
+                    | ProtocolPreference::QuicRelay
+            )
+    }
+
+    pub fn allow_kcp_direct(self) -> bool {
+        self.allow_direct()
+            && matches!(
+                self.protocol,
+                ProtocolPreference::Auto
+                    | ProtocolPreference::Kcp
+                    | ProtocolPreference::Quic
+                    | ProtocolPreference::Native
+            )
+    }
+
+    pub fn allow_kcp_relay(self) -> bool {
+        self.allow_relay_fallback()
+            && matches!(
+                self.protocol,
+                ProtocolPreference::Auto
+                    | ProtocolPreference::Kcp
+                    | ProtocolPreference::KcpRelay
+            )
+    }
+
+    pub fn allow_udp_direct(self) -> bool {
+        self.allow_direct()
+            && !matches!(
+                self.protocol,
+                ProtocolPreference::Tcp
+                    | ProtocolPreference::WebSocket
+                    | ProtocolPreference::WebRtc
+            )
+    }
+
+    pub fn allow_webrtc(self) -> bool {
+        match self.protocol {
+            ProtocolPreference::WebRtc => true,
+            ProtocolPreference::Tcp
+            | ProtocolPreference::WebSocket
+            | ProtocolPreference::Quic
+            | ProtocolPreference::QuicRelay
+            | ProtocolPreference::Kcp
+            | ProtocolPreference::KcpRelay => false,
+            ProtocolPreference::Auto | ProtocolPreference::Native => true,
+        }
+    }
+
+    pub fn force_webrtc(self) -> bool {
+        self.protocol == ProtocolPreference::WebRtc
+    }
+
+    pub fn allow_tcp_punch(self) -> bool {
+        self.allow_direct()
+            && !matches!(
+                self.protocol,
+                ProtocolPreference::WebRtc
+                    | ProtocolPreference::QuicRelay
+                    | ProtocolPreference::KcpRelay
+            )
+    }
+
+    pub fn prefer_ws(self) -> bool {
+        self.protocol == ProtocolPreference::WebSocket
+    }
+
+    pub fn prefers_native_udp(self) -> bool {
+        matches!(
+            self.protocol,
+            ProtocolPreference::Auto | ProtocolPreference::Quic | ProtocolPreference::Kcp
+        )
+    }
+}
+
+/// Checks whether a peer address belongs to a local/LAN scope (RFC1918, loopback,
+/// link-local IPv4/IPv6, or IPv6 ULA `fc00::/7`).
+pub fn is_lan_ip(ip: std::net::IpAddr) -> bool {
+    match ip {
+        std::net::IpAddr::V4(v4) => v4.is_private() || v4.is_loopback() || v4.is_link_local(),
+        std::net::IpAddr::V6(v6) => {
+            if v6.is_loopback() {
+                return true;
+            }
+            let seg0 = v6.segments()[0];
+            // Unique local fc00::/7 or link-local fe80::/10
+            (seg0 & 0xfe00) == 0xfc00 || (seg0 & 0xffc0) == 0xfe80
+        }
+    }
 }
 
 /// Turns one media channel's transport counters into comparable samples. Jitter is the
@@ -234,6 +547,8 @@ pub struct MediaPacket {
     pub frame_bytes: u32,
     pub fec_data_count: u16,
     pub fragment_payload: u16,
+    pub fec_parity_index: u8,
+    pub fec_parity_count: u8,
     pub payload: Bytes,
 }
 
@@ -257,7 +572,8 @@ impl MediaPacket {
         out.extend_from_slice(&self.fec_data_count.to_le_bytes());
         out.extend_from_slice(&self.frame_bytes.to_le_bytes());
         out.extend_from_slice(&self.fragment_payload.to_le_bytes());
-        out.extend_from_slice(&[0u8; 2]);
+        out.push(self.fec_parity_index);
+        out.push(self.fec_parity_count);
         out.extend_from_slice(&self.payload);
         Ok(Bytes::from(out))
     }
@@ -279,6 +595,8 @@ impl MediaPacket {
         let fec_data_count = u16::from_le_bytes(bytes[30..32].try_into()?);
         let frame_bytes = u32::from_le_bytes(bytes[32..36].try_into()?);
         let fragment_payload = u16::from_le_bytes(bytes[36..38].try_into()?);
+        let fec_parity_index = bytes[38];
+        let fec_parity_count = bytes[39];
         if fragment_count == 0 || fragment_index >= fragment_count {
             bail!("invalid media fragment indexes");
         }
@@ -299,12 +617,18 @@ impl MediaPacket {
             frame_bytes,
             fec_data_count,
             fragment_payload,
+            fec_parity_index,
+            fec_parity_count,
             payload,
         })
     }
 
     pub fn is_parity(&self) -> bool {
         self.flags & MEDIA_FLAG_FEC_PARITY != 0
+    }
+
+    pub fn is_rs_parity(&self) -> bool {
+        self.is_parity() && (self.flags & MEDIA_FLAG_FEC_RS != 0)
     }
 }
 
@@ -342,6 +666,8 @@ pub fn fragment_frame(
             frame_bytes: frame.len() as u32,
             fec_data_count: 0,
             fragment_payload: payload_max as u16,
+            fec_parity_index: 0,
+            fec_parity_count: 0,
             payload: Bytes::copy_from_slice(chunk),
         });
     }
@@ -356,6 +682,8 @@ pub fn fragment_frame(
             frame_bytes: 0,
             fec_data_count: 0,
             fragment_payload: payload_max as u16,
+            fec_parity_index: 0,
+            fec_parity_count: 0,
             payload: Bytes::new(),
         });
     }
@@ -377,10 +705,89 @@ pub fn fragment_frame(
                 frame_bytes: frame.len() as u32,
                 fec_data_count: data_count,
                 fragment_payload: payload_max as u16,
+                fec_parity_index: 0,
+                fec_parity_count: 1,
                 payload: parity,
             });
         }
     }
+    Ok(fragments)
+}
+
+/// Splits one encoded message into datagram-sized packets and appends adaptive GF(2^8)
+/// Reed-Solomon parity packets per Sunshine's multi-block layout (`fec_percentage` in `0..=100`).
+pub fn fragment_frame_rs(
+    stream_id: u16,
+    frame_id: u64,
+    generation: i64,
+    flags: u16,
+    frame: &[u8],
+    max_datagram: usize,
+    fec_percentage: u32,
+    minimum_parity: usize,
+) -> Result<Vec<MediaPacket>> {
+    let mut fragments = fragment_frame(stream_id, frame_id, generation, flags, frame, max_datagram, 0)?;
+    if fec_percentage == 0 || fragments.is_empty() {
+        return Ok(fragments);
+    }
+    let data_count_total = fragments.len();
+    let max_datagram = max_datagram.clamp(MEDIA_PACKET_HEADER + 1, MEDIA_DATAGRAM_MAX);
+    let payload_max = (max_datagram - MEDIA_PACKET_HEADER) as u16;
+    let fragment_count = data_count_total as u16;
+    let frame_bytes = frame.len() as u32;
+    let base_flags = flags | MEDIA_FLAG_FEC_PRESENT;
+
+    let Some(plan) = crate::stream_fec::plan_fec_frame(
+        data_count_total,
+        fec_percentage,
+        minimum_parity,
+    ) else {
+        return Ok(fragments);
+    };
+    if plan.skipped {
+        return Ok(fragments);
+    }
+
+    let mut block_start = 0usize;
+    let mut parity_packets = Vec::new();
+    for block in &plan.blocks {
+        let block_end = (block_start + block.data).min(data_count_total);
+        let k = block_end - block_start;
+        if k > 0 && block.parity > 0 {
+            let shard_len = fragments[block_start..block_end]
+                .iter()
+                .map(|p| p.payload.len())
+                .max()
+                .unwrap_or(0);
+            let data_refs: Vec<&[u8]> = fragments[block_start..block_end]
+                .iter()
+                .map(|p| p.payload.as_ref())
+                .collect();
+            if let Some(parities) =
+                crate::stream_fec::rs_encode_block(&data_refs, block.parity, shard_len)
+            {
+                let parity_count = parities.len().min(u8::MAX as usize) as u8;
+                for (p_idx, parity_bytes) in parities.into_iter().enumerate() {
+                    parity_packets.push(MediaPacket {
+                        stream_id,
+                        frame_id,
+                        generation,
+                        fragment_index: block_start as u16,
+                        fragment_count,
+                        flags: base_flags | MEDIA_FLAG_FEC_PARITY | MEDIA_FLAG_FEC_RS,
+                        frame_bytes,
+                        fec_data_count: k as u16,
+                        fragment_payload: payload_max,
+                        fec_parity_index: p_idx as u8,
+                        fec_parity_count: parity_count,
+                        payload: Bytes::from(parity_bytes),
+                    });
+                }
+            }
+        }
+        block_start = block_end;
+    }
+    fragments.extend(parity_packets);
     Ok(fragments)
 }
 
@@ -436,13 +843,17 @@ pub fn media_fec_enabled() -> bool {
     config_flag("stream-media-fec")
 }
 
-fn config_flag(key: &str) -> bool {
+fn config_string(key: &str) -> String {
     let user = hbb_common::config::UserDefaultConfig::load().get(key);
-    let value = if user.is_empty() {
+    if user.is_empty() {
         hbb_common::config::Config::get_option(key)
     } else {
         user
-    };
+    }
+}
+
+fn config_flag(key: &str) -> bool {
+    let value = config_string(key);
     matches!(
         value.trim().to_ascii_lowercase().as_str(),
         "1" | "true" | "y" | "yes" | "on"
@@ -473,7 +884,10 @@ struct FrameAssembly {
     fragment_payload: u16,
     flags: u16,
     fragments: Vec<Option<Bytes>>,
+    /// Legacy XOR parity shards keyed by `block_start -> (data_count, parity_bytes)`.
     parity: HashMap<u16, (u16, Bytes)>,
+    /// GF(2^8) RS parity shards keyed by `block_start -> (data_count, parity_index -> parity_bytes)`.
+    rs_parity: HashMap<u16, (u16, HashMap<u8, Bytes>)>,
     received: u16,
     created: Instant,
     updated: Instant,
@@ -488,6 +902,7 @@ impl FrameAssembly {
             flags: packet.flags,
             fragments: vec![None; packet.fragment_count as usize],
             parity: HashMap::new(),
+            rs_parity: HashMap::new(),
             received: 0,
             created: now,
             updated: now,
@@ -600,7 +1015,32 @@ impl MediaReassembler {
                 (true, None)
             } else {
                 assembly.updated = now;
-                if packet.is_parity() {
+                if packet.is_rs_parity() {
+                    let start = packet.fragment_index;
+                    let count = packet.fec_data_count;
+                    if count == 0
+                        || start as u32 + count as u32 > packet.fragment_count as u32
+                        || packet.fec_parity_count == 0
+                        || packet.fec_parity_index >= packet.fec_parity_count
+                    {
+                        self.stats.rejected_fragments =
+                            self.stats.rejected_fragments.saturating_add(1);
+                    } else {
+                        let entry = assembly
+                            .rs_parity
+                            .entry(start)
+                            .or_insert_with(|| (count, HashMap::new()));
+                        if entry.0 != count {
+                            self.stats.rejected_fragments =
+                                self.stats.rejected_fragments.saturating_add(1);
+                        } else if entry.1.contains_key(&packet.fec_parity_index) {
+                            self.stats.duplicate_fragments =
+                                self.stats.duplicate_fragments.saturating_add(1);
+                        } else {
+                            entry.1.insert(packet.fec_parity_index, packet.payload);
+                        }
+                    }
+                } else if packet.is_parity() {
                     let start = packet.fragment_index;
                     let count = packet.fec_data_count;
                     if count < 2 || start as u32 + count as u32 > packet.fragment_count as u32 {
@@ -728,6 +1168,78 @@ fn recover(assembly: &mut FrameAssembly, stats: &mut MediaReassemblyStats) {
             break;
         }
         if !recovered {
+            let rs_starts: Vec<u16> = assembly.rs_parity.keys().copied().collect();
+            for start_u16 in rs_starts {
+                let Some((count, parities_map)) = assembly.rs_parity.get(&start_u16) else {
+                    continue;
+                };
+                let start = start_u16 as usize;
+                let k = *count as usize;
+                let end = (start + k).min(assembly.fragments.len());
+                if end <= start {
+                    continue;
+                }
+                let missing_rel: Vec<usize> = (0..(end - start))
+                    .filter(|rel| assembly.fragments[start + rel].is_none())
+                    .collect();
+                if missing_rel.is_empty() || missing_rel.len() > parities_map.len() {
+                    continue;
+                }
+                let shard_len = parities_map
+                    .values()
+                    .map(|p| p.len())
+                    .max()
+                    .unwrap_or(assembly.fragment_payload as usize);
+                let present_rel: Vec<(usize, &[u8])> = (0..(end - start))
+                    .filter_map(|rel| {
+                        assembly.fragments[start + rel]
+                            .as_ref()
+                            .map(|b| (rel, b.as_ref()))
+                    })
+                    .collect();
+                let mut avail_parities: Vec<(usize, &[u8])> = parities_map
+                    .iter()
+                    .map(|(&p_idx, b)| (p_idx as usize, b.as_ref()))
+                    .collect();
+                avail_parities.sort_by_key(|(idx, _)| *idx);
+                let Some(rebuilt_shards) = crate::stream_fec::rs_reconstruct_block(
+                    end - start,
+                    &present_rel,
+                    &missing_rel,
+                    &avail_parities,
+                    shard_len,
+                ) else {
+                    continue;
+                };
+                let mut applied = 0u16;
+                for (rel_idx, mut bytes) in rebuilt_shards {
+                    let abs_idx = start + rel_idx;
+                    let expected = expected_fragment_len(
+                        assembly.frame_bytes as usize,
+                        assembly.fragment_count as usize,
+                        assembly.fragment_payload as usize,
+                        abs_idx,
+                    );
+                    if bytes.len() < expected {
+                        continue;
+                    }
+                    bytes.truncate(expected);
+                    if assembly.fragments[abs_idx].is_none() {
+                        assembly.fragments[abs_idx] = Some(Bytes::from(bytes));
+                        assembly.received = assembly.received.saturating_add(1);
+                        applied = applied.saturating_add(1);
+                    }
+                }
+                if applied > 0 {
+                    assembly.rs_parity.remove(&start_u16);
+                    stats.recovered_fragments =
+                        stats.recovered_fragments.saturating_add(applied as u64);
+                    recovered = true;
+                    break;
+                }
+            }
+        }
+        if !recovered {
             break;
         }
     }
@@ -781,6 +1293,8 @@ mod tests {
             frame_bytes: 2400,
             fec_data_count: 0,
             fragment_payload: 800,
+            fec_parity_index: 0,
+            fec_parity_count: 0,
             payload: Bytes::from_static(b"fragment"),
         };
         let encoded = packet.encode().unwrap();
@@ -1023,5 +1537,68 @@ mod tests {
         assert_eq!(stats.completed_frames, 2);
         assert_eq!(stats.expired_frames, 0);
         assert_eq!(stats.duplicate_fragments, 0);
+    }
+
+    #[test]
+    fn rs_fec_recovers_four_missing_fragments_via_wire_roundtrip() {
+        let payload: Vec<u8> = (0..(MEDIA_FRAGMENT_PAYLOAD_MAX * 14 + 321))
+            .map(|i| ((i * 29 + 7) % 253) as u8)
+            .collect();
+        let packets =
+            fragment_frame_rs(0, 77, 2, 0, &payload, MEDIA_DATAGRAM_MAX, 35, 2).unwrap();
+        let data_count = packets.iter().filter(|p| !p.is_parity()).count();
+        let parity_count = packets.iter().filter(|p| p.is_rs_parity()).count();
+        assert_eq!(data_count, 15);
+        assert!(parity_count >= 5, "expected >= 5 RS parity packets, got {parity_count}");
+
+        // Drop 4 arbitrary data fragments (including first and short final fragment).
+        let dropped = [0u16, 4, 9, (data_count - 1) as u16];
+        let mut reassembler = MediaReassembler::default();
+        let now = Instant::now();
+        let mut assembled = None;
+        for packet in packets {
+            if !packet.is_parity() && dropped.contains(&packet.fragment_index) {
+                continue;
+            }
+            let wire = packet.encode().unwrap();
+            let decoded = MediaPacket::decode(&wire).unwrap();
+            if let Some(frame) = reassembler.push(decoded, now) {
+                assembled = Some(frame);
+            }
+        }
+        let assembled = assembled.expect("RS-FEC must recover 4 dropped fragments");
+        assert_eq!(assembled.frame, payload);
+        assert_eq!(reassembler.stats().recovered_fragments, 4);
+    }
+
+    #[test]
+    fn transport_policy_parses_paths_ip_families_and_protocols() {
+        let p2p_v6_quic = TransportPolicy::parse_compact("p2p|ipv6|quic");
+        assert_eq!(p2p_v6_quic.path, PathMode::P2pOnly);
+        assert_eq!(p2p_v6_quic.ip, IpPreference::V6Only);
+        assert_eq!(p2p_v6_quic.protocol, ProtocolPreference::Quic);
+        assert!(p2p_v6_quic.allow_direct());
+        assert!(!p2p_v6_quic.allow_relay_fallback());
+        assert!(!p2p_v6_quic.allow_ipv4());
+        assert!(p2p_v6_quic.allow_ipv6());
+        assert!(p2p_v6_quic.allow_quic_direct());
+        assert_eq!(p2p_v6_quic.to_compact(), "p2p|ipv6|quic");
+
+        let kcp_relay = TransportPolicy::from_peer_and_global("", "ipv4", "kcp-relay", false);
+        assert_eq!(kcp_relay.path, PathMode::RelayOnly);
+        assert!(kcp_relay.is_relay_forced());
+        assert!(!kcp_relay.allow_direct());
+        assert!(kcp_relay.allow_kcp_relay());
+        assert!(!kcp_relay.allow_quic_relay());
+        assert!(kcp_relay.prefer_ipv4_for_relay(false));
+
+        let lan = TransportPolicy::parse_compact("lan|auto|auto");
+        assert!(lan.is_lan_only());
+        assert!(!lan.allow_relay_fallback());
+        assert!(is_lan_ip("192.168.1.50".parse().unwrap()));
+        assert!(is_lan_ip("10.0.0.8".parse().unwrap()));
+        assert!(is_lan_ip("fe80::1".parse().unwrap()));
+        assert!(is_lan_ip("fd12:3456::1".parse().unwrap()));
+        assert!(!is_lan_ip("8.8.8.8".parse().unwrap()));
     }
 }

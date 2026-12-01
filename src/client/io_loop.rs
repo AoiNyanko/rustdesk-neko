@@ -252,7 +252,7 @@ impl<T: InvokeUiSession> Remote<T> {
         )
         .await
         {
-            Ok(((mut peer, direct, pk, kcp, stream_type, mut family), (feedback, rendezvous_server))) => {
+            Ok(((mut peer, mut direct, pk, mut kcp, mut stream_type, mut family), (feedback, rendezvous_server))) => {
                 self.handler
                     .connection_round_state
                     .lock()
@@ -385,8 +385,111 @@ impl<T: InvokeUiSession> Remote<T> {
                 let mut media_loss_sampler =
                     crate::stream_transport::MediaLossSampler::default();
 
+                struct HotSwitchOutcome {
+                    stream: Stream,
+                    kcp: Option<crate::kcp_stream::KcpStream>,
+                    direct: bool,
+                    stream_type: TransportKind,
+                    family: IpFamily,
+                    epoch: u32,
+                }
+                let mut hot_switch_rx: Option<
+                    hbb_common::tokio::sync::oneshot::Receiver<ResultType<HotSwitchOutcome>>,
+                > = None;
+
                 loop {
                     tokio::select! {
+                        switched = async {
+                            match hot_switch_rx.as_mut() {
+                                Some(rx) => rx.await,
+                                None => std::future::pending().await,
+                            }
+                        } => {
+                            hot_switch_rx = None;
+                            match switched {
+                                Ok(Ok(mut outcome)) => {
+                                    if outcome.stream_type == TransportKind::WebRtc
+                                        && outcome.stream.webrtc_remote_ipv6().await.unwrap_or(false)
+                                    {
+                                        outcome.family = IpFamily::V6;
+                                    }
+                                    let new_secured = outcome.stream.is_secured();
+                                    let mut new_media = outcome.stream.take_media_datagrams();
+                                    let new_stats = new_media.as_ref().map(|m| m.stats_handle());
+                                    if new_media.is_some()
+                                        && crate::stream_transport::datagram_media_enabled()
+                                    {
+                                        let max_datagram = new_media
+                                            .as_ref()
+                                            .map(|m| m.max_datagram_size())
+                                            .unwrap_or_default();
+                                        let mut dm = DatagramMedia::new();
+                                        dm.enabled = true;
+                                        dm.fec = crate::stream_transport::media_fec_enabled();
+                                        dm.max_datagram = max_datagram as u32;
+                                        let mut misc = Misc::new();
+                                        misc.set_datagram_media(dm);
+                                        let mut msg = Message::new();
+                                        msg.set_misc(misc);
+                                        allow_err!(outcome.stream.send(&msg).await);
+                                    } else {
+                                        new_media = None;
+                                    }
+                                    // Atomic make-before-break swap: new stream is already verified!
+                                    let old_peer = std::mem::replace(&mut peer, outcome.stream);
+                                    let old_kcp = std::mem::replace(&mut kcp, outcome.kcp);
+                                    direct = outcome.direct;
+                                    stream_type = outcome.stream_type;
+                                    family = outcome.family;
+                                    media_datagrams = new_media;
+                                    media_reassembler.clear();
+                                    reliable_video_codec.clear();
+                                    media_video_generation.clear();
+                                    last_expired_frames = 0;
+                                    media_transport_sampler = new_stats.map(|stats| {
+                                        crate::stream_transport::TransportStatsSampler::new(
+                                            stats,
+                                            outcome.epoch,
+                                        )
+                                    });
+                                    media_loss_sampler =
+                                        crate::stream_transport::MediaLossSampler::default();
+                                    last_rx_progress = peer.rx_progress();
+                                    webrtc_suspect_since = None;
+                                    last_recv_time = Instant::now();
+                                    self.handler.update_direct(Some(direct));
+                                    self.handler.set_connection_type(
+                                        new_secured,
+                                        direct,
+                                        stream_type.label(),
+                                    );
+                                    let mut refresh_misc = Misc::new();
+                                    refresh_misc.set_refresh_video(true);
+                                    let mut refresh_msg = Message::new();
+                                    refresh_msg.set_misc(refresh_misc);
+                                    allow_err!(peer.send(&refresh_msg).await);
+                                    log::info!(
+                                        "Make-before-break hot switch succeeded -> {} (direct={}, family={:?}, epoch={})",
+                                        stream_type.label(),
+                                        direct,
+                                        family,
+                                        outcome.epoch
+                                    );
+                                    drop(old_peer);
+                                    drop(old_kcp);
+                                }
+                                Ok(Err(err)) => {
+                                    log::warn!(
+                                        "Make-before-break hot switch failed (active stream preserved): {err}"
+                                    );
+                                }
+                                Err(_) => {
+                                    log::warn!(
+                                        "Make-before-break hot switch worker cancelled (active stream preserved)"
+                                    );
+                                }
+                            }
+                        }
                         res = peer.next() => {
                             if let Some(res) = res {
                                 match res {
@@ -481,6 +584,116 @@ impl<T: InvokeUiSession> Remote<T> {
                             }
                         }                        d = self.receiver.recv() => {
                             if let Some(d) = d {
+                                if let Data::HotSwitchTransport(target_policy) = d {
+                                    if hot_switch_rx.is_some() {
+                                        log::info!("Make-before-break hot switch already in progress, ignoring duplicate request");
+                                        continue;
+                                    }
+                                    let token_bytes: [u8; 16] = hbb_common::rand::random();
+                                    let migration_token = hex::encode(token_bytes);
+                                    let next_epoch = crate::stream_transport::next_transport_epoch();
+                                    let mut prep = TransportMigration::new();
+                                    prep.action = transport_migration::Action::PREPARE.into();
+                                    prep.token = migration_token.clone();
+                                    prep.transport_epoch = next_epoch;
+                                    let mut prep_misc = Misc::new();
+                                    prep_misc.set_transport_migration(prep);
+                                    let mut prep_msg = Message::new();
+                                    prep_msg.set_misc(prep_misc);
+                                    if let Err(err) = peer.send(&prep_msg).await {
+                                        log::warn!("Failed to send hot-switch PREPARE: {err}");
+                                        continue;
+                                    }
+                                    let (tx, rx) = hbb_common::tokio::sync::oneshot::channel();
+                                    hot_switch_rx = Some(rx);
+                                    let peer_id = self.handler.get_id();
+                                    let dial_key = key.to_owned();
+                                    let dial_token = token.to_owned();
+                                    let dial_iface = client::HotSwitchInterface::new(
+                                        self.handler.get_lch(),
+                                        target_policy,
+                                    );
+                                    log::info!(
+                                        "Starting make-before-break hot switch to policy {:?} (epoch {}) while keeping current {} alive",
+                                        target_policy,
+                                        next_epoch,
+                                        stream_type.label()
+                                    );
+                                    tokio::spawn(async move {
+                                        let res: ResultType<HotSwitchOutcome> = async {
+                                            let (
+                                                (mut new_stream, new_direct, _pk, new_kcp, new_type, new_family),
+                                                _,
+                                            ) = tokio::time::timeout(
+                                                Duration::from_secs(12),
+                                                Client::start(
+                                                    &peer_id,
+                                                    &dial_key,
+                                                    &dial_token,
+                                                    conn_type,
+                                                    dial_iface,
+                                                ),
+                                            )
+                                            .await
+                                            .map_err(|_| hbb_common::anyhow::anyhow!("hot-switch dial timed out"))??;
+
+                                            let mut adopt = TransportMigration::new();
+                                            adopt.action = transport_migration::Action::ADOPT.into();
+                                            adopt.token = migration_token.clone();
+                                            adopt.transport_epoch = next_epoch;
+                                            let mut adopt_misc = Misc::new();
+                                            adopt_misc.set_transport_migration(adopt);
+                                            let mut adopt_msg = Message::new();
+                                            adopt_msg.set_misc(adopt_misc);
+                                            new_stream.send(&adopt_msg).await?;
+
+                                            let ack_deadline = Instant::now() + Duration::from_secs(5);
+                                            loop {
+                                                let remaining = ack_deadline
+                                                    .saturating_duration_since(Instant::now());
+                                                if remaining.is_zero() {
+                                                    hbb_common::bail!("hot-switch ACK timed out (peer may not support live migration)");
+                                                }
+                                                let next = tokio::time::timeout(
+                                                    remaining,
+                                                    new_stream.next(),
+                                                )
+                                                .await
+                                                .map_err(|_| hbb_common::anyhow::anyhow!("hot-switch ACK timed out"))?;
+                                                let Some(frame_res) = next else {
+                                                    hbb_common::bail!("hot-switch channel closed before ACK");
+                                                };
+                                                let bytes = frame_res?;
+                                                if let Ok(msg) = Message::parse_from_bytes(&bytes) {
+                                                    if let Some(message::Union::Misc(misc)) = msg.union {
+                                                        if let Some(misc::Union::TransportMigration(tm)) = misc.union {
+                                                            if tm.token == migration_token
+                                                                && tm.transport_epoch == next_epoch
+                                                            {
+                                                                if tm.action == transport_migration::Action::ACK.into() {
+                                                                    return Ok(HotSwitchOutcome {
+                                                                        stream: new_stream,
+                                                                        kcp: new_kcp,
+                                                                        direct: new_direct,
+                                                                        stream_type: new_type,
+                                                                        family: new_family,
+                                                                        epoch: next_epoch,
+                                                                    });
+                                                                }
+                                                                if tm.action == transport_migration::Action::REJECT.into() {
+                                                                    hbb_common::bail!("peer rejected hot switch: {}", tm.reason);
+                                                                }
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                        .await;
+                                        let _ = tx.send(res);
+                                    });
+                                    continue;
+                                }
                                 if !self.handle_msg_from_ui(d, &mut peer).await {
                                     break;
                                 }
@@ -1613,6 +1826,7 @@ impl<T: InvokeUiSession> Remote<T> {
             Data::StreamProfileChanged => {
                 self.profile_dirty = true;
             }
+            Data::HotSwitchTransport(_) => {}
             Data::TakeScreenshot((display, sid)) => {
                 let mut msg = Message::new();
                 msg.set_screenshot_request(ScreenshotRequest {

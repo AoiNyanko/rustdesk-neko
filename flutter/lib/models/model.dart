@@ -4609,6 +4609,8 @@ class PeerInfo with ChangeNotifier {
       platformAdditions[kPlatformAdditionsIddImpl] == 'rustdesk_idd';
   bool get isAmyuniIdd =>
       platformAdditions[kPlatformAdditionsIddImpl] == 'amyuni_idd';
+  String? get gameMouseVhidStatus =>
+      platformAdditions[kPlatformAdditionsGameMouseVhidStatus]?.toString();
 
   Display? tryGetDisplay({int? display}) {
     if (displays.isEmpty) {

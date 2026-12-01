@@ -494,11 +494,18 @@ impl Client {
             }
         };
 
+        let policy = interface.transport_policy();
+        let force_relay = interface.is_force_relay();
         // Same relay gate as the v6 socket below: under any forced relay the v6 punch cannot
         // be used, so probing v6 reachability is wasted work on every such connection.
         // Wait briefly for first-time IPv6 STUN discovery so the very first session on a
         // dual-stack host includes IPv6 alongside IPv4 without stalling IPv4-only networks.
-        if crate::get_ipv6_punch_enabled() && !interface.is_force_relay() {
+        if crate::get_ipv6_punch_enabled()
+            && !force_relay
+            && policy.allow_direct()
+            && policy.allow_ipv6()
+            && policy.allow_udp_direct()
+        {
             crate::ensure_ipv6_ready(350).await;
         }
 
@@ -506,7 +513,12 @@ impl Client {
         let udp =
         // no need to care about multiple rendezvous servers case, since it is acutally not used any more.
         // Shared state for UDP NAT test result
-        if crate::get_udp_punch_enabled() && !interface.is_force_relay() {
+        if crate::get_udp_punch_enabled()
+            && !force_relay
+            && policy.allow_direct()
+            && policy.allow_ipv4()
+            && policy.allow_udp_direct()
+        {
             if let Ok((socket, addr)) = new_direct_udp_for_unverified(&rendezvous_server).await {
                 let udp_port = Arc::new(Mutex::new(0));
                 let up_cloned = udp_port.clone();
@@ -524,7 +536,12 @@ impl Client {
         };
         // Under force-relay a direct IPv6 path is not allowed, so don't bind the v6 socket;
         // the controlled side likewise skips v6 when relaying.
-        let ipv6 = if crate::get_ipv6_punch_enabled() && !interface.is_force_relay() {
+        let ipv6 = if crate::get_ipv6_punch_enabled()
+            && !force_relay
+            && policy.allow_direct()
+            && policy.allow_ipv6()
+            && policy.allow_udp_direct()
+        {
             crate::get_ipv6_socket().await
         } else {
             None
@@ -564,7 +581,9 @@ impl Client {
         // The fallback request exists only to carry a TCP punch, so it is pointless once TCP
         // punch is off — it would reach `connect()` with nothing to try and just open a second
         // relay.
-        if interface.is_force_relay()
+        if force_relay
+            || !policy.allow_tcp_punch()
+            || !policy.allow_ipv4()
             || (udp.0.is_none() && !has_webrtc_offerer)
             || !tcp_punch_allowed()
         {
@@ -579,10 +598,7 @@ impl Client {
         // round a head start so it wins on fast links, then let the TCP punch still race as the
         // fallback the relay order expects instead of racing it head-to-head and always losing to
         // a loopback/LAN TCP connect.
-        let native_pref = matches!(
-            crate::stream_transport::stream_transport_pref().trim(),
-            "auto" | "kcp" | "quic"
-        );
+        let native_pref = policy.prefers_native_udp();
         let tcp_fallback_delay = if native_pref {
             Duration::from_millis(Self::TCP_AFTER_NATIVE_DELAY_MS)
         } else {
@@ -643,7 +659,11 @@ impl Client {
     /// Relay-only ICE can then gather nothing. WebSocket does not: it tunnels only the signaling
     /// and relay legs, so the offer keeps full ICE and direct is exactly what it is there for.
     fn should_create_webrtc_offerer(interface: &impl Interface) -> bool {
-        if !crate::get_webrtc_enabled() {
+        let policy = interface.transport_policy();
+        if !policy.allow_webrtc() {
+            return false;
+        }
+        if !policy.force_webrtc() && !crate::get_webrtc_enabled() {
             return false;
         }
         if Config::is_proxy() {
@@ -983,7 +1003,11 @@ impl Client {
             .and_then(|g| g.stream())
             .map(|stream| stream.local_endpoint().to_owned())
             .unwrap_or_default();
-        let allow_tcp_punch = tcp_punch_allowed() && request_allows_tcp_punch(&webrtc_sdp_offer);
+        let policy = interface.transport_policy();
+        let allow_tcp_punch = tcp_punch_allowed()
+            && policy.allow_tcp_punch()
+            && policy.allow_ipv4()
+            && request_allows_tcp_punch(&webrtc_sdp_offer);
         // Every direct transport this round carries, not one of them: a round can carry several
         // at once (a NAT port and an offer and a v6 address), and since the TCP punch became a
         // switch it can carry none — a single name had to misreport both. `relay` is not a punch,
@@ -1130,12 +1154,13 @@ impl Client {
                         let mut connect_futures = Vec::new();
                         if let Some(s) = ipv6.0 {
                             let addr = AddrMangle::decode(&rr.socket_addr_v6);
+                            let v6_policy = interface.transport_policy();
                             if addr.port() > 0 {
                                 if s.connect(addr).await.is_ok() {
                                     connect_futures.push(
                                         async move {
                                             let (conn, kcp, typ, family) =
-                                                udp_nat_connect(s, None, CONNECT_TIMEOUT, IpFamily::V6).await?;
+                                                udp_nat_connect(s, None, CONNECT_TIMEOUT, IpFamily::V6, v6_policy).await?;
                                             Ok((conn, kcp, typ, true, family))
                                         }
                                         .boxed(),
@@ -1196,28 +1221,37 @@ impl Client {
                         // coordinates a FRESH uuid via the rendezvous server, so it works even if
                         // the raced create_relay already consumed the original uuid pairing.
                         let relay_server_rr = rr.relay_server.clone();
-                        let udp_relay = Self::allow_udp_relay()
+                        let policy = interface.transport_policy();
+                        let udp_relay = Self::allow_udp_relay_for(policy)
                             && rr.udp
                             && rr.udp_attempt != 0;
+                        let quic_relay = Self::allow_quic_relay_for(policy) && rr.quic;
                         let udp_attempt = rr.udp_attempt;
                         let udp_port = rr.udp_port;
+                        let relay_ipv4 = policy.prefer_ipv4_for_relay(my_addr.is_ipv4());
+                        let relay_family = if relay_ipv4 {
+                            IpFamily::V4
+                        } else {
+                            IpFamily::V6
+                        };
                         let fut = Self::create_relay_transport(
                             &peer,
                             rr.uuid,
                             rr.relay_server,
                             &key,
                             conn_type,
-                            my_addr.is_ipv4(),
+                            relay_ipv4,
                             udp_relay,
                             udp_attempt,
                             udp_port,
-                            Self::allow_quic_relay() && rr.quic,
+                            quic_relay,
                             &rr.quic_fingerprint,
+                            policy,
                         );
                         connect_futures.push(
                             async move {
                                 let (conn, kcp, kind) = fut.await?;
-                                Ok((conn, kcp, kind, false, IpFamily::V4))
+                                Ok((conn, kcp, kind, false, relay_family))
                             }
                             .boxed(),
                         );
@@ -1313,6 +1347,7 @@ impl Client {
                                     &token,
                                     conn_type,
                                     &interface.get_switch_code(),
+                                    policy,
                                 )
                                 .await
                                 .map_err(|relay_e| {
@@ -1556,11 +1591,13 @@ impl Client {
         log::info!("peer address: {}, timeout: {}", peer, connect_timeout);
         let start = std::time::Instant::now();
 
+        let policy = interface.transport_policy();
         // Each attempt carries whether its path is direct (4th field). TCP/UDP/IPv6 punch are
         // always direct; WebRTC is direct only when ICE nominated a non-TURN pair.
         let mut direct_futures = Vec::new();
         let mut candidates = Vec::new();
-        if allow_tcp_punch {
+        let peer_lan_ok = !policy.is_lan_only() || is_local || crate::stream_transport::is_lan_ip(peer.ip());
+        if allow_tcp_punch && peer_lan_ok && policy.allow_ipv4() {
             candidates.push(TransportCandidate::for_route(TransportKind::Tcp, IpFamily::V4, true));
             let fut = connect_tcp_local(peer, Some(local_addr), connect_timeout);
             direct_futures.push(
@@ -1571,7 +1608,7 @@ impl Client {
                 .boxed(),
             );
         }
-        if let Some(udp_socket_nat) = udp_socket_nat {
+        if let Some(udp_socket_nat) = udp_socket_nat.filter(|_| peer_lan_ok && policy.allow_ipv4()) {
             candidates.push(TransportCandidate::for_route(TransportKind::KcpDirect, IpFamily::V4, true));
             // Happy Eyeballs: give IPv6 a head start when both families are present, so a
             // faster IPv4 mapping does not preempt a viable IPv6 path.
@@ -1586,19 +1623,19 @@ impl Client {
                         tokio::time::sleep(head_start).await;
                     }
                     let (conn, kcp, typ, family) =
-                        udp_nat_connect(udp_socket_nat, Some(peer), connect_timeout, IpFamily::V4)
+                        udp_nat_connect(udp_socket_nat, Some(peer), connect_timeout, IpFamily::V4, policy)
                             .await?;
                     Ok((conn, kcp, typ, true, family))
                 }
                 .boxed(),
             );
         }
-        if let Some(udp_socket_v6) = udp_socket_v6 {
+        if let Some(udp_socket_v6) = udp_socket_v6.filter(|_| policy.allow_ipv6()) {
             candidates.push(TransportCandidate::for_route(TransportKind::KcpDirect, IpFamily::V6, true));
             direct_futures.push(
                 async move {
                     let (conn, kcp, typ, family) =
-                        udp_nat_connect(udp_socket_v6, None, connect_timeout, IpFamily::V6).await?;
+                        udp_nat_connect(udp_socket_v6, None, connect_timeout, IpFamily::V6, policy).await?;
                     Ok((conn, kcp, typ, true, family))
                 }
                 .boxed(),
@@ -1671,6 +1708,9 @@ impl Client {
         // the relay requirement, and under ws-forced relay a direct full-ICE connection is the
         // preferred outcome, not a violation.
         if (interface.is_force_relay() && typ != TransportKind::WebRtc) || conn.is_err() {
+            if !policy.allow_relay_fallback() {
+                bail!("Direct P2P/LAN connection failed (relay fallback disabled by transport policy)");
+            }
             if !relay_server.is_empty() {
                 let switch_code = interface.get_switch_code();
                 match Self::request_relay(
@@ -1682,6 +1722,7 @@ impl Client {
                     token,
                     conn_type,
                     &switch_code,
+                    policy,
                 )
                 .await
                 {
@@ -1689,7 +1730,11 @@ impl Client {
                         conn = Ok(relay_conn);
                         kcp = relay_kcp;
                         typ = relay_typ;
-                        family = IpFamily::V4;
+                        family = if policy.prefer_ipv4_for_relay(true) {
+                            IpFamily::V4
+                        } else {
+                            IpFamily::V6
+                        };
                     }
                     Err(e) => {
                         // this direct is mainly used by on_establish_connection_error, so we update it here before bail
@@ -1712,7 +1757,7 @@ impl Client {
         let res = Self::secure_connection(peer_id, signed_id_pk.clone(), key, &mut conn).await;
         let pk: Option<Vec<u8>> = match res {
             Ok(pk) => pk,
-            Err(e) if typ == TransportKind::WebRtc && !relay_server.is_empty() => {
+            Err(e) if typ == TransportKind::WebRtc && !relay_server.is_empty() && policy.allow_relay_fallback() => {
                 // WebRTC won the race but identity/DTLS binding failed; fall back to a freshly
                 // coordinated relay instead of failing the whole attempt. The guard is dropped
                 // first so the bad pc is closed promptly.
@@ -1727,6 +1772,7 @@ impl Client {
                     token,
                     conn_type,
                     &interface.get_switch_code(),
+                    policy,
                 )
                 .await
                 {
@@ -1936,24 +1982,18 @@ impl Client {
             user
         }
     }
-    fn allow_udp_relay() -> bool {
-        if crate::is_udp_disabled() || use_ws() || Config::is_proxy() {
+    fn allow_udp_relay_for(policy: crate::stream_transport::TransportPolicy) -> bool {
+        if crate::is_udp_disabled() || use_ws() || policy.prefer_ws() || Config::is_proxy() {
             return false;
         }
-        matches!(
-            Self::stream_transport_option().as_str(),
-            "auto" | "kcp" | "kcp-relay" | "udp-relay"
-        )
+        policy.allow_kcp_relay()
     }
 
-    fn allow_quic_relay() -> bool {
-        if crate::is_udp_disabled() || use_ws() || Config::is_proxy() {
+    fn allow_quic_relay_for(policy: crate::stream_transport::TransportPolicy) -> bool {
+        if crate::is_udp_disabled() || use_ws() || policy.prefer_ws() || Config::is_proxy() {
             return false;
         }
-        matches!(
-            Self::stream_transport_option().as_str(),
-            "auto" | "quic" | "quic-relay"
-        )
+        policy.allow_quic_relay()
     }
 
     async fn create_relay_transport(
@@ -1968,15 +2008,17 @@ impl Client {
         udp_port: i32,
         quic: bool,
         quic_fingerprint: &str,
+        policy: crate::stream_transport::TransportPolicy,
     ) -> ResultType<(Stream, Option<KcpStream>, TransportKind)> {
         const UDP_RELAY_HANDSHAKE_TIMEOUT: Duration = Duration::from_millis(1200);
         let mut udp_relay_timed_out = false;
+        let relay_ipv4 = policy.prefer_ipv4_for_relay(ipv4);
         if quic && udp_attempt != 0 && !quic_fingerprint.is_empty() {
             match hbb_common::udp_relay::resolve_relay_udp(
                 &relay_server,
                 RELAY_PORT as u16,
                 udp_port,
-                ipv4,
+                relay_ipv4,
             )
             .await
             {
@@ -2024,7 +2066,7 @@ impl Client {
                 &relay_server,
                 RELAY_PORT as u16,
                 udp_port,
-                ipv4,
+                relay_ipv4,
             )
             .await
             {
@@ -2051,8 +2093,8 @@ impl Client {
                 }
             }
         }
-        let conn = Self::create_relay(peer, uuid, relay_server, key, conn_type, ipv4).await?;
-        let kind = if use_ws() {
+        let conn = Self::create_relay(peer, uuid, relay_server, key, conn_type, relay_ipv4).await?;
+        let kind = if use_ws() || policy.prefer_ws() {
             TransportKind::WebSocket
         } else {
             TransportKind::TcpRelay
@@ -2070,13 +2112,14 @@ impl Client {
         token: &str,
         conn_type: ConnType,
         switch_code: &str,
+        policy: crate::stream_transport::TransportPolicy,
     ) -> ResultType<(Stream, Option<KcpStream>, TransportKind)> {
         let mut succeed = false;
         let mut uuid = "".to_owned();
         let mut ipv4 = true;
         let mut relay_response = None;
-        let try_udp = Self::allow_udp_relay();
-        let try_quic = Self::allow_quic_relay();
+        let try_udp = Self::allow_udp_relay_for(policy);
+        let try_quic = Self::allow_quic_relay_for(policy);
 
         for i in 1..=3 {
             // use different socket due to current hbbs implementation requiring different nat address for each attempt
@@ -2154,6 +2197,7 @@ impl Client {
             response.udp_port,
             try_quic && response.quic,
             &response.quic_fingerprint,
+            policy,
         )
         .await
     }
@@ -3229,6 +3273,8 @@ pub struct LoginConfigHandler {
     pub record_permission: bool,
     /// Ephemeral one-shot stream resolution override for the current session only (never saved to disk).
     pub session_stream_profile: Option<String>,
+    /// Ephemeral transport policy override (used by make-before-break hot switching).
+    pub session_transport_policy: Option<crate::stream_transport::TransportPolicy>,
 }
 
 impl Deref for LoginConfigHandler {
@@ -5327,11 +5373,49 @@ pub trait Interface: Send + Clone + 'static + Sized {
     }
 
     fn is_force_relay(&self) -> bool {
-        self.get_lch().read().unwrap().force_relay
+        let lch_arc = self.get_lch();
+        let lch = lch_arc.read().unwrap();
+        if let Some(override_policy) = lch.session_transport_policy {
+            return override_policy.is_relay_forced() || override_policy.prefer_ws();
+        }
+        let peer_path = lch.get_option("stream-path-mode");
+        let peer_ip = lch.get_option("stream-ip-family");
+        let peer_proto = lch.get_option("stream-transport");
+        let policy = crate::stream_transport::TransportPolicy::from_peer_and_global(
+            &peer_path,
+            &peer_ip,
+            &peer_proto,
+            lch.peer_relay,
+        );
+        if matches!(
+            policy.path,
+            crate::stream_transport::PathMode::P2pOnly | crate::stream_transport::PathMode::LanOnly
+        ) {
+            return false;
+        }
+        lch.force_relay || policy.is_relay_forced() || policy.prefer_ws()
     }
 
     fn is_policy_relay(&self) -> bool {
-        self.get_lch().read().unwrap().policy_relay
+        let policy = self.transport_policy();
+        self.get_lch().read().unwrap().policy_relay || policy.is_relay_forced()
+    }
+
+    fn transport_policy(&self) -> crate::stream_transport::TransportPolicy {
+        let lch_arc = self.get_lch();
+        let lch = lch_arc.read().unwrap();
+        if let Some(override_policy) = lch.session_transport_policy {
+            return override_policy;
+        }
+        let peer_path = lch.get_option("stream-path-mode");
+        let peer_ip = lch.get_option("stream-ip-family");
+        let peer_proto = lch.get_option("stream-transport");
+        crate::stream_transport::TransportPolicy::from_peer_and_global(
+            &peer_path,
+            &peer_ip,
+            &peer_proto,
+            lch.peer_relay,
+        )
     }
 
     fn get_switch_code(&self) -> String {
@@ -5440,8 +5524,79 @@ pub enum Data {
     ContinueInsecureConnection,
     ResetDecoder(Option<usize>),
     StreamProfileChanged,
+    HotSwitchTransport(crate::stream_transport::TransportPolicy),
     RenameFile((i32, String, String, bool)),
     TakeScreenshot((i32, String)),
+}
+
+/// Silent `Interface` adapter used during make-before-break background transport switching.
+/// It overrides the `TransportPolicy` for the candidate dial without mutating the live
+/// session's state or popping error dialogs if the background attempt fails.
+#[derive(Clone)]
+pub struct HotSwitchInterface {
+    lch: Arc<RwLock<LoginConfigHandler>>,
+    policy: crate::stream_transport::TransportPolicy,
+}
+
+impl HotSwitchInterface {
+    pub fn new(
+        lch: Arc<RwLock<LoginConfigHandler>>,
+        policy: crate::stream_transport::TransportPolicy,
+    ) -> Self {
+        Self { lch, policy }
+    }
+}
+
+#[async_trait]
+impl Interface for HotSwitchInterface {
+    fn send(&self, _data: Data) {}
+    fn msgbox(&self, _msgtype: &str, _title: &str, _text: &str, _link: &str) {}
+    fn handle_login_error(&self, _err: &str) -> bool {
+        false
+    }
+    fn handle_peer_info(&self, _pi: PeerInfo) {}
+    fn set_multiple_windows_session(&self, _sessions: Vec<WindowsSession>) {}
+    fn on_error(&self, _err: &str) {}
+    async fn handle_hash(
+        &self,
+        _pass: &str,
+        _hash: Hash,
+        _trust: &mut crate::trusted_devices::client::Session,
+        _peer: &mut Stream,
+    ) -> bool {
+        false
+    }
+    async fn handle_login_from_ui(
+        &self,
+        _os_username: String,
+        _os_password: String,
+        _password: String,
+        _remember: bool,
+        _trust: &mut crate::trusted_devices::client::Session,
+        _peer: &mut Stream,
+    ) {
+    }
+    async fn handle_test_delay(&self, _t: TestDelay, _peer: &mut Stream) {}
+
+    fn get_lch(&self) -> Arc<RwLock<LoginConfigHandler>> {
+        self.lch.clone()
+    }
+
+    fn transport_policy(&self) -> crate::stream_transport::TransportPolicy {
+        self.policy
+    }
+
+    fn is_force_relay(&self) -> bool {
+        self.policy.is_relay_forced() || self.policy.prefer_ws()
+    }
+
+    fn is_policy_relay(&self) -> bool {
+        self.policy.is_relay_forced()
+    }
+
+    fn update_direct(&self, _direct: Option<bool>) {}
+    fn update_received(&self, _received: bool) {}
+    fn on_establish_connection_error(&self, _err: String) {}
 }
 
 pub async fn confirm_insecure_connection(
@@ -5952,6 +6107,7 @@ async fn udp_nat_connect(
     peer_addr: Option<SocketAddr>,
     ms_timeout: u64,
     family: IpFamily,
+    policy: crate::stream_transport::TransportPolicy,
 ) -> ResultType<(Stream, Option<KcpStream>, TransportKind, IpFamily)> {
     if let Some(peer_addr) = peer_addr {
         crate::punch_udp_multiport(socket.clone(), peer_addr, false, family == IpFamily::V4)
@@ -5968,7 +6124,7 @@ async fn udp_nat_connect(
                 anyhow!(err)
             })?;
     }
-    if crate::stream_transport::quic_direct_enabled() {
+    if policy.allow_quic_direct() {
         match direct_quic_connect(socket.clone(), std::time::Duration::from_millis(ms_timeout))
             .await
         {
@@ -5979,6 +6135,9 @@ async fn udp_nat_connect(
                 log::debug!("direct QUIC failed, falling back to KCP: {err}");
             }
         }
+    }
+    if !policy.allow_kcp_direct() {
+        bail!("KCP direct disabled by transport policy");
     }
     let res = KcpStream::connect(socket, Duration::from_millis(ms_timeout))
         .await

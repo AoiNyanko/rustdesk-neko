@@ -891,7 +891,21 @@ message Misc {
     StreamConfig stream_config = 40;
     StreamTelemetry stream_telemetry = 41;
     DatagramMedia datagram_media = 42;
+    TransportMigration transport_migration = 43;
   }
+}
+
+message TransportMigration {
+  enum Action {
+    PREPARE = 0;
+    ADOPT = 1;
+    ACK = 2;
+    REJECT = 3;
+  }
+  Action action = 1;
+  string token = 2;
+  uint32 transport_epoch = 3;
+  string reason = 4;
 }
 
 message DatagramMedia {

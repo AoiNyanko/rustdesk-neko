@@ -6,6 +6,7 @@ import 'package:flutter/services.dart';
 import 'package:flutter_hbb/common.dart';
 import 'package:flutter_hbb/common/shared_state.dart';
 import 'package:flutter_hbb/common/widgets/dialog.dart';
+import 'package:flutter_hbb/common/widgets/game_mouse_dialog.dart';
 import 'package:flutter_hbb/common/widgets/login.dart';
 import 'package:flutter_hbb/consts.dart';
 import 'package:flutter_hbb/desktop/widgets/remote_toolbar.dart';
@@ -970,6 +971,69 @@ Future<List<TRadioMenu<String>>> toolbarStreamProfile(
   ];
 }
 
+class HotSwitchTransportAction {
+  final String label;
+  final String spec;
+  const HotSwitchTransportAction(this.label, this.spec);
+}
+
+List<HotSwitchTransportAction> toolbarHotSwitchActions() {
+  return [
+    HotSwitchTransportAction(
+        translate('Hot Switch: Try P2P Punch (QUIC / KCP)'), 'p2p|auto|auto'),
+    HotSwitchTransportAction(
+        translate('Hot Switch: P2P IPv4 (QUIC / KCP)'), 'p2p|ipv4|auto'),
+    HotSwitchTransportAction(
+        translate('Hot Switch: P2P IPv6 (QUIC / KCP)'), 'p2p|ipv6|auto'),
+    HotSwitchTransportAction(
+        translate('Hot Switch: LAN Direct Only'), 'lan|auto|auto'),
+    HotSwitchTransportAction(
+        translate('Hot Switch: QUIC (Direct / Relay)'), 'auto|auto|quic'),
+    HotSwitchTransportAction(
+        translate('Hot Switch: QUIC Relay'), 'relay|auto|quic-relay'),
+    HotSwitchTransportAction(
+        translate('Hot Switch: KCP UDP (Direct / Relay)'), 'auto|auto|kcp'),
+    HotSwitchTransportAction(
+        translate('Hot Switch: KCP Relay'), 'relay|auto|kcp-relay'),
+    HotSwitchTransportAction(
+        translate('Hot Switch: WebRTC'), 'auto|auto|webrtc'),
+    HotSwitchTransportAction(
+        translate('Hot Switch: Force Relay (TCP)'), 'force-relay|auto|tcp'),
+    HotSwitchTransportAction(
+        translate('Hot Switch: WebSocket (WS)'), 'force-relay|auto|ws'),
+    HotSwitchTransportAction(
+        translate('Hot Switch: Traditional TCP'), 'auto|auto|tcp'),
+  ];
+}
+
+Future<void> triggerHotSwitchTransport(FFI ffi, String spec) async {
+  await bind.sessionPeerOption(
+      sessionId: ffi.sessionId, name: 'hot-switch-transport', value: spec);
+}
+
+Future<List<TRadioMenu<String>>> toolbarPeerTransportOption(
+    BuildContext context, FFI ffi, String optionKey, List<MapEntry<String, String>> entries) async {
+  final sessionId = ffi.sessionId;
+  final current =
+      (await bind.sessionGetOption(sessionId: sessionId, arg: optionKey) ?? '')
+          .trim();
+
+  onChanged(String? value) async {
+    if (value == null) return;
+    await bind.sessionPeerOption(
+        sessionId: sessionId, name: optionKey, value: value);
+  }
+
+  return entries
+      .map((entry) => TRadioMenu<String>(
+            child: Text(entry.key),
+            value: entry.value,
+            groupValue: current,
+            onChanged: onChanged,
+          ))
+      .toList();
+}
+
 Future<List<TToggleMenu>> toolbarCursor(
     BuildContext context, String id, FFI ffi) async {
   List<TToggleMenu> v = [];
@@ -1422,13 +1486,7 @@ List<TToggleMenu> toolbarKeyboardToggles(FFI ffi) {
             ffi.inputModel.gameMouseMode.value,
         onChanged: (value) {
           if (value == null) return;
-          final previousValue = ffi.inputModel.relativeMouseMode.value;
-          final previousGameMode = ffi.inputModel.gameMouseMode.value;
-          final success = ffi.inputModel.setGameMouseMode(value);
-          if (!success) {
-            ffi.inputModel.relativeMouseMode.value = previousValue;
-            ffi.inputModel.gameMouseMode.value = previousGameMode;
-          }
+          requestGameMouseMode(ffi, enable: value);
         },
         child: Text(translate('Game mouse mode'))));
   }

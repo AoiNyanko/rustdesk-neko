@@ -5,6 +5,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_hbb/common/widgets/audio_input.dart';
 import 'package:flutter_hbb/common/widgets/dialog.dart';
+import 'package:flutter_hbb/common/widgets/game_mouse_dialog.dart';
 import 'package:flutter_hbb/common/widgets/keyboard_shortcuts/display.dart';
 import 'package:flutter_hbb/common/widgets/toolbar.dart';
 import 'package:flutter_hbb/models/chat_model.dart';
@@ -1766,6 +1767,8 @@ class _DisplayMenuState extends State<_DisplayMenu> {
         imageQuality(),
         codec(),
         if (ffi.connType == ConnType.defaultConn) streamProfile(),
+        if (ffi.connType == ConnType.defaultConn) transportHotSwitchMenu(),
+        if (ffi.connType == ConnType.defaultConn) peerTransportPolicyMenu(),
         if (ffi.connType == ConnType.defaultConn)
           _ResolutionsMenu(
             id: widget.id,
@@ -2027,6 +2030,79 @@ class _DisplayMenuState extends State<_DisplayMenu> {
                       ffi: ffi))
                   .toList());
         });
+  }
+
+  transportHotSwitchMenu() {
+    final actions = toolbarHotSwitchActions();
+    return _SubmenuButton(
+      ffi: widget.ffi,
+      child: Text(translate('Hot Switch Transport (No Disconnect)')),
+      menuChildren: actions
+          .map((action) => MenuItemButton(
+                onPressed: () async {
+                  await triggerHotSwitchTransport(ffi, action.spec);
+                },
+                child: Text(action.label),
+              ))
+          .toList(),
+    );
+  }
+
+  peerTransportPolicyMenu() {
+    Widget subOption(String title, String key, List<MapEntry<String, String>> entries) {
+      return futureBuilder(
+        future: toolbarPeerTransportOption(context, ffi, key, entries),
+        hasData: (data) {
+          final v = data as List<TRadioMenu<String>>;
+          if (v.isEmpty) return Offstage();
+          return _SubmenuButton(
+            ffi: widget.ffi,
+            child: Text(translate(title)),
+            menuChildren: v
+                .map((e) => RdoMenuButton<String>(
+                      value: e.value,
+                      groupValue: e.groupValue,
+                      onChanged: e.onChanged,
+                      child: e.child,
+                      ffi: ffi,
+                    ))
+                .toList(),
+          );
+        },
+      );
+    }
+
+    return _SubmenuButton(
+      ffi: widget.ffi,
+      child: Text(translate('Peer Transport Policy')),
+      menuChildren: [
+        subOption('Route Mode', 'stream-path-mode', [
+          MapEntry(translate('Default'), ''),
+          MapEntry(translate('Auto (P2P / Relay)'), 'auto'),
+          MapEntry(translate('P2P Only'), 'p2p'),
+          MapEntry(translate('LAN Only'), 'lan'),
+          MapEntry(translate('Relay Only'), 'relay'),
+          MapEntry(translate('Force Relay'), 'force-relay'),
+        ]),
+        subOption('IP Family', 'stream-ip-family', [
+          MapEntry(translate('Default'), ''),
+          MapEntry(translate('Auto (IPv4 + IPv6)'), 'auto'),
+          MapEntry(translate('IPv4 Only'), 'ipv4'),
+          MapEntry(translate('IPv6 Only'), 'ipv6'),
+        ]),
+        subOption('Network Transport', 'stream-transport', [
+          MapEntry(translate('Default'), ''),
+          MapEntry(translate('Auto (QUIC / KCP)'), 'auto'),
+          MapEntry('QUIC', 'quic'),
+          MapEntry('QUIC Relay', 'quic-relay'),
+          MapEntry('KCP', 'kcp'),
+          MapEntry('KCP Relay', 'kcp-relay'),
+          MapEntry('WebRTC', 'webrtc'),
+          MapEntry('WebSocket (WS)', 'ws'),
+          MapEntry('TCP', 'tcp'),
+        ]),
+      ],
+    );
   }
 
   cursorToggles() {
@@ -2596,7 +2672,7 @@ class _GameMouseButton extends StatelessWidget {
         color: active ? Colors.green : _ToolbarTheme.blueColor,
         hoverColor: active ? Colors.green.shade700 : _ToolbarTheme.hoverBlueColor,
         onPressed: () {
-          ffi.inputModel.toggleGameMouseMode();
+          requestGameMouseMode(ffi, enable: !active);
         },
         icon: SizedBox.square(
           dimension: _ToolbarTheme.buttonSize,

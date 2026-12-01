@@ -2220,11 +2220,29 @@ class _DisplayState extends State<_Display> {
 
   Widget streamTransport(BuildContext context) {
     const key = 'stream-transport';
+    const pathKey = 'stream-path-mode';
+    const ipKey = 'stream-ip-family';
     final isOptFixed = isOptionFixed(key);
+    final isPathFixed = isOptionFixed(pathKey);
+    final isIpFixed = isOptionFixed(ipKey);
     final configured = bind.mainGetUserDefaultOption(key: key);
     final groupValue = configured.isEmpty ? 'native' : configured;
+    final configuredPath = bind.mainGetUserDefaultOption(key: pathKey);
+    final pathGroupValue = configuredPath.isEmpty ? 'auto' : configuredPath;
+    final configuredIp = bind.mainGetUserDefaultOption(key: ipKey);
+    final ipGroupValue = configuredIp.isEmpty ? 'auto' : configuredIp;
     onChanged(String value) async {
       await bind.mainSetUserDefaultOption(key: key, value: value);
+      setState(() {});
+    }
+
+    onPathChanged(String value) async {
+      await bind.mainSetUserDefaultOption(key: pathKey, value: value);
+      setState(() {});
+    }
+
+    onIpChanged(String value) async {
+      await bind.mainSetUserDefaultOption(key: ipKey, value: value);
       setState(() {});
     }
 
@@ -2242,13 +2260,90 @@ class _DisplayState extends State<_Display> {
       _Radio(context,
           value: 'quic',
           groupValue: groupValue,
-          label: 'Prefer QUIC',
+          label: 'Prefer QUIC (BBR + Direct/Relay)',
+          onChanged: isOptFixed ? null : onChanged),
+      _Radio(context,
+          value: 'quic-relay',
+          groupValue: groupValue,
+          label: 'QUIC Relay (UDP RDU2)',
           onChanged: isOptFixed ? null : onChanged),
       _Radio(context,
           value: 'kcp',
           groupValue: groupValue,
-          label: 'Prefer KCP UDP',
+          label: 'Prefer KCP UDP (Low-Latency)',
           onChanged: isOptFixed ? null : onChanged),
+      _Radio(context,
+          value: 'kcp-relay',
+          groupValue: groupValue,
+          label: 'KCP Relay (UDP RDU2)',
+          onChanged: isOptFixed ? null : onChanged),
+      _Radio(context,
+          value: 'webrtc',
+          groupValue: groupValue,
+          label: 'Prefer WebRTC',
+          onChanged: isOptFixed ? null : onChanged),
+      _Radio(context,
+          value: 'ws',
+          groupValue: groupValue,
+          label: 'WebSocket (WS)',
+          onChanged: isOptFixed ? null : onChanged),
+      _Radio(context,
+          value: 'tcp',
+          groupValue: groupValue,
+          label: 'Traditional TCP only',
+          onChanged: isOptFixed ? null : onChanged),
+      const Divider(),
+      Padding(
+        padding: const EdgeInsets.fromLTRB(16, 8, 16, 4),
+        child: Text(translate('Route Mode'),
+            style: const TextStyle(fontWeight: FontWeight.w600)),
+      ),
+      _Radio(context,
+          value: 'auto',
+          groupValue: pathGroupValue,
+          label: 'Auto (P2P with Relay fallback)',
+          onChanged: isPathFixed ? null : onPathChanged),
+      _Radio(context,
+          value: 'p2p',
+          groupValue: pathGroupValue,
+          label: 'P2P Direct Only (No Relay fallback)',
+          onChanged: isPathFixed ? null : onPathChanged),
+      _Radio(context,
+          value: 'lan',
+          groupValue: pathGroupValue,
+          label: 'LAN Direct Only',
+          onChanged: isPathFixed ? null : onPathChanged),
+      _Radio(context,
+          value: 'relay',
+          groupValue: pathGroupValue,
+          label: 'Relay Only',
+          onChanged: isPathFixed ? null : onPathChanged),
+      _Radio(context,
+          value: 'force-relay',
+          groupValue: pathGroupValue,
+          label: 'Force Relay',
+          onChanged: isPathFixed ? null : onPathChanged),
+      const Divider(),
+      Padding(
+        padding: const EdgeInsets.fromLTRB(16, 8, 16, 4),
+        child: Text(translate('IP Family'),
+            style: const TextStyle(fontWeight: FontWeight.w600)),
+      ),
+      _Radio(context,
+          value: 'auto',
+          groupValue: ipGroupValue,
+          label: 'Auto (IPv4 + IPv6)',
+          onChanged: isIpFixed ? null : onIpChanged),
+      _Radio(context,
+          value: 'ipv4',
+          groupValue: ipGroupValue,
+          label: 'IPv4 Only',
+          onChanged: isIpFixed ? null : onIpChanged),
+      _Radio(context,
+          value: 'ipv6',
+          groupValue: ipGroupValue,
+          label: 'IPv6 Only',
+          onChanged: isIpFixed ? null : onIpChanged),
     ]);
   }
 
@@ -2272,7 +2367,7 @@ class _DisplayState extends State<_Display> {
         contentPadding: const EdgeInsets.symmetric(horizontal: 16),
         title: const Text('QUIC datagrams for ordinary video frames'),
         subtitle: const Text(
-            'The controller requests this after a QUIC connection. Control messages and keyframes stay on the reliable stream.'),
+            'Uses QUIC BBR + intra-frame pacing for ordinary video frames while control messages and keyframes stay on the reliable stream.'),
         value: datagram,
         onChanged: isOptionFixed(datagramKey)
             ? null
@@ -2280,9 +2375,9 @@ class _DisplayState extends State<_Display> {
       ),
       SwitchListTile(
         contentPadding: const EdgeInsets.symmetric(horizontal: 16),
-        title: const Text('XOR FEC for media datagrams'),
+        title: const Text('Adaptive RS-FEC for media datagrams'),
         subtitle: const Text(
-            'Repairs one lost fragment per group. Keep this off unless the link shows fragment loss.'),
+            'GF(2^8) Reed-Solomon forward error correction with automatic loss sizing, premature-release backoff, and bitrate budget conservation.'),
         value: fec,
         onChanged: !datagram || isOptionFixed(fecKey)
             ? null

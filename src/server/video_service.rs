@@ -290,6 +290,10 @@ struct ConnectionStreamProfile {
     requested_fps: u32,
     quality: f32,
     auto_tier: Option<stream_profile::AutoTierController>,
+    rate_guard: stream_profile::EncoderRateGuard,
+    abr_bitrate_kbps: Option<u32>,
+    fec_percentage: u32,
+    encode_budget_cap: f32,
     source_width: usize,
     source_height: usize,
     measured_bitrate_kbps: u32,
@@ -1160,9 +1164,37 @@ fn run(vs: VideoService) -> ResultType<()> {
                             }
                         }
                         let Some(profiled) = profiled_encoders.get_mut(key) else { continue; };
-                        if profiled.quality.to_bits() != profile.quality.to_bits() {
-                            allow_err!(profiled.encoder.set_quality(profile.quality));
-                            profiled.quality = profile.quality;
+                        let effective_quality = {
+                            let base_q = profile.quality.max(0.1);
+                            let abr_scaled = if let Some(abr_budget_kbps) = profile.abr_bitrate_kbps {
+                                let net_encoder_kbps = crate::stream_fec::encoder_bitrate_for_fec(
+                                    abr_budget_kbps,
+                                    profile.fec_percentage,
+                                );
+                                let tier_base = stream_profile::tier_bitrate_bounds(
+                                    target_height as u32,
+                                    profile.fps,
+                                )
+                                .base_kbps
+                                .max(1);
+                                let ratio = (net_encoder_kbps as f32 / tier_base as f32).clamp(0.15, 1.0);
+                                (base_q * ratio).clamp(0.12, base_q)
+                            } else if profile.fec_percentage > 0 {
+                                let factor = 100.0 / (100.0 + profile.fec_percentage.min(100) as f32);
+                                (base_q * factor).clamp(0.12, base_q)
+                            } else {
+                                base_q
+                            };
+                            let budget_cap = if profile.encode_budget_cap > 0.0 {
+                                profile.encode_budget_cap.clamp(0.35, 1.0)
+                            } else {
+                                1.0
+                            };
+                            (abr_scaled * budget_cap).clamp(0.12, base_q)
+                        };
+                        if (profiled.quality - effective_quality).abs() >= 0.03 {
+                            allow_err!(profiled.encoder.set_quality(effective_quality));
+                            profiled.quality = effective_quality;
                         }
                         if profiled
                             .next_frame_at
@@ -1351,8 +1383,12 @@ fn run(vs: VideoService) -> ResultType<()> {
                         } else {
                             continue;
                         };
+                        let encode_started = Instant::now();
                         match profiled.encoder.encode_to_message(input, ms) {
                             Ok(mut frame) if frame.union.is_some() => {
+                                let encode_ms = encode_started.elapsed().as_secs_f64() * 1000.0;
+                                let budget_cap =
+                                    stream_profile::frame_budget_quality_cap(profile.fps, encode_ms);
                                 profiled.produced_frame = true;
                                 profiled.encode_failures = 0;
                                 frame.display = display_idx as _;
@@ -1371,6 +1407,11 @@ fn run(vs: VideoService) -> ResultType<()> {
                                         entry.measured_bitrate_kbps =
                                             profiled.sampler.measured_bitrate_kbps;
                                         entry.target_bitrate_kbps = target_bitrate;
+                                        entry.encode_budget_cap = if entry.encode_budget_cap <= 0.0 {
+                                            budget_cap
+                                        } else {
+                                            entry.encode_budget_cap * 0.8 + budget_cap * 0.2
+                                        };
                                     }
                                 }
                                 if profiled.sampler.should_send_telemetry(now) {
@@ -2262,6 +2303,42 @@ pub fn apply_stream_config(
     profile.auto_tier = (request.mode == stream_profile::StreamMode::Auto).then(|| {
         stream_profile::AutoTierController::from_height(target_height)
     });
+    profile.abr_bitrate_kbps = profile
+        .auto_tier
+        .as_ref()
+        .map(|c| c.estimated_budget_kbps());
+    profile.rate_guard = stream_profile::EncoderRateGuard::new(
+        profile.abr_bitrate_kbps.unwrap_or(0),
+        profile.fps,
+    );
+    profile.encode_budget_cap = 1.0;
+}
+
+/// Propagates the active adaptive RS-FEC percentage from the transport layer so encoder
+/// bitrate automatically scales down to conserve total wire bandwidth.
+pub fn set_stream_fec_percentage(conn_id: i32, fec_percentage: u32) {
+    let mut profiles = STREAM_PROFILES.lock().unwrap();
+    for (key, profile) in profiles.iter_mut() {
+        if key.conn_id == conn_id {
+            profile.fec_percentage = fec_percentage.min(100);
+        }
+    }
+}
+
+/// Returns `(measured_kbps, target_kbps, fps)` for intra-frame video pacing on `conn_id`.
+pub fn stream_pacing_hint(conn_id: i32) -> (u32, u32, u32) {
+    let profiles = STREAM_PROFILES.lock().unwrap();
+    for (key, profile) in profiles.iter() {
+        if key.conn_id == conn_id {
+            let target = profile
+                .abr_bitrate_kbps
+                .unwrap_or(profile.target_bitrate_kbps)
+                .max(profile.target_bitrate_kbps);
+            return (profile.measured_bitrate_kbps, target, profile.fps.max(1));
+        }
+    }
+    let qos = VIDEO_QOS.lock().unwrap();
+    (0, qos.bitrate(), qos.fps().max(1))
 }
 
 fn source_info(source: VideoSource, display: usize) -> Option<DisplayInfo> {
@@ -2297,19 +2374,28 @@ pub fn observe_stream_telemetry(conn_id: i32, telemetry: StreamTelemetry) {
             continue;
         };
         let now = time::Instant::now();
-        let queue_drop_ppm = telemetry.queue_frames.min(10).saturating_mul(100_000);
         let sample = stream_profile::TelemetrySample {
             budget_kbps: profile.target_bitrate_kbps.max(1),
             sent_kbps: profile.measured_bitrate_kbps,
             raw_loss_ppm: telemetry.raw_loss_ppm,
             repaired_loss_ppm: telemetry.repaired_loss_ppm,
-            application_drop_ppm: telemetry.application_drop_ppm.max(queue_drop_ppm),
+            application_drop_ppm: telemetry.application_drop_ppm,
+            rtt_ms: telemetry.rtt_ms,
+            jitter_ms: telemetry.jitter_ms,
+            queue_frames: telemetry.queue_frames,
+            target_fps: profile.fps.max(1),
             fresh: telemetry.rendered_fps_x100 > 0
                 || telemetry.raw_loss_ppm > 0
+                || telemetry.repaired_loss_ppm > 0
                 || telemetry.application_drop_ppm > 0
+                || telemetry.rtt_ms > 0
                 || telemetry.queue_frames > 0,
         };
         let decision = controller.observe_window(now, sample, profile.source_height as u32);
+        let desired_budget = controller.estimated_budget_kbps();
+        if profile.rate_guard.should_apply_bitrate(desired_budget) {
+            profile.abr_bitrate_kbps = Some(profile.rate_guard.applied_bitrate_kbps());
+        }
         if decision != stream_profile::AutoTierDecision::Hold {
             let height = controller.current_height();
             let (width, height) = stream_profile::fit_to_height(

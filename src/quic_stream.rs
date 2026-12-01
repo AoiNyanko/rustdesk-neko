@@ -182,7 +182,31 @@ pub fn server_material() -> ResultType<QuicServerMaterial> {
     crypto.alpn_protocols = vec![QUIC_ALPN.to_vec()];
     let quic_crypto = QuicServerConfig::try_from(crypto)?;
     let mut config = ServerConfig::with_crypto(Arc::new(quic_crypto));
-    config.transport_config(Arc::new(transport_config()?));
+    config.transport_config(Arc::new(transport_config(false)?));
+    Ok(QuicServerMaterial {
+        config,
+        fingerprint,
+    })
+}
+
+pub fn server_material_direct() -> ResultType<QuicServerMaterial> {
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let key_pair = rcgen::KeyPair::generate()?;
+    let mut params = rcgen::CertificateParams::new(vec!["rustdesk-quic".to_owned()])?;
+    params.distinguished_name = rcgen::DistinguishedName::new();
+    let cert = params.self_signed(&key_pair)?;
+    let cert_der = cert.der().clone();
+    let fingerprint = hex::encode(Sha256::digest(cert_der.as_ref()));
+    let key = PrivatePkcs8KeyDer::from(key_pair.serialize_der());
+    let mut crypto = rustls::ServerConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()?
+        .with_no_client_auth()
+        .with_single_cert(vec![cert_der], key.into())?;
+    crypto.alpn_protocols = vec![QUIC_ALPN.to_vec()];
+    let quic_crypto = QuicServerConfig::try_from(crypto)?;
+    let mut config = ServerConfig::with_crypto(Arc::new(quic_crypto));
+    config.transport_config(Arc::new(transport_config(true)?));
     Ok(QuicServerMaterial {
         config,
         fingerprint,
@@ -250,7 +274,7 @@ pub async fn connect_via_udp_relay(
     expected_fingerprint: &str,
     timeout: Duration,
 ) -> ResultType<Stream> {
-    let config = client_config(expected_fingerprint)?;
+    let config = client_config(expected_fingerprint, false)?;
     let relay = udp_relay::open_session(relay_addr, uuid, key, attempt, true, timeout).await?;
     let local_addr = relay.local_addr;
     let socket = Arc::new(RelayAsyncSocket::new(relay, relay_addr));
@@ -291,7 +315,7 @@ pub async fn connect_via_udp_relay(
 }
 
 /// A rustls client config that only accepts the exact peer certificate fingerprint.
-fn client_config(expected_fingerprint: &str) -> ResultType<quinn::ClientConfig> {
+fn client_config(expected_fingerprint: &str, direct: bool) -> ResultType<quinn::ClientConfig> {
     let _ = rustls::crypto::ring::default_provider().install_default();
     let expected: [u8; 32] = hex::decode(expected_fingerprint)
         .context("invalid QUIC certificate fingerprint")?
@@ -310,7 +334,7 @@ fn client_config(expected_fingerprint: &str) -> ResultType<quinn::ClientConfig> 
     crypto.alpn_protocols = vec![QUIC_ALPN.to_vec()];
     let quic_crypto = QuicClientConfig::try_from(crypto)?;
     let mut config = quinn::ClientConfig::new(Arc::new(quic_crypto));
-    config.transport_config(Arc::new(transport_config()?));
+    config.transport_config(Arc::new(transport_config(direct)?));
     Ok(config)
 }
 
@@ -401,7 +425,7 @@ pub async fn accept_direct_after_hello(
     tid: u64,
     connect_timeout: Duration,
 ) -> ResultType<DirectQuicAccept> {
-    let material = server_material()?;
+    let material = server_material_direct()?;
     let offer = crate::common::quic_offer(tid, material.fingerprint())?;
     let _ = socket.send(&offer).await;
     let wait_window = connect_timeout.min(Duration::from_millis(1200));
@@ -480,7 +504,11 @@ pub async fn connect_direct(
         socket,
         runtime,
     )?;
-    let connecting = endpoint.connect_with(client_config(expected_fingerprint)?, remote_addr, "rustdesk-quic")?;
+    let connecting = endpoint.connect_with(
+        client_config(expected_fingerprint, true)?,
+        remote_addr,
+        "rustdesk-quic",
+    )?;
     let connection = tokio::time::timeout(timeout, connecting)
         .await
         .map_err(|_| anyhow!("direct QUIC handshake timed out"))?
@@ -607,14 +635,34 @@ impl media_datagram::MediaDatagramStats for QuinnMediaStats {
         self.connection.stats().path.lost_packets
     }
 }
-fn transport_config() -> ResultType<TransportConfig> {
+fn transport_config(direct: bool) -> ResultType<TransportConfig> {
     let mut config = TransportConfig::default();
+    let mut bbr = quinn::congestion::BbrConfig::default();
+    // 128 KiB initial window prevents slow-start freezes on the first 1080p/4K keyframe
+    // while BBR avoids Cubic's 30% cwnd slash on isolated LAN/Wi-Fi micro-burst losses.
+    bbr.initial_window(128 * 1024);
+    let mut ack_freq = quinn::AckFrequencyConfig::default();
+    ack_freq.max_ack_delay(Some(Duration::from_millis(5)));
     config
+        .congestion_controller_factory(Arc::new(bbr))
         .max_idle_timeout(Some(Duration::from_secs(8).try_into()?))
         .keep_alive_interval(Some(Duration::from_secs(2)))
+        .send_window(8 * 1024 * 1024)
+        .receive_window(quinn::VarInt::from_u32(8 * 1024 * 1024))
+        .stream_receive_window(quinn::VarInt::from_u32(4 * 1024 * 1024))
+        .datagram_send_buffer_size(2 * 1024 * 1024)
+        .datagram_receive_buffer_size(Some(2 * 1024 * 1024))
+        .ack_frequency_config(Some(ack_freq))
         .initial_mtu(QUIC_MTU)
-        .min_mtu(QUIC_MTU)
-        .mtu_discovery_config(None);
+        .min_mtu(QUIC_MTU);
+    if direct {
+        // Direct QUIC can safely discover larger LAN/WAN MTU (e.g. 1400-1452 bytes),
+        // cutting keyframe packet bursts by ~20%.
+        config.mtu_discovery_config(Some(quinn::MtuDiscoveryConfig::default()));
+    } else {
+        // Relay QUIC rides inside hbbr RDU2 frames capped at UDP_RELAY_MAX_BODY (1200 bytes).
+        config.mtu_discovery_config(None);
+    }
     Ok(config)
 }
 
@@ -717,6 +765,11 @@ struct RelayAsyncSocket {
 
 impl RelayAsyncSocket {
     fn new(relay: udp_relay::UdpRelaySocket, remote_addr: SocketAddr) -> Self {
+        hbb_common::udp::tune_udp_socket_buffers(
+            &relay.socket,
+            hbb_common::udp::STREAMING_UDP_BUF_BYTES,
+            hbb_common::udp::STREAMING_UDP_BUF_BYTES,
+        );
         Self {
             io: Arc::new(relay.socket),
             local_addr: relay.local_addr,
@@ -785,11 +838,18 @@ impl quinn::AsyncUdpSocket for RelayAsyncSocket {
         bufs: &mut [io::IoSliceMut<'_>],
         meta: &mut [quinn::udp::RecvMeta],
     ) -> Poll<io::Result<usize>> {
+        let max_batch = bufs.len().min(meta.len());
+        if max_batch == 0 {
+            return Poll::Ready(Ok(0));
+        }
+        let mut received = 0usize;
         loop {
-            std::task::ready!(self.io.poll_recv_ready(cx))?;
-            match self.io.try_recv_from(bufs[0].as_mut()) {
+            if received == 0 {
+                std::task::ready!(self.io.poll_recv_ready(cx))?;
+            }
+            match self.io.try_recv_from(bufs[received].as_mut()) {
                 Ok((size, _)) => {
-                    let frame = match udp_relay::parse(&bufs[0][..size]) {
+                    let frame = match udp_relay::parse(&bufs[received][..size]) {
                         Ok(frame)
                             if frame.channel == self.channel
                                 && frame.attempt == self.attempt =>
@@ -806,21 +866,27 @@ impl quinn::AsyncUdpSocket for RelayAsyncSocket {
                     let body_len = size - frame.body_offset;
                     match frame.kind {
                         udp_relay::UdpRelayFrameKind::Data => {
-                            bufs[0].copy_within(frame.body_offset..size, 0);
-                            meta[0].addr = self.remote_addr;
-                            meta[0].len = body_len;
-                            meta[0].stride = body_len;
-                            meta[0].ecn = None;
-                            meta[0].dst_ip = None;
+                            bufs[received].copy_within(frame.body_offset..size, 0);
+                            meta[received].addr = self.remote_addr;
+                            meta[received].len = body_len;
+                            meta[received].stride = body_len;
+                            meta[received].ecn = None;
+                            meta[received].dst_ip = None;
                             self.stats
                                 .received_datagrams
                                 .fetch_add(1, Ordering::Relaxed);
                             self.stats
                                 .received_bytes
                                 .fetch_add(body_len as u64, Ordering::Relaxed);
-                            return Poll::Ready(Ok(1));
+                            received += 1;
+                            if received >= max_batch {
+                                return Poll::Ready(Ok(received));
+                            }
                         }
                         udp_relay::UdpRelayFrameKind::Close => {
+                            if received > 0 {
+                                return Poll::Ready(Ok(received));
+                            }
                             return Poll::Ready(Err(io::Error::new(
                                 io::ErrorKind::ConnectionAborted,
                                 "QUIC relay closed",
@@ -834,8 +900,18 @@ impl quinn::AsyncUdpSocket for RelayAsyncSocket {
                         }
                     }
                 }
-                Err(err) if is_transient_udp_recv_error(&err) => continue,
-                Err(err) => return Poll::Ready(Err(err)),
+                Err(err) if is_transient_udp_recv_error(&err) => {
+                    if received > 0 {
+                        return Poll::Ready(Ok(received));
+                    }
+                    continue;
+                }
+                Err(err) => {
+                    if received > 0 {
+                        return Poll::Ready(Ok(received));
+                    }
+                    return Poll::Ready(Err(err));
+                }
             }
         }
     }
@@ -877,6 +953,11 @@ impl DirectUdpSocket {
         remote_addr: SocketAddr,
         initial_packet: Option<Vec<u8>>,
     ) -> Arc<Self> {
+        hbb_common::udp::tune_udp_socket_buffers(
+            &io,
+            hbb_common::udp::STREAMING_UDP_BUF_BYTES,
+            hbb_common::udp::STREAMING_UDP_BUF_BYTES,
+        );
         Arc::new(Self {
             io,
             local_addr,
@@ -916,33 +997,58 @@ impl quinn::AsyncUdpSocket for DirectUdpSocket {
         bufs: &mut [io::IoSliceMut<'_>],
         meta: &mut [quinn::udp::RecvMeta],
     ) -> Poll<io::Result<usize>> {
-        if let Some(packet) = self.pending_packet.lock().unwrap().take() {
-            let len = packet.len().min(bufs[0].len());
-            bufs[0][..len].copy_from_slice(&packet[..len]);
-            meta[0] = quinn::udp::RecvMeta {
-                len,
-                stride: len,
-                addr: self.remote_addr,
-                ecn: None,
-                dst_ip: None,
-            };
-            return Poll::Ready(Ok(1));
+        let max_batch = bufs.len().min(meta.len());
+        if max_batch == 0 {
+            return Poll::Ready(Ok(0));
+        }
+        let mut received = 0usize;
+        if let Ok(mut guard) = self.pending_packet.lock() {
+            if let Some(packet) = guard.take() {
+                let len = packet.len().min(bufs[0].len());
+                bufs[0][..len].copy_from_slice(&packet[..len]);
+                meta[0] = quinn::udp::RecvMeta {
+                    len,
+                    stride: len,
+                    addr: self.remote_addr,
+                    ecn: None,
+                    dst_ip: None,
+                };
+                received = 1;
+                if received >= max_batch {
+                    return Poll::Ready(Ok(received));
+                }
+            }
         }
         loop {
-            std::task::ready!(self.io.poll_recv_ready(cx))?;
-            match self.io.try_recv_from(bufs[0].as_mut()) {
+            if received == 0 {
+                std::task::ready!(self.io.poll_recv_ready(cx))?;
+            }
+            match self.io.try_recv_from(bufs[received].as_mut()) {
                 Ok((size, _)) => {
-                    meta[0] = quinn::udp::RecvMeta {
+                    meta[received] = quinn::udp::RecvMeta {
                         len: size,
                         stride: size,
                         addr: self.remote_addr,
                         ecn: None,
                         dst_ip: None,
                     };
-                    return Poll::Ready(Ok(1));
+                    received += 1;
+                    if received >= max_batch {
+                        return Poll::Ready(Ok(received));
+                    }
                 }
-                Err(err) if is_transient_udp_recv_error(&err) => continue,
-                Err(err) => return Poll::Ready(Err(err)),
+                Err(err) if is_transient_udp_recv_error(&err) => {
+                    if received > 0 {
+                        return Poll::Ready(Ok(received));
+                    }
+                    continue;
+                }
+                Err(err) => {
+                    if received > 0 {
+                        return Poll::Ready(Ok(received));
+                    }
+                    return Poll::Ready(Err(err));
+                }
             }
         }
     }

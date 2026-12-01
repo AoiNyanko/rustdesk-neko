@@ -650,6 +650,11 @@ impl<T: InvokeUiSession> Session<T> {
     }
 
     pub fn set_option(&self, k: String, mut v: String) {
+        if k.eq("hot-switch-transport") {
+            let policy = crate::stream_transport::TransportPolicy::parse_compact(&v);
+            self.send(Data::HotSwitchTransport(policy));
+            return;
+        }
         if k.eq("stream-profile-session") {
             let mut lc = self.lc.write().unwrap();
             let trimmed = v.trim();

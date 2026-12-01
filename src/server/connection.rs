@@ -40,7 +40,7 @@ use hbb_common::{
     sleep, timeout,
     tokio::{
         net::TcpStream,
-        sync::mpsc,
+        sync::{mpsc, oneshot},
         time::{self, Duration, Instant},
     },
     tokio_util::codec::{BytesCodec, Framed},
@@ -261,7 +261,7 @@ enum MessageInput {
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
     Mouse(InputMouse),
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
-    Key((KeyEvent, bool)),
+    Key((KeyEvent, bool, i32)),
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
     Pointer((PointerDeviceEvent, i32)),
     BlockOn,
@@ -447,10 +447,16 @@ pub struct Connection {
     media_datagrams: Option<hbb_common::media_datagram::MediaDatagramChannel>,
     media_datagram_enabled: bool,
     media_fec: bool,
+    media_fec_controller: crate::stream_fec::AdaptiveFecController,
+    media_fec_budget: crate::stream_fec::BitrateBudget,
+    media_video_pacer: crate::stream_fec::VideoPacer,
+    media_clock_origin: Instant,
     media_frame_id: u64,
     media_codec: HashMap<i32, (scrap::CodecFormat, i32, i32)>,
     media_codec_generation: HashMap<i32, i64>,
     media_transport_sampler: Option<crate::stream_transport::TransportStatsSampler>,
+    migration_rx: Option<oneshot::Receiver<MigratedTransport>>,
+    _migrated_keepalive: Option<oneshot::Sender<()>>,
     services_subed: bool,
     delayed_read_dir: Option<(String, bool)>,
     #[cfg(target_os = "macos")]
@@ -480,6 +486,76 @@ pub struct Connection {
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
     terminal_user_token: Option<TerminalUserToken>,
     terminal_generic_service: Option<Box<GenericService>>,
+}
+
+struct MigratedTransport {
+    stream: Stream,
+    media_datagrams: Option<hbb_common::media_datagram::MediaDatagramChannel>,
+    epoch: u32,
+    _keepalive: oneshot::Sender<()>,
+}
+
+struct PendingTransportMigration {
+    conn_id: i32,
+    epoch: u32,
+    created: std::time::Instant,
+    sender: oneshot::Sender<MigratedTransport>,
+}
+
+lazy_static::lazy_static! {
+    static ref PENDING_TRANSPORT_MIGRATIONS: std::sync::Mutex<HashMap<String, PendingTransportMigration>> =
+        std::sync::Mutex::new(HashMap::new());
+}
+
+const TRANSPORT_MIGRATION_TTL: Duration = Duration::from_secs(20);
+
+fn register_pending_transport_migration(
+    conn_id: i32,
+    token: String,
+    epoch: u32,
+) -> Option<oneshot::Receiver<MigratedTransport>> {
+    if token.len() < 16 || token.len() > 128 {
+        return None;
+    }
+    let (tx, rx) = oneshot::channel();
+    let now = std::time::Instant::now();
+    if let Ok(mut map) = PENDING_TRANSPORT_MIGRATIONS.lock() {
+        map.retain(|_, entry| {
+            entry.conn_id != conn_id
+                && now.saturating_duration_since(entry.created) <= TRANSPORT_MIGRATION_TTL
+        });
+        map.insert(
+            token,
+            PendingTransportMigration {
+                conn_id,
+                epoch,
+                created: now,
+                sender: tx,
+            },
+        );
+        return Some(rx);
+    }
+    None
+}
+
+fn take_pending_transport_migration(
+    token: &str,
+    epoch: u32,
+) -> Option<oneshot::Sender<MigratedTransport>> {
+    let now = std::time::Instant::now();
+    let mut map = PENDING_TRANSPORT_MIGRATIONS.lock().ok()?;
+    map.retain(|_, entry| now.saturating_duration_since(entry.created) <= TRANSPORT_MIGRATION_TTL);
+    let entry = map.remove(token)?;
+    if entry.epoch != epoch {
+        return None;
+    }
+    Some(entry.sender)
+}
+
+fn clear_pending_transport_migrations_for(conn_id: i32) {
+    if let Ok(mut map) = PENDING_TRANSPORT_MIGRATIONS.lock() {
+        map.retain(|_, entry| entry.conn_id != conn_id);
+    }
 }
 
 impl ConnInner {
@@ -682,10 +758,16 @@ impl Connection {
             media_datagrams,
             media_datagram_enabled: false,
             media_fec: false,
+            media_fec_controller: crate::stream_fec::AdaptiveFecController::default(),
+            media_fec_budget: crate::stream_fec::BitrateBudget::new(10_000, 128, 200, 0),
+            media_video_pacer: crate::stream_fec::VideoPacer::default(),
+            media_clock_origin: Instant::now(),
             media_frame_id: 0,
             media_codec: HashMap::new(),
             media_codec_generation: HashMap::new(),
             media_transport_sampler,
+            migration_rx: None,
+            _migrated_keepalive: None,
             services_subed: false,
             delayed_read_dir: None,
             #[cfg(target_os = "macos")]
@@ -775,8 +857,37 @@ impl Connection {
             (_tx_clip, rx_clip) = mpsc::unbounded_channel::<i32>();
         }
 
+        let mut adopted_migration: Option<(oneshot::Sender<MigratedTransport>, u32)> = None;
         loop {
             tokio::select! {
+                migrated = async {
+                    match conn.migration_rx.as_mut() {
+                        Some(rx) => rx.await,
+                        None => std::future::pending().await,
+                    }
+                } => {
+                    conn.migration_rx = None;
+                    if let Ok(migrated) = migrated {
+                        let new_epoch = migrated.epoch;
+                        let new_media = migrated.media_datagrams;
+                        let new_sampler = new_media.as_ref().map(|media| {
+                            crate::stream_transport::TransportStatsSampler::new(
+                                media.stats_handle(),
+                                new_epoch,
+                            )
+                        });
+                        conn.stream = migrated.stream;
+                        conn.media_datagrams = new_media;
+                        conn.media_transport_sampler = new_sampler;
+                        conn.media_datagram_enabled = conn.media_datagram_enabled && conn.media_datagrams.is_some();
+                        conn._migrated_keepalive = Some(migrated._keepalive);
+                        conn.media_codec.clear();
+                        conn.media_codec_generation.clear();
+                        last_recv_time = Instant::now();
+                        conn.refresh_video_display(None);
+                        log::info!("#{} hot-switched live transport to epoch {}", id, new_epoch);
+                    }
+                },
                 // biased; // video has higher priority // causing test_delay_timer failed while transferring big file
 
                 // Both end an unauthorized connection at once, not on the next timer tick:
@@ -1090,6 +1201,40 @@ impl Connection {
                                 last_recv_time = Instant::now();
                                 conn.session_last_recv_time.as_mut().map(|t| *t.lock().unwrap() = Instant::now());
                                 if let Ok(msg_in) = Message::parse_from_bytes(&bytes) {
+                                    if !conn.authorized {
+                                        if let Some(message::Union::Misc(misc)) = &msg_in.union {
+                                            if let Some(misc::Union::TransportMigration(tm)) = &misc.union {
+                                                if tm.action == transport_migration::Action::ADOPT.into() {
+                                                    if let Some(sender) = take_pending_transport_migration(&tm.token, tm.transport_epoch) {
+                                                        let mut ack = TransportMigration::new();
+                                                        ack.action = transport_migration::Action::ACK.into();
+                                                        ack.token = tm.token.clone();
+                                                        ack.transport_epoch = tm.transport_epoch;
+                                                        let mut ack_misc = Misc::new();
+                                                        ack_misc.set_transport_migration(ack);
+                                                        let mut ack_msg = Message::new();
+                                                        ack_msg.set_misc(ack_misc);
+                                                        if conn.stream.send(&ack_msg).await.is_ok() {
+                                                            adopted_migration = Some((sender, tm.transport_epoch));
+                                                            break;
+                                                        }
+                                                    } else {
+                                                        let mut rej = TransportMigration::new();
+                                                        rej.action = transport_migration::Action::REJECT.into();
+                                                        rej.token = tm.token.clone();
+                                                        rej.transport_epoch = tm.transport_epoch;
+                                                        rej.reason = "invalid or expired migration token".to_owned();
+                                                        let mut rej_misc = Misc::new();
+                                                        rej_misc.set_transport_migration(rej);
+                                                        let mut rej_msg = Message::new();
+                                                        rej_msg.set_misc(rej_misc);
+                                                        let _ = conn.stream.send(&rej_msg).await;
+                                                        break;
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
                                     if !conn.on_message(msg_in).await {
                                         break;
                                     }
@@ -1139,7 +1284,8 @@ impl Connection {
                             video_service::notify_video_frame_fetched(vf.display as usize, id, Some(instant.into()));
                         }
                     }
-                    if !conn.send_video_datagram(&value) {
+                    let frame_waiting = !rx_video.is_empty();
+                    if !conn.send_video_datagram(&value, frame_waiting).await {
                         if let Err(err) = conn.stream.send(&value as &Message).await {
                             conn.on_close(&err.to_string(), false).await;
                             break;
@@ -1320,6 +1466,45 @@ impl Connection {
                 let _ = Self::turn_off_privacy_to_msg(id, String::new());
             }
         }
+        if let Some((tx, epoch)) = adopted_migration {
+            if let Some(s) = conn.server.upgrade() {
+                let mut s = s.write().unwrap();
+                s.remove_connection(&conn.inner);
+            }
+            let (keepalive_tx, keepalive_rx) = oneshot::channel::<()>();
+            let (dummy_io, _dummy_peer) = hbb_common::tokio::io::duplex(8);
+            let dummy_stream = Stream::Tcp(hbb_common::tcp::FramedStream(
+                Framed::new(
+                    hbb_common::tcp::DynTcpStream(Box::new(dummy_io)),
+                    hbb_common::bytes_codec::BytesCodec::new(),
+                ),
+                addr,
+                None,
+                0,
+                None,
+            ));
+            let stream = std::mem::replace(&mut conn.stream, dummy_stream);
+            let media_datagrams = conn.media_datagrams.take();
+            if tx
+                .send(MigratedTransport {
+                    stream,
+                    media_datagrams,
+                    epoch,
+                    _keepalive: keepalive_tx,
+                })
+                .is_ok()
+            {
+                log::info!(
+                    "#{} handed off migrated transport (epoch {}), holding transport owner alive",
+                    id,
+                    epoch
+                );
+                // Keep caller-owned KCP/UDP transport alive until the adopting session drops it.
+                let _ = keepalive_rx.await;
+            }
+            return;
+        }
+        clear_pending_transport_migrations_for(conn.inner.id());
         video_service::notify_video_frame_fetched_by_conn_id(id, None);
         if let Err(err) = conn.try_port_forward_loop(&mut rx_from_cm).await {
             conn.on_close(&err.to_string(), false).await;
@@ -1368,16 +1553,16 @@ impl Connection {
                             mouse_input.show_cursor,
                         );
                     }
-                    MessageInput::Key((mut msg, press)) => {
+                    MessageInput::Key((mut msg, press, conn_id)) => {
                         // Set the press state to false, use `down` only in `handle_key()`.
                         msg.press = false;
                         if press {
                             msg.down = true;
                         }
-                        handle_key(&msg);
+                        handle_key_for_conn(&msg, conn_id);
                         if press {
                             msg.down = false;
-                            handle_key(&msg);
+                            handle_key_for_conn(&msg, conn_id);
                         }
                     }
                     MessageInput::Pointer((msg, id)) => {
@@ -1516,10 +1701,11 @@ impl Connection {
         (generation, changed)
     }
 
-    /// Sends one ordinary video frame as unreliable media datagrams. Keyframes and codec
-    /// switch frames stay on the reliable stream so a lost or reordered datagram can never
-    /// reset the decoder to the wrong codec or skip the initial keyframe.
-    fn send_video_datagram(&mut self, value: &Message) -> bool {
+    /// Sends one ordinary video frame as unreliable media datagrams using adaptive GF(2^8)
+    /// Reed-Solomon FEC and Sunshine-style intra-frame pacing (capped at 50% of one frame
+    /// interval, bypassed immediately if another frame is already queued). Keyframes and
+    /// codec switch frames stay on the reliable stream.
+    async fn send_video_datagram(&mut self, value: &Message, frame_waiting: bool) -> bool {
         let Some(message::Union::VideoFrame(frame)) = &value.union else {
             return false;
         };
@@ -1533,6 +1719,7 @@ impl Connection {
         let Some(media) = self.media_datagrams.as_ref() else {
             return false;
         };
+        let max_datagram = media.max_datagram_size();
         let Ok(bytes) = value.write_to_bytes() else {
             return false;
         };
@@ -1540,25 +1727,72 @@ impl Connection {
             return false;
         }
         self.media_frame_id = self.media_frame_id.wrapping_add(1);
-        let fec_group = if self.media_fec {
-            crate::stream_transport::MEDIA_FEC_DEFAULT_GROUP
+
+        let now = std::time::Instant::now();
+        let now_ms = self.media_clock_origin.elapsed().as_millis() as i64;
+        let payload_max = max_datagram
+            .clamp(
+                crate::stream_transport::MEDIA_PACKET_HEADER + 1,
+                crate::stream_transport::MEDIA_DATAGRAM_MAX,
+            )
+            - crate::stream_transport::MEDIA_PACKET_HEADER;
+        let data_shards = bytes.len().max(1).div_ceil(payload_max);
+
+        let fec_pct = if self.media_fec {
+            let requested = self.media_fec_controller.percentage(data_shards, 1, now_ms);
+            self.media_fec_budget.observe_fec(requested, now_ms);
+            if let Some(alloc) = self.media_fec_budget.pending() {
+                self.media_fec_budget.commit(alloc);
+                video_service::set_stream_fec_percentage(self.inner.id(), alloc.fec_percentage);
+            }
+            // Never exceed the bitrate-conserved FEC allowance applied to the encoder.
+            requested.min(self.media_fec_budget.applied().fec_percentage.max(requested))
         } else {
             0
         };
-        let Ok(packets) = crate::stream_transport::fragment_frame(
+
+        let Ok(packets) = crate::stream_transport::fragment_frame_rs(
             frame.display.max(0) as u16,
             self.media_frame_id,
             generation,
             0,
             &bytes,
-            media.max_datagram_size(),
-            fec_group,
+            max_datagram,
+            fec_pct,
+            1,
         ) else {
             return false;
         };
+
+        let (measured_kbps, target_kbps, fps) = video_service::stream_pacing_hint(self.inner.id());
+        let wire_bytes = packets.len().saturating_mul(max_datagram);
+        let frame_interval = Duration::from_nanos(1_000_000_000u64 / fps.max(1) as u64);
+        let sustained_bps =
+            crate::stream_fec::video_pacing_rate_bps(measured_kbps, target_kbps.max(4_000));
+        let pacing = self.media_video_pacer.begin_frame(
+            now,
+            frame_waiting,
+            wire_bytes,
+            max_datagram,
+            sustained_bps,
+            frame_interval,
+        );
+
         let mut sent_all = !packets.is_empty();
+        let mut sent_count = 0usize;
         for packet in packets {
+            if pacing.paced && sent_count > 0 && sent_count % pacing.batch_packets == 0 {
+                let due = self.media_video_pacer.due(&pacing, sent_count, max_datagram);
+                let send_now = std::time::Instant::now();
+                if send_now < due {
+                    tokio::time::sleep(due.saturating_duration_since(send_now)).await;
+                }
+            }
             let Ok(encoded) = packet.encode() else {
+                sent_all = false;
+                break;
+            };
+            let Some(media) = self.media_datagrams.as_ref() else {
                 sent_all = false;
                 break;
             };
@@ -1567,7 +1801,10 @@ impl Connection {
                 sent_all = false;
                 break;
             }
+            sent_count += 1;
         }
+        self.media_video_pacer
+            .end_frame(&pacing, sent_count, max_datagram, std::time::Instant::now());
         sent_all
     }
     async fn send_permission(&mut self, permission: Permission, enabled: bool) {
@@ -2164,12 +2401,27 @@ impl Connection {
                 "supported_privacy_mode_impl".into(),
                 json!(privacy_mode::get_supported_privacy_mode_impl()),
             );
+            platform_additions.insert(
+                "game_mouse_vhid_status".into(),
+                json!(crate::platform::windows::game_mouse::status().as_str()),
+            );
+        }
+        #[cfg(target_os = "linux")]
+        {
+            platform_additions.insert(
+                "game_mouse_vhid_status".into(),
+                json!("unsupported_platform"),
+            );
         }
         #[cfg(target_os = "macos")]
         {
             platform_additions.insert(
                 "supported_privacy_mode_impl".into(),
                 json!(privacy_mode::get_supported_privacy_mode_impl()),
+            );
+            platform_additions.insert(
+                "game_mouse_vhid_status".into(),
+                json!("unsupported_platform"),
             );
         }
 
@@ -2661,7 +2913,9 @@ impl Connection {
     fn input_key(&self, msg: KeyEvent, press: bool) {
         // to-do: if is the legacy mode, and the key is function key "LockScreen".
         // Switch to the primary display.
-        self.tx_input.send(MessageInput::Key((msg, press))).ok();
+        self.tx_input
+            .send(MessageInput::Key((msg, press, self.inner.id())))
+            .ok();
     }
 
     // Auto Login: the password and Return the client would otherwise type itself, typed only if a
@@ -3079,9 +3333,30 @@ impl Connection {
         // The controller advertises datagram media right after the secure handshake and
         // before login, so handle it outside the authorized-only message match.
         if let Some(message::Union::Misc(misc)) = &msg.union {
+            if let Some(misc::Union::TransportMigration(tm)) = &misc.union {
+                if self.authorized && tm.action == transport_migration::Action::PREPARE.into() {
+                    if let Some(rx) = register_pending_transport_migration(
+                        self.inner.id(),
+                        tm.token.clone(),
+                        tm.transport_epoch,
+                    ) {
+                        self.migration_rx = Some(rx);
+                        log::info!(
+                            "armed make-before-break transport migration for connection {} (epoch {})",
+                            self.inner.id(),
+                            tm.transport_epoch
+                        );
+                    }
+                }
+                return true;
+            }
             if let Some(misc::Union::DatagramMedia(dm)) = &misc.union {
                 self.media_datagram_enabled = dm.enabled && self.media_datagrams.is_some();
                 self.media_fec = dm.fec;
+                self.media_fec_controller.set_enabled(dm.fec);
+                if !dm.fec {
+                    video_service::set_stream_fec_percentage(self.inner.id(), 0);
+                }
                 log::info!(
                     "media datagrams {} for connection {}",
                     if self.media_datagram_enabled {
@@ -3351,15 +3626,18 @@ impl Connection {
                         .saturating_mul(100);
                     telemetry.rendered_fps_x100 = t.decoded_fps_x100;
                     telemetry.queue_frames = t.max_queued_frames;
-                    telemetry.application_drop_ppm = if t.application_drop_ppm > 0 {
-                        t.application_drop_ppm
-                    } else {
-                        t.max_queued_frames.min(10).saturating_mul(100_000)
-                    };
+                    telemetry.application_drop_ppm = t.application_drop_ppm;
                     telemetry.rtt_ms = t.rtt_ms;
                     telemetry.jitter_ms = t.jitter_ms;
                     telemetry.raw_loss_ppm = t.raw_loss_ppm;
                     telemetry.repaired_loss_ppm = t.repaired_loss_ppm;
+                    let now_ms = self.media_clock_origin.elapsed().as_millis() as i64;
+                    self.media_fec_controller.record_telemetry_ppm(
+                        t.raw_loss_ppm,
+                        t.repaired_loss_ppm,
+                        t.application_drop_ppm,
+                        now_ms,
+                    );
                     telemetry.transport_epoch = t.transport_epoch;
                     telemetry.direct = t.direct;
                     telemetry.ipv6 = t.ipv6;
@@ -6816,17 +7094,17 @@ async fn launch_cm_process() -> ResultType<()> {
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 async fn connect_or_launch_cm(
 ) -> ResultType<crate::ipc::ConnectionTmpl<parity_tokio_ipc::ConnectionClient>> {
-    if let Ok(s) = crate::ipc::connect(1000, "_cm").await {
+    if let Ok(s) = crate::ipc::connect(250, "_cm").await {
         return Ok(s);
     }
     // Try up to two launches: if an immediately preceding `--cm` was still releasing its
     // named pipe when the first launch started, the second launch recovers cleanly.
     for round in 0..2 {
         launch_cm_process().await?;
-        let polls = if round == 0 { 10 } else { 15 };
+        let polls = if round == 0 { 25 } else { 35 };
         for _ in 0..polls {
-            sleep(0.3).await;
-            if let Ok(s) = crate::ipc::connect(1000, "_cm").await {
+            sleep(0.1).await;
+            if let Ok(s) = crate::ipc::connect(250, "_cm").await {
                 return Ok(s);
             }
         }
@@ -6866,7 +7144,7 @@ async fn start_ipc(
                             log::warn!(
                                 "CM IPC dropped unexpectedly ({err}); reconnecting (attempt {recovery_attempts}/{MAX_CM_RECOVERY_ATTEMPTS})"
                             );
-                            sleep(0.15).await;
+                            sleep(0.08).await;
                             stream = connect_or_launch_cm().await?;
                             if let Some(login) = last_login.as_ref() {
                                 stream.send(login).await?;
@@ -6920,7 +7198,7 @@ async fn start_ipc(
                             log::warn!(
                                 "CM IPC closed before session close; reconnecting (attempt {recovery_attempts}/{MAX_CM_RECOVERY_ATTEMPTS})"
                             );
-                            sleep(0.15).await;
+                            sleep(0.08).await;
                             stream = connect_or_launch_cm().await?;
                             if let Some(login) = last_login.as_ref() {
                                 stream.send(login).await?;
@@ -6950,7 +7228,7 @@ async fn start_ipc(
                                 log::warn!(
                                     "CM IPC send failed ({err}); reconnecting (attempt {recovery_attempts}/{MAX_CM_RECOVERY_ATTEMPTS})"
                                 );
-                                sleep(0.15).await;
+                                sleep(0.08).await;
                                 stream = connect_or_launch_cm().await?;
                                 if !is_login {
                                     if let Some(login) = last_login.as_ref() {

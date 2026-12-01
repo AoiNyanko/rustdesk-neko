@@ -110,6 +110,9 @@ class _DesktopServerPageState extends State<DesktopServerPage>
           showCmWindow(forceRestore: true);
           return;
         }
+        // Release \\.\pipe\RustDesk\query_cm before tearing down the HWND so any
+        // immediately reconnecting session never attaches to this dying CM process.
+        await bind.cmCloseConnectionWindow(connId: 0);
         await windowManager.close();
         // Safety net if Windows WM_CLOSE stalls while the CM window is minimized/hidden,
         // so \\.\pipe\RustDesk\query_cm is never left occupied by a lingering CM process.

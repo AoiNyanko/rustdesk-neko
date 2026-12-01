@@ -55,23 +55,34 @@ impl KcpStream {
     // Requires kcp-sys from the `rustdesk-patches` branch, which wires the config factory into
     // connection setup (on older revs the factory was stored but never consulted).
     fn apply_kcp_config(endpoint: &mut KcpEndpoint) {
-        if crate::get_kcp_cc_enabled() {
-            endpoint.set_kcp_config_factory(Box::new(|conv| {
-                let mut config = kcp_sys::ffi_safe::KcpConfig::new_turbo(conv);
-                config.nc = Some(0);
-                config
-            }));
-        }
+        endpoint.set_kcp_config_factory(Box::new(|conv| {
+            let mut config = kcp_sys::ffi_safe::KcpConfig::new_turbo(conv);
+            // Align with GameViewer low-latency streaming profile:
+            // aggressive update interval (5ms), 1-dup-ACK fastresend, high BDP window,
+            // and larger direct MTU (1350) to reduce fragment burst pressure on LAN/WAN.
+            config.mtu = Some(1350);
+            config.sndwnd = Some(1024);
+            config.rcvwnd = Some(1024);
+            config.nodelay = Some(1);
+            config.interval = Some(5);
+            config.resend = Some(1);
+            config.nc = Some(if crate::get_kcp_cc_enabled() { 0 } else { 1 });
+            config
+        }));
     }
 
     fn apply_relay_kcp_config(endpoint: &mut KcpEndpoint) {
         endpoint.set_kcp_config_factory(Box::new(|conv| {
             let mut config = kcp_sys::ffi_safe::KcpConfig::new_turbo(conv);
-            // KcpPacket prepends a 14-byte session header outside the KCP MTU.
+            // KcpPacket prepends a 14-byte session header outside the KCP MTU,
+            // keeping the total frame inside RDU2's 1200-byte UDP relay payload limit.
             config.mtu = Some(1200 - 14);
-            if crate::get_kcp_cc_enabled() {
-                config.nc = Some(0);
-            }
+            config.sndwnd = Some(1024);
+            config.rcvwnd = Some(1024);
+            config.nodelay = Some(1);
+            config.interval = Some(5);
+            config.resend = Some(1);
+            config.nc = Some(if crate::get_kcp_cc_enabled() { 0 } else { 1 });
             config
         }));
     }
@@ -185,6 +196,11 @@ impl KcpStream {
         let local_addr = io.local_addr();
         let udp_relay_stats = match io {
             KcpIo::Direct(udp_socket) => {
+                hbb_common::udp::tune_udp_socket_buffers(
+                    &udp_socket,
+                    hbb_common::udp::STREAMING_UDP_BUF_BYTES,
+                    hbb_common::udp::STREAMING_UDP_BUF_BYTES,
+                );
                 Self::kcp_io(udp_socket, input, output, stop_receiver).await;
                 None
             }
@@ -236,7 +252,9 @@ impl KcpStream {
                             if let Some(n) = KCP_SEND_ERR_LOG.due() {
                                 log::debug!("KCP send error x{n} (treated as loss), last: {e}");
                             }
-                            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                            if e.kind() != std::io::ErrorKind::WouldBlock {
+                                tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+                            }
                         }
                     }
                     result = udp.recv_from(&mut buf) => {

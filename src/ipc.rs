@@ -328,6 +328,8 @@ pub enum DataPortableService {
     ResetGameMouse(Option<i32>),
     Pointer((Vec<u8>, i32)),
     Key(Vec<u8>),
+    #[cfg(windows)]
+    GameKey((Vec<u8>, i32)),
     RequestStart,
     WillClose,
     CmShowElevation(bool),

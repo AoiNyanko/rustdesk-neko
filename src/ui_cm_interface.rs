@@ -173,9 +173,19 @@ struct IpcTaskRunner<T: InvokeUiCM> {
 
 lazy_static::lazy_static! {
     static ref CLIENTS: RwLock<HashMap<i32, Client>> = Default::default();
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    static ref CM_IPC_STOP: tokio::sync::Notify = tokio::sync::Notify::new();
 }
 
 static CLICK_TIME: AtomicI64 = AtomicI64::new(0);
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+static CM_IPC_CLOSING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+pub fn stop_ipc() {
+    CM_IPC_CLOSING.store(true, Ordering::SeqCst);
+    CM_IPC_STOP.notify_waiters();
+}
 
 #[derive(Clone)]
 pub struct ConnectionManager<T: InvokeUiCM> {
@@ -854,12 +864,16 @@ pub async fn start_ipc<T: InvokeUiCM>(cm: ConnectionManager<T>) {
         ContextSend::enable(enabled);
         *lock = Some(enabled);
     }
+    CM_IPC_CLOSING.store(false, Ordering::SeqCst);
     // On Windows a previous `--cm` process can still be releasing the named pipe for a
-    // short window right after the last session closes. Retry binding before giving up so
-    // an immediately reconnecting session does not hit ERROR_ACCESS_DENIED (os error 5).
+    // short window right after the last session closes. Retry binding quickly before giving up
+    // so an immediately reconnecting session does not hit ERROR_ACCESS_DENIED (os error 5).
     let mut listener = None;
     let mut last_err = None;
-    for attempt in 0..25u32 {
+    for attempt in 0..60u32 {
+        if CM_IPC_CLOSING.load(Ordering::SeqCst) {
+            return;
+        }
         match ipc::new_listener("_cm").await {
             Ok(incoming) => {
                 listener = Some(incoming);
@@ -870,26 +884,43 @@ pub async fn start_ipc<T: InvokeUiCM>(cm: ConnectionManager<T>) {
                     log::debug!("cm ipc listener busy ({err}), retrying...");
                 }
                 last_err = Some(err);
-                tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
             }
         }
     }
     match listener {
         Some(mut incoming) => {
-            while let Some(result) = incoming.next().await {
-                match result {
-                    Ok(stream) => {
-                        log::debug!("Got new connection");
-                        tokio::spawn(IpcTaskRunner::<T>::ipc_task(
-                            Connection::new(stream),
-                            cm.clone(),
-                        ));
+            loop {
+                if CM_IPC_CLOSING.load(Ordering::SeqCst) {
+                    break;
+                }
+                tokio::select! {
+                    _ = CM_IPC_STOP.notified() => {
+                        log::info!("CM IPC listener stopping on window close");
+                        break;
                     }
-                    Err(err) => {
-                        log::error!("Couldn't get cm client: {:?}", err);
+                    result = incoming.next() => {
+                        match result {
+                            Some(Ok(stream)) => {
+                                if CM_IPC_CLOSING.load(Ordering::SeqCst) {
+                                    drop(stream);
+                                    break;
+                                }
+                                log::debug!("Got new connection");
+                                tokio::spawn(IpcTaskRunner::<T>::ipc_task(
+                                    Connection::new(stream),
+                                    cm.clone(),
+                                ));
+                            }
+                            Some(Err(err)) => {
+                                log::error!("Couldn't get cm client: {:?}", err);
+                            }
+                            None => break,
+                        }
                     }
                 }
             }
+            drop(incoming);
         }
         None => {
             if let Some(err) = last_err {
@@ -897,7 +928,9 @@ pub async fn start_ipc<T: InvokeUiCM>(cm: ConnectionManager<T>) {
             }
         }
     }
-    quit_cm();
+    if !CM_IPC_CLOSING.load(Ordering::SeqCst) {
+        quit_cm();
+    }
 }
 
 #[cfg(target_os = "android")]

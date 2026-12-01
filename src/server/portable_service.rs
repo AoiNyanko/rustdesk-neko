@@ -812,6 +812,12 @@ pub mod server {
                                             crate::input_service::handle_key_(&evt);
                                         }
                                     }
+                                    GameKey((v, conn)) => {
+                                        crate::platform::windows::game_mouse::set_enabled_override(true);
+                                        if let Ok(evt) = KeyEvent::parse_from_bytes(&v) {
+                                            crate::input_service::handle_key_for_conn_(&evt, conn);
+                                        }
+                                    }
                                     _ => {}
                                 },
                                 _ => {}
@@ -1532,6 +1538,14 @@ pub mod client {
         ipc_send(Data::DataPortableService(DataPortableService::Key(v)))
     }
 
+    fn handle_game_key_(evt: &KeyEvent, conn: i32) -> ResultType<()> {
+        let mut v = vec![];
+        evt.write_to_vec(&mut v)?;
+        ipc_send(Data::DataPortableService(DataPortableService::GameKey((
+            v, conn,
+        ))))
+    }
+
     pub fn create_capturer(
         current_display: usize,
         display: scrap::Display,
@@ -1615,6 +1629,18 @@ pub mod client {
             handle_key_(evt).ok();
         } else {
             crate::input_service::handle_key_(evt);
+        }
+    }
+
+    pub fn handle_key_for_conn(evt: &KeyEvent, conn: i32) {
+        if RUNNING.lock().unwrap().clone() {
+            if crate::platform::windows::game_mouse::enabled() {
+                handle_game_key_(evt, conn).ok();
+            } else {
+                handle_key_(evt).ok();
+            }
+        } else {
+            crate::input_service::handle_key_for_conn_(evt, conn);
         }
     }
 

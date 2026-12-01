@@ -319,18 +319,23 @@ showCmWindow({bool isStartup = false, bool forceRestore = false}) async {
         kConnectionManagerWindowSizeClosedChat, Alignment.topRight);
     _isCmReadyToShow = true;
   } else if (_isCmReadyToShow) {
+    final visible = await windowManager.isVisible();
     final hidden = await windowManager.getOpacity() != 1;
     final minimized = await windowManager.isMinimized();
-    if (hidden || (forceRestore && minimized)) {
+    if (!visible || hidden || (forceRestore && minimized)) {
       if (minimized) {
         await windowManager.restore();
         stateGlobal.setMinimized(false);
+      }
+      if (!visible) {
+        await windowManager.show();
       }
       if (hidden) {
         await windowManager.setOpacity(1);
       }
       await windowManager.setSizeAlignment(
           kConnectionManagerWindowSizeClosedChat, Alignment.topRight);
+      await windowManager.focus();
       await windowOnTop(null);
     } else if (forceRestore) {
       await windowOnTop(null);

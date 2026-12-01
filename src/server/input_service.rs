@@ -1612,9 +1612,33 @@ pub fn handle_key(evt: &KeyEvent) {
 }
 
 #[inline]
+#[cfg(target_os = "linux")]
+pub fn handle_key_for_conn(evt: &KeyEvent, _conn: i32) {
+    handle_key_(evt);
+}
+
+#[inline]
 #[cfg(target_os = "windows")]
 pub fn handle_key(evt: &KeyEvent) {
     crate::portable_service::client::handle_key(evt);
+}
+
+#[inline]
+#[cfg(target_os = "windows")]
+pub fn handle_key_for_conn(evt: &KeyEvent, conn: i32) {
+    crate::portable_service::client::handle_key_for_conn(evt, conn);
+}
+
+#[inline]
+#[cfg(target_os = "windows")]
+pub fn handle_key_for_conn_(evt: &KeyEvent, conn: i32) {
+    if EXITING.load(Ordering::SeqCst) {
+        return;
+    }
+    if crate::platform::windows::game_mouse::handle_key(evt, conn) {
+        return;
+    }
+    handle_key_(evt);
 }
 
 #[inline]
@@ -1631,6 +1655,12 @@ pub fn handle_key(evt: &KeyEvent) {
     // it is possible that after releasing "Shift", the controlled side will still print uppercase characters.
     // Though it is not very easy to reproduce.
     key_sleep();
+}
+
+#[inline]
+#[cfg(target_os = "macos")]
+pub fn handle_key_for_conn(evt: &KeyEvent, _conn: i32) {
+    handle_key(evt);
 }
 
 #[cfg(target_os = "macos")]

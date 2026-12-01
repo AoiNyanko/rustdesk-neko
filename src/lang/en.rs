@@ -294,5 +294,16 @@ pub static ref T: std::collections::HashMap<&'static str, &'static str> =
         ("install-directory-not-empty-tip", "The selected folder is not empty. Installation may delete existing data. Consider choosing a different folder."),
         ("username-login-disabled-oidc-unavailable", "Username and password login is disabled, and no OIDC login methods are available."),
         ("gameviewer-vhid-risk-tip", "Use at your own risk. Uses a separately installed legacy GameViewer gvinput driver for relative mouse input. This experimental feature may cause stuck input or driver instability. Game and anti-cheat compatibility are unverified. RustDesk does not install or include GameViewer. Newer uuycinput drivers are not supported."),
+        ("game-mouse-unavailable-title", "Game Mouse Mode Unavailable"),
+        ("game-mouse-not-supported-client", "The remote peer is not a supported client (stock/legacy RustDesk without GameViewer GvInput support)."),
+        ("game-mouse-driver-missing", "Cannot find the legacy GameViewer GvInput driver on the remote peer (newer uuycinput is not supported)."),
+        ("game-mouse-host-disabled", "The legacy GvInput driver was detected on the remote peer, but it is disabled by default. Please enable \"Settings -> Security -> Prefer GameViewer VHID for game mouse\" on the remote peer and reconnect."),
+        ("game-mouse-driver-error", "The GvInput device was detected on the remote peer, but could not be opened for writing."),
+        ("game-mouse-unsupported-platform", "The remote peer OS does not support Windows GameViewer GvInput VHID."),
+        ("game-mouse-fallback-warning", "Both mouse pointer and keyboard will fall back to non-HID software injection. This is NOT Game Mouse Mode; continuing will switch to standard Relative Mouse Mode (SendInput)."),
+        ("game-mouse-switch-to-relative", "Switch to Relative Mouse Mode"),
+        ("game-mouse-ready-title", "Game Mouse Mode (Legacy GvInput VHID)"),
+        ("game-mouse-ready-notice", "Legacy GameViewer gvinput VHID is active on the remote peer. Please note the current input routing:\n\n• VHID virtual hardware: relative mouse motion, 5 mouse buttons (left/right/middle/back/forward), vertical wheel, standard keyboard keys & modifiers (HID Usage 0x00..0x65, 6-key rollover).\n• Still uses traditional SendInput / OS injection (non-HID): Unicode/IME text input, F13–F24 extended keys, horizontal wheel (legacy gvinput lacks AC Pan), trackpad gestures/scrolling, touch/pen input, extra mouse buttons beyond 5, and system functions (Ctrl+Alt+Del / Lock Screen).\n• Not yet supported: gamepads/controllers (no protocol or ViGEmBus integration yet)."),
+        ("game-mouse-enter-button", "Enter Game Mouse Mode"),
     ].iter().cloned().collect();
 }
