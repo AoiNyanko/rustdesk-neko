@@ -369,7 +369,7 @@ fn run_pos(sp: EmptyExtraFieldService, state: &mut StatePos) -> ResultType<()> {
         let exclude = {
             let now = get_time();
             let lock = LATEST_PEER_INPUT_CURSOR.lock().unwrap();
-            if now - lock.time < 300 {
+            if now - lock.time < 300 && !is_relative_mouse_active(lock.conn) {
                 lock.conn
             } else {
                 0
@@ -1329,7 +1329,9 @@ pub fn handle_mouse_simulation_(evt: &MouseEvent, conn: i32) {
     let game_mouse_handled = crate::platform::windows::game_mouse::handle(evt, conn);
     #[cfg(not(windows))]
     let game_mouse_handled = false;
-    if game_mouse_handled && evt_type == MOUSE_TYPE_MOVE_RELATIVE {
+    if game_mouse_handled
+        && (evt_type == MOUSE_TYPE_MOVE_RELATIVE || evt_type == MOUSE_TYPE_GAME_MODE_START)
+    {
         set_relative_mouse_active(conn, true);
         if let Some((x, y)) = crate::get_cursor_pos() {
             *LATEST_PEER_INPUT_CURSOR.lock().unwrap() = Input {

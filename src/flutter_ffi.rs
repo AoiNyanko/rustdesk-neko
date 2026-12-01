@@ -2044,9 +2044,20 @@ pub fn session_send_mouse(session_id: SessionID, msg: String) {
                 return;
             }
 
-            // All validation passed - marker will be forwarded as a no-op relative move.
+            // All validation passed - marker will be forwarded.
             #[cfg(not(any(target_os = "android", target_os = "ios")))]
             crate::keyboard::set_relative_mouse_mode_state(true);
+
+            let game_mode = m
+                .get("game_mode")
+                .map(|v| matches!(v.as_str(), "1" | "Y" | "on"))
+                .unwrap_or(false);
+            if game_mode {
+                if let Some(session) = sessions::get_session_by_session_id(&session_id) {
+                    session.send_mouse(MOUSE_TYPE_GAME_MODE_START, 0, 0, false, false, false, false);
+                }
+                return;
+            }
         }
 
         let alt = m.get("alt").is_some();

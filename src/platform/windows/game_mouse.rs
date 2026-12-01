@@ -7,6 +7,7 @@ use std::{collections::HashMap, sync::Mutex};
 #[derive(Default)]
 struct Peer {
     relative: bool,
+    game_mode: bool,
     hid: bool,
     failed: bool,
     legacy_buttons: u8,
@@ -112,6 +113,7 @@ impl Manager {
             peer.released_buttons |= peer.hid_buttons;
             peer.hid_buttons = 0;
             peer.relative = false;
+            peer.game_mode = false;
             peer.hid = false;
             peer.failed = false;
             if had_buttons {
@@ -149,24 +151,35 @@ impl Manager {
         if typ == MOUSE_TYPE_DOWN {
             peer.released_buttons &= !button;
         }
-        if typ == MOUSE_TYPE_MOVE_RELATIVE && !peer.relative {
+        if typ == MOUSE_TYPE_GAME_MODE_START {
+            // Game Mouse Mode explicitly requests gvinput VHID while keeping plain
+            // Relative Mouse Mode on the original SendInput backend.
+            if peer.relative && !peer.game_mode {
+                self.end(conn);
+            }
+            let peer = self.peers.entry(conn).or_default();
             peer.relative = true;
-            // A press made before entering relative mode must receive its UP
-            // through the same backend. Use SendInput for this entire mode.
-            if enabled && hid_available && peer.legacy_buttons == 0 {
+            peer.game_mode = true;
+            if enabled && hid_available && peer.legacy_buttons == 0 && !peer.hid {
                 if self.device.is_none() {
                     match GvInputDevice::open() {
                         Ok(device) => self.device = Some(device),
                         Err(error) => hbb_common::throttled_log!(
                             std::time::Duration::from_secs(60),
                             debug,
-                            "GameViewer HID unavailable for relative mode: {}",
+                            "GameViewer HID unavailable for game mouse mode: {}",
                             error
                         ),
                     }
                 }
                 peer.hid = self.device.is_some();
             }
+            return true;
+        }
+        if typ == MOUSE_TYPE_MOVE_RELATIVE && !peer.relative {
+            peer.relative = true;
+            // Plain Relative Mouse Mode (without MOUSE_TYPE_GAME_MODE_START) stays on the
+            // original RustDesk SendInput backend so both modes remain distinct.
         }
         if !peer.hid {
             if typ == MOUSE_TYPE_DOWN {
@@ -322,5 +335,32 @@ mod tests {
         assert!(!manager.handle(&event(MOUSE_TYPE_MOVE_RELATIVE), 1, true));
         assert!(!manager.handle(&event(MOUSE_TYPE_DOWN), 1, true));
         assert!(!manager.handle(&event(MOUSE_TYPE_UP), 1, true));
+    }
+
+    #[test]
+    fn plain_relative_mode_stays_on_legacy_while_game_mode_is_explicit() {
+        let mut manager = Manager::default();
+        let rel = MouseEvent {
+            mask: MOUSE_TYPE_MOVE_RELATIVE,
+            x: 10,
+            y: -5,
+            ..Default::default()
+        };
+        assert!(!manager.handle(&rel, 1, true));
+        assert!(manager.peers.get(&1).is_some_and(|p| p.relative && !p.game_mode && !p.hid));
+
+        let start = MouseEvent {
+            mask: MOUSE_TYPE_GAME_MODE_START,
+            ..Default::default()
+        };
+        assert!(manager.handle(&start, 1, false));
+        assert!(manager.peers.get(&1).is_some_and(|p| p.relative && p.game_mode));
+
+        let end = MouseEvent {
+            mask: MOUSE_TYPE_RELATIVE_END,
+            ..Default::default()
+        };
+        assert!(manager.handle(&end, 1, true));
+        assert!(manager.peers.get(&1).is_some_and(|p| !p.relative && !p.game_mode && !p.hid));
     }
 }

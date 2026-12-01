@@ -472,11 +472,14 @@ class InputModel {
   // Applies only to fast, non-smooth bursts to preserve single-step scrolling.
   // Flutter uses microseconds for dt, so velocity is in delta/us.
 
-  // Relative mouse mode (for games/3D apps).
+  // Relative mouse mode (original SendInput) and Game mouse mode (Windows Raw Input + gvinput VHID).
   final relativeMouseMode = false.obs;
+  final gameMouseMode = false.obs;
   late final RelativeMouseModel _relativeMouse;
   // Callback to cancel external throttle timer when relative mouse mode is disabled.
   VoidCallback? onRelativeMouseModeDisabled;
+  // Callback to restore remote keyboard focus after toolbar clicks / menu dismissals on Windows.
+  VoidCallback? onRestoreRemoteFocus;
   // Disposer for the relativeMouseMode observer (to prevent memory leaks).
   Worker? _relativeMouseModeDisposer;
 
@@ -511,6 +514,7 @@ class InputModel {
     _relativeMouse = RelativeMouseModel(
       sessionId: sessionId,
       enabled: relativeMouseMode,
+      gameMode: gameMouseMode,
       keyboardPerm: () => keyboardPerm,
       isViewCamera: () => isViewCamera,
       peerVersion: () => peerVersion,
@@ -1537,7 +1541,15 @@ class InputModel {
   }
 
   bool setRelativeMouseMode(bool enabled) {
-    return _relativeMouse.setRelativeMouseMode(enabled);
+    return _relativeMouse.setRelativeMouseMode(enabled, useGameMode: false);
+  }
+
+  void toggleGameMouseMode() {
+    _relativeMouse.toggleGameMouseMode();
+  }
+
+  bool setGameMouseMode(bool enabled) {
+    return _relativeMouse.setRelativeMouseMode(enabled, useGameMode: true);
   }
 
   /// Exit relative mouse mode and release all modifier keys to the remote.

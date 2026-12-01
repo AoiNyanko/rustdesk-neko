@@ -292,17 +292,13 @@ struct ConnectionStreamProfile {
     auto_tier: Option<stream_profile::AutoTierController>,
     source_width: usize,
     source_height: usize,
+    measured_bitrate_kbps: u32,
+    target_bitrate_kbps: u32,
 }
 
 const MAX_INDEPENDENT_ENCODERS: usize = 4;
 
-struct ProfiledEncoder {
-    encoder: Encoder,
-    generation: i64,
-    width: usize,
-    height: usize,
-    quality: f32,
-    next_frame_at: Option<Instant>,
+struct StreamRateSampler {
     sample_started: Instant,
     sample_frames: u32,
     sample_bytes: u64,
@@ -310,19 +306,11 @@ struct ProfiledEncoder {
     measured_bitrate_kbps: u32,
     last_telemetry_at: Option<Instant>,
     frame_id: u64,
-    #[cfg(windows)]
-    scaler: Option<scrap::TextureScaler>,
 }
 
-impl ProfiledEncoder {
-    fn new(encoder: Encoder, generation: i64, width: usize, height: usize, quality: f32) -> Self {
+impl StreamRateSampler {
+    fn new() -> Self {
         Self {
-            encoder,
-            generation,
-            width,
-            height,
-            quality,
-            next_frame_at: None,
             sample_started: Instant::now(),
             sample_frames: 0,
             sample_bytes: 0,
@@ -330,8 +318,6 @@ impl ProfiledEncoder {
             measured_bitrate_kbps: 0,
             last_telemetry_at: None,
             frame_id: 0,
-            #[cfg(windows)]
-            scaler: None,
         }
     }
 
@@ -362,6 +348,75 @@ impl ProfiledEncoder {
         }
         self.last_telemetry_at = Some(now);
         true
+    }
+}
+
+struct ProfiledEncoder {
+    encoder: Encoder,
+    codec_format: CodecFormat,
+    use_i444: bool,
+    generation: i64,
+    width: usize,
+    height: usize,
+    quality: f32,
+    next_frame_at: Option<Instant>,
+    sampler: StreamRateSampler,
+    produced_frame: bool,
+    encode_failures: u8,
+    force_ram: bool,
+    #[cfg(windows)]
+    scaler: Option<scrap::TextureScaler>,
+}
+
+impl ProfiledEncoder {
+    fn new(
+        encoder: Encoder,
+        codec_format: CodecFormat,
+        use_i444: bool,
+        generation: i64,
+        width: usize,
+        height: usize,
+        quality: f32,
+        force_ram: bool,
+    ) -> Self {
+        Self {
+            encoder,
+            codec_format,
+            use_i444,
+            generation,
+            width,
+            height,
+            quality,
+            next_frame_at: None,
+            sampler: StreamRateSampler::new(),
+            produced_frame: false,
+            encode_failures: 0,
+            force_ram,
+            #[cfg(windows)]
+            scaler: None,
+        }
+    }
+}
+
+fn is_vram_encoder_cfg(config: &EncoderCfg) -> bool {
+    match config {
+        #[cfg(feature = "vram")]
+        EncoderCfg::VRAM(_) => true,
+        _ => false,
+    }
+}
+
+fn encoder_cfg_codec_format(config: &EncoderCfg) -> CodecFormat {
+    match config {
+        EncoderCfg::VPX(vpx) => match vpx.codec {
+            VpxVideoCodecId::VP8 => CodecFormat::VP8,
+            VpxVideoCodecId::VP9 => CodecFormat::VP9,
+        },
+        EncoderCfg::AOM(_) => CodecFormat::AV1,
+        #[cfg(feature = "hwcodec")]
+        EncoderCfg::HWRAM(_) => Encoder::negotiated_codec(),
+        #[cfg(feature = "vram")]
+        EncoderCfg::VRAM(_) => Encoder::negotiated_codec(),
     }
 }
 
@@ -850,6 +905,7 @@ fn run(vs: VideoService) -> ResultType<()> {
         capture_height,
     );
     let mut profiled_encoders: HashMap<StreamProfileKey, ProfiledEncoder> = HashMap::new();
+    let mut shared_sampler = StreamRateSampler::new();
     let (mut second_instant, mut send_counter) = (Instant::now(), 0);
 
     while sp.ok() {
@@ -996,6 +1052,11 @@ fn run(vs: VideoService) -> ResultType<()> {
                     } else {
                         None
                     };
+                    if let Some(ref source_input) = source {
+                        static_refresh.on_frame(source_input);
+                    } else if let Some(texture) = texture_frame {
+                        static_refresh.on_frame(&EncodeInput::Texture(texture));
+                    }
                     let source_yuv = source.as_ref().and_then(|source| source.yuv().ok());
                     let profiles = STREAM_PROFILES
                         .lock()
@@ -1018,18 +1079,25 @@ fn run(vs: VideoService) -> ResultType<()> {
                         .map(|key| key.conn_id)
                         .filter(|id| sp.is_subed(*id))
                         .collect::<HashSet<_>>();
-                    let mut profiled_sent = false;
+                    let mut profiled_sent_ids = HashSet::new();
+                    let mut profiled_handled_ids = HashSet::new();
                     for (key, profile) in profiles.iter().filter(|(key, _)| profiled.contains(&key.conn_id)) {
                         let (target_width, target_height) = (profile.target_width, profile.target_height);
+                        let force_ram = profiled_encoders
+                            .get(key)
+                            .map(|p| p.force_ram)
+                            .unwrap_or(false);
                         let recreate = profiled_encoders.get(key).map_or(true, |profiled| {
-                            encoder_inputs_texture(&profiled.encoder) && texture_frame.is_some()
+                            (encoder_inputs_texture(&profiled.encoder)
+                                && (texture_frame.is_none() || profiled.force_ram))
                                 || profiled.generation != profile.generation
                                 || profiled.width != target_width
                                 || profiled.height != target_height
-                                || profiled.quality.to_bits() != profile.quality.to_bits()
+                                || (profiled.quality.to_bits() != profile.quality.to_bits()
+                                    && !profiled.encoder.support_changing_quality())
                         });
                         if recreate {
-                            let config = get_encoder_config(
+                            let config = get_profiled_encoder_config(
                                 encoder_template,
                                 sp.name(),
                                 profile.quality,
@@ -1038,17 +1106,50 @@ fn run(vs: VideoService) -> ResultType<()> {
                                 vs.source,
                                 target_width,
                                 target_height,
+                                force_ram,
                             );
-                            match Encoder::new(config.clone(), Encoder::use_i444(&config)) {
+                            let mut profiled_codec = encoder_cfg_codec_format(&config);
+                            let mut profiled_i444 = Encoder::use_i444(&config);
+                            let mut used_ram = force_ram || !is_vram_encoder_cfg(&config);
+                            let created = match Encoder::new(config, profiled_i444) {
+                                Ok(encoder) => Ok(encoder),
+                                Err(err) if !used_ram => {
+                                    log::warn!(
+                                        "VRAM stream encoder init failed for {} display {}, falling back to RAM encoder: {err}",
+                                        key.conn_id,
+                                        key.display
+                                    );
+                                    let ram_cfg = get_profiled_encoder_config(
+                                        encoder_template,
+                                        sp.name(),
+                                        profile.quality,
+                                        client_record,
+                                        last_portable_service_running,
+                                        vs.source,
+                                        target_width,
+                                        target_height,
+                                        true,
+                                    );
+                                    profiled_codec = encoder_cfg_codec_format(&ram_cfg);
+                                    profiled_i444 = Encoder::use_i444(&ram_cfg);
+                                    used_ram = true;
+                                    Encoder::new(ram_cfg, profiled_i444)
+                                }
+                                Err(err) => Err(err),
+                            };
+                            match created {
                                 Ok(encoder) => {
                                     profiled_encoders.insert(
                                         *key,
                                         ProfiledEncoder::new(
                                             encoder,
+                                            profiled_codec,
+                                            profiled_i444,
                                             profile.generation,
                                             target_width,
                                             target_height,
                                             profile.quality,
+                                            used_ram,
                                         ),
                                     );
                                 }
@@ -1059,11 +1160,18 @@ fn run(vs: VideoService) -> ResultType<()> {
                             }
                         }
                         let Some(profiled) = profiled_encoders.get_mut(key) else { continue; };
+                        if profiled.quality.to_bits() != profile.quality.to_bits() {
+                            allow_err!(profiled.encoder.set_quality(profile.quality));
+                            profiled.quality = profile.quality;
+                        }
                         if profiled
                             .next_frame_at
                             .map(|next| now < next)
                             .unwrap_or(false)
                         {
+                            if profiled.produced_frame {
+                                profiled_handled_ids.insert(key.conn_id);
+                            }
                             continue;
                         }
                         profiled.next_frame_at = Some(
@@ -1071,16 +1179,75 @@ fn run(vs: VideoService) -> ResultType<()> {
                         );
                         let input = if target_width == capture_width && target_height == capture_height {
                             if let Some(texture) = texture_frame {
-                                EncodeInput::Texture(texture)
+                                if encoder_inputs_texture(&profiled.encoder) {
+                                    EncodeInput::Texture(texture)
+                                } else {
+                                    #[cfg(windows)]
+                                    {
+                                        let encoder_format = profiled.encoder.yuvfmt();
+                                        match scrap::download_texture_bgra(
+                                            texture.0,
+                                            &mut texture_bgra,
+                                        ) {
+                                            Ok((source_width, source_height)) => {
+                                                let pixel_buffer = scrap::PixelBuffer::with_BGRA(
+                                                    &texture_bgra,
+                                                    source_width,
+                                                    source_height,
+                                                );
+                                                if let Err(err) = scrap::convert_to_yuv(
+                                                    &pixel_buffer,
+                                                    encoder_format.clone(),
+                                                    &mut scaled_yuv,
+                                                    &mut mid_data,
+                                                ) {
+                                                    log::warn!("CPU texture convert failed for connection {} display {}: {err}", key.conn_id, key.display);
+                                                    continue;
+                                                }
+                                                EncodeInput::YUV(
+                                                    &scaled_yuv[..scaled_buffer_len(&encoder_format)],
+                                                )
+                                            }
+                                            Err(err) => {
+                                                hbb_common::throttled_log!(
+                                                    Duration::from_secs(5),
+                                                    warn,
+                                                    "CPU texture download failed for connection {} display {}: {err}",
+                                                    key.conn_id,
+                                                    key.display
+                                                );
+                                                continue;
+                                            }
+                                        }
+                                    }
+                                    #[cfg(not(windows))]
+                                    {
+                                        continue;
+                                    }
+                                }
                             } else if let Some(source_yuv) = source_yuv {
                                 EncodeInput::YUV(source_yuv)
                             } else {
                                 continue;
                             }
                         } else if let Some(source_yuv) = source_yuv {
+                            let src_fmt = encoder.yuvfmt();
+                            let dst_fmt = profiled.encoder.yuvfmt();
+                            if src_fmt.pixfmt != dst_fmt.pixfmt {
+                                hbb_common::throttled_log!(
+                                    Duration::from_secs(5),
+                                    warn,
+                                    "stream profile pixfmt mismatch for connection {} display {}: {:?} vs {:?}",
+                                    key.conn_id,
+                                    key.display,
+                                    src_fmt.pixfmt,
+                                    dst_fmt.pixfmt
+                                );
+                                continue;
+                            }
                             let scaled = scrap::scale_i420(
                                 source_yuv,
-                                &profiled.encoder.yuvfmt(),
+                                &src_fmt,
                                 &mut scaled_yuv,
                                 target_width,
                                 target_height,
@@ -1098,13 +1265,13 @@ fn run(vs: VideoService) -> ResultType<()> {
                                         ) {
                                             Ok(scaler) => profiled.scaler = Some(scaler),
                                             Err(err) => {
-                                                hbb_common::throttled_log!(
-                                                    Duration::from_secs(5),
-                                                    warn,
-                                                    "GPU texture scaler init failed for connection {} display {}: {err}",
+                                                log::warn!(
+                                                    "GPU texture scaler init failed for connection {} display {}, switching to RAM encoder: {err}",
                                                     key.conn_id,
                                                     key.display
                                                 );
+                                                profiled.force_ram = true;
+                                                profiled.next_frame_at = None;
                                                 continue;
                                             }
                                         }
@@ -1116,13 +1283,14 @@ fn run(vs: VideoService) -> ResultType<()> {
                                     match scaled {
                                         Ok(pointer) => EncodeInput::Texture((pointer, 0)),
                                         Err(err) => {
-                                            hbb_common::throttled_log!(
-                                                Duration::from_secs(5),
-                                                warn,
-                                                "GPU texture scale failed for connection {} display {}: {err}",
+                                            log::warn!(
+                                                "GPU texture scale failed for connection {} display {}, switching to RAM encoder: {err}",
                                                 key.conn_id,
                                                 key.display
                                             );
+                                            profiled.scaler = None;
+                                            profiled.force_ram = true;
+                                            profiled.next_frame_at = None;
                                             continue;
                                         }
                                     }
@@ -1185,58 +1353,66 @@ fn run(vs: VideoService) -> ResultType<()> {
                         };
                         match profiled.encoder.encode_to_message(input, ms) {
                             Ok(mut frame) if frame.union.is_some() => {
+                                profiled.produced_frame = true;
+                                profiled.encode_failures = 0;
                                 frame.display = display_idx as _;
                                 frame.encoded_width = target_width as _;
                                 frame.encoded_height = target_height as _;
                                 let mut msg = Message::new();
                                 msg.set_video_frame(frame);
                                 let encoded_bytes = msg.compute_size() as u64;
-                                profiled_sent |= sp.send_video_frame_to(msg, key.conn_id);
-                                profiled.record_encoded(now, encoded_bytes);
-                                if profiled.should_send_telemetry(now) {
-                                    let mut telemetry = StreamTelemetry::new();
-                                    telemetry.display = display_idx as _;
-                                    telemetry.source = vs.source.service_name_prefix().to_owned();
-                                    telemetry.desktop_width = capture_width as _;
-                                    telemetry.desktop_height = capture_height as _;
-                                    telemetry.encoded_width = target_width as _;
-                                    telemetry.encoded_height = target_height as _;
-                                    telemetry.encoder_fps_x100 = profiled.measured_fps_x100;
-                                    telemetry.target_fps_x100 = profile.fps.saturating_mul(100);
-                                    telemetry.bitrate_kbps = profiled.measured_bitrate_kbps;
-                                    telemetry.target_bitrate_kbps = profiled.encoder.bitrate();
-                                    telemetry.quality_ratio_x1000 =
-                                        (profile.quality.max(0.0) * 1000.0) as u32;
-                                    telemetry.codec = format!("{:?}", codec_format).to_lowercase();
-                                    telemetry.chroma = if use_i444 {
-                                        "4:4:4".to_owned()
-                                    } else {
-                                        "4:2:0".to_owned()
-                                    };
-                                    telemetry.frame_id = profiled.frame_id;
-                                    telemetry.sample_window_ms = 1000;
-                                    telemetry.generation = profile.generation;
-                                    telemetry.transport = "server".to_owned();
-                                    telemetry.telemetry_bridge = true;
-                                    telemetry.raw_loss_ppm = 0;
-                                    telemetry.repaired_loss_ppm = 0;
-                                    telemetry.application_drop_ppm = 0;
-                                    let mut telemetry_misc = Misc::new();
-                                    telemetry_misc.set_stream_telemetry(telemetry);
-                                    let mut telemetry_msg = Message::new();
-                                    telemetry_msg.set_misc(telemetry_misc);
-                                    let _ = sp.send_video_frame_to(telemetry_msg, key.conn_id);
+                                if sp.send_video_frame_to(msg, key.conn_id) {
+                                    profiled_sent_ids.insert(key.conn_id);
+                                    profiled_handled_ids.insert(key.conn_id);
+                                }
+                                let target_bitrate = profiled.encoder.bitrate();
+                                if profiled.sampler.record_encoded(now, encoded_bytes) {
+                                    if let Some(entry) = STREAM_PROFILES.lock().unwrap().get_mut(key) {
+                                        entry.measured_bitrate_kbps =
+                                            profiled.sampler.measured_bitrate_kbps;
+                                        entry.target_bitrate_kbps = target_bitrate;
+                                    }
+                                }
+                                if profiled.sampler.should_send_telemetry(now) {
+                                    let telemetry_msg = build_stream_telemetry_message(
+                                        display_idx,
+                                        vs.source,
+                                        capture_width,
+                                        capture_height,
+                                        target_width,
+                                        target_height,
+                                        profile.fps,
+                                        &profiled.sampler,
+                                        target_bitrate,
+                                        profile.quality,
+                                        profiled.codec_format,
+                                        profiled.use_i444,
+                                        profile.generation,
+                                    );
+                                    sp.send_to(telemetry_msg, key.conn_id);
                                 }
                             }
                             Ok(_) => {}
                             Err(err) => {
-                                hbb_common::throttled_log!(
-                                    Duration::from_secs(5),
-                                    warn,
-                                    "stream profile encode failed for connection {} display {}: {err}",
-                                    key.conn_id,
-                                    key.display
-                                );
+                                profiled.encode_failures = profiled.encode_failures.saturating_add(1);
+                                if encoder_inputs_texture(&profiled.encoder) && profiled.encode_failures >= 2 {
+                                    log::warn!(
+                                        "VRAM stream profile encode failed {} times for connection {} display {}, switching to RAM encoder: {err}",
+                                        profiled.encode_failures,
+                                        key.conn_id,
+                                        key.display
+                                    );
+                                    profiled.force_ram = true;
+                                    profiled.next_frame_at = None;
+                                } else {
+                                    hbb_common::throttled_log!(
+                                        Duration::from_secs(5),
+                                        warn,
+                                        "stream profile encode failed for connection {} display {}: {err}",
+                                        key.conn_id,
+                                        key.display
+                                    );
+                                }
                             }
                         }
                     }
@@ -1245,8 +1421,12 @@ fn run(vs: VideoService) -> ResultType<()> {
                             && STREAM_PROFILES.lock().unwrap().contains_key(key)
                     });
                     let remaining = sp.subscriber_ids();
-                    let remaining = remaining.difference(&profiled).copied().collect::<HashSet<_>>();
-                    if !remaining.is_empty() || profiled.is_empty() {
+                    let remaining = remaining
+                        .difference(&profiled_handled_ids)
+                        .copied()
+                        .collect::<HashSet<_>>();
+                    let mut all_sent_ids = profiled_sent_ids;
+                    if !remaining.is_empty() || profiled_handled_ids.is_empty() {
                         let result = handle_one_frame_without(
                             display_idx,
                             &sp,
@@ -1265,12 +1445,39 @@ fn run(vs: VideoService) -> ResultType<()> {
                             &mut encoder_warmed_up,
                             capture_width,
                             capture_height,
-                            &current_profiled_conn_ids(vs.source, display_idx),
+                            &profiled_handled_ids,
                         )?;
                         static_refresh.on_frame_encoded(&result);
-                        frame_controller.set_send(now, result.send_conn_ids);
+                        if !result.send_conn_ids.is_empty() {
+                            shared_sampler.record_encoded(now, result.encoded_bytes);
+                            if shared_sampler.should_send_telemetry(now) {
+                                let target_fps = VIDEO_QOS.lock().unwrap().fps();
+                                let telemetry_msg = build_stream_telemetry_message(
+                                    display_idx,
+                                    vs.source,
+                                    capture_width,
+                                    capture_height,
+                                    capture_width,
+                                    capture_height,
+                                    target_fps,
+                                    &shared_sampler,
+                                    encoder.bitrate(),
+                                    quality,
+                                    codec_format,
+                                    use_i444,
+                                    0,
+                                );
+                                for conn_id in &result.send_conn_ids {
+                                    sp.send_to(telemetry_msg.clone(), *conn_id);
+                                }
+                            }
+                        }
+                        all_sent_ids.extend(result.send_conn_ids);
                     }
-                    send_counter += usize::from(profiled_sent || !remaining.is_empty());
+                    if !all_sent_ids.is_empty() {
+                        frame_controller.set_send(now, all_sent_ids);
+                        send_counter += 1;
+                    }
                 }
                 #[cfg(windows)]
                 {
@@ -1317,6 +1524,11 @@ fn run(vs: VideoService) -> ResultType<()> {
                         }
                     }
                 }
+                let active_profiled_ids: HashSet<i32> = profiled_encoders
+                    .iter()
+                    .filter(|(_, p)| p.produced_frame)
+                    .map(|(k, _)| k.conn_id)
+                    .collect();
                 if !encoder.latency_free() && yuv.len() > 0 {
                     // yun.len() > 0 means the frame is not texture.
                     if repeat_encode_counter < repeat_encode_max {
@@ -1333,7 +1545,7 @@ fn run(vs: VideoService) -> ResultType<()> {
                             &mut encoder_warmed_up,
                             capture_width,
                             capture_height,
-                            &current_profiled_conn_ids(vs.source, display_idx),
+                            &active_profiled_ids,
                         )?
                         .send_conn_ids;
                         static_refresh.on_encoded(!send_conn_ids.is_empty());
@@ -1349,7 +1561,7 @@ fn run(vs: VideoService) -> ResultType<()> {
                     ms,
                     &mut encoder,
                     &mut frame_controller,
-                    &current_profiled_conn_ids(vs.source, display_idx),
+                    &active_profiled_ids,
                 )?;
             }
             Err(err) => {
@@ -1512,6 +1724,7 @@ impl EncoderTemplate {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn get_encoder_config(
     template: EncoderTemplate,
     name: String,
@@ -1522,18 +1735,71 @@ fn get_encoder_config(
     width: usize,
     height: usize,
 ) -> EncoderCfg {
-    let mut config = build_encoder_config(template, name, quality, record, portable_service, source);
+    get_profiled_encoder_config(
+        template,
+        name,
+        quality,
+        record,
+        portable_service,
+        source,
+        width,
+        height,
+        false,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn get_profiled_encoder_config(
+    template: EncoderTemplate,
+    name: String,
+    quality: f32,
+    record: bool,
+    portable_service: bool,
+    source: VideoSource,
+    width: usize,
+    height: usize,
+    force_ram: bool,
+) -> EncoderCfg {
+    let mut config = build_encoder_config_with_vram(
+        template,
+        name,
+        quality,
+        record,
+        portable_service,
+        source,
+        !force_ram,
+    );
     resize_encoder_config(&mut config, width as _, height as _);
     config
 }
 
 fn build_encoder_config(
     template: EncoderTemplate,
+    name: String,
+    quality: f32,
+    record: bool,
+    portable_service: bool,
+    source: VideoSource,
+) -> EncoderCfg {
+    build_encoder_config_with_vram(
+        template,
+        name,
+        quality,
+        record,
+        portable_service,
+        source,
+        true,
+    )
+}
+
+fn build_encoder_config_with_vram(
+    template: EncoderTemplate,
     _name: String,
     quality: f32,
     record: bool,
     _portable_service: bool,
     _source: VideoSource,
+    _allow_vram: bool,
 ) -> EncoderCfg {
     #[cfg(all(windows, feature = "vram"))]
     if _portable_service || template.gdi || _source == VideoSource::Camera {
@@ -1547,15 +1813,17 @@ fn build_encoder_config(
     match negotiated_codec {
         CodecFormat::H264 | CodecFormat::H265 => {
             #[cfg(feature = "vram")]
-            if let Some(feature) = VRamEncoder::try_get(&template.device, negotiated_codec) {
-                return EncoderCfg::VRAM(VRamEncoderConfig {
-                    device: template.device,
-                    width: template.width,
-                    height: template.height,
-                    quality,
-                    feature,
-                    keyframe_interval,
-                });
+            if _allow_vram {
+                if let Some(feature) = VRamEncoder::try_get(&template.device, negotiated_codec) {
+                    return EncoderCfg::VRAM(VRamEncoderConfig {
+                        device: template.device,
+                        width: template.width,
+                        height: template.height,
+                        quality,
+                        feature,
+                        keyframe_interval,
+                    });
+                }
             }
             #[cfg(feature = "hwcodec")]
             if let Some(hw) = HwRamEncoder::try_get(negotiated_codec) {
@@ -1610,12 +1878,68 @@ fn resize_encoder_config(config: &mut EncoderCfg, width: u32, height: u32) {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+fn build_stream_telemetry_message(
+    display_idx: usize,
+    source: VideoSource,
+    desktop_width: usize,
+    desktop_height: usize,
+    encoded_width: usize,
+    encoded_height: usize,
+    target_fps: u32,
+    sampler: &StreamRateSampler,
+    target_bitrate_kbps: u32,
+    quality: f32,
+    codec_format: CodecFormat,
+    use_i444: bool,
+    generation: i64,
+) -> Message {
+    let mut telemetry = StreamTelemetry::new();
+    telemetry.display = display_idx as _;
+    telemetry.source = source.service_name_prefix().to_owned();
+    telemetry.desktop_width = desktop_width as _;
+    telemetry.desktop_height = desktop_height as _;
+    telemetry.encoded_width = encoded_width as _;
+    telemetry.encoded_height = encoded_height as _;
+    telemetry.encoder_fps_x100 = sampler.measured_fps_x100;
+    telemetry.target_fps_x100 = target_fps.saturating_mul(100);
+    telemetry.bitrate_kbps = sampler.measured_bitrate_kbps;
+    telemetry.target_bitrate_kbps = target_bitrate_kbps;
+    telemetry.quality_ratio_x1000 = (quality.max(0.0) * 1000.0) as u32;
+    telemetry.codec = format!("{:?}", codec_format).to_lowercase();
+    telemetry.chroma = if use_i444 {
+        "4:4:4".to_owned()
+    } else {
+        "4:2:0".to_owned()
+    };
+    telemetry.frame_id = sampler.frame_id;
+    telemetry.sample_window_ms = 1000;
+    telemetry.generation = generation;
+    telemetry.transport = "server".to_owned();
+    telemetry.telemetry_bridge = true;
+    let mut telemetry_misc = Misc::new();
+    telemetry_misc.set_stream_telemetry(telemetry);
+    let mut telemetry_msg = Message::new();
+    telemetry_msg.set_misc(telemetry_misc);
+    telemetry_msg
+}
+
 fn scaled_buffer_len(format: &scrap::EncodeYuvFormat) -> usize {
     let y_len = format.stride[0].saturating_mul(format.h);
-    if format.pixfmt == scrap::Pixfmt::NV12 {
-        return y_len.saturating_add(format.stride[1].saturating_mul((format.h + 1) / 2));
+    match format.pixfmt {
+        scrap::Pixfmt::NV12 => {
+            y_len.saturating_add(format.stride[1].saturating_mul((format.h + 1) / 2))
+        }
+        scrap::Pixfmt::I444 => y_len
+            .saturating_add(format.stride[1].saturating_mul(format.h))
+            .saturating_add(format.stride[2].saturating_mul(format.h)),
+        _ => {
+            let uv_h = (format.h + 1) / 2;
+            y_len
+                .saturating_add(format.stride[1].saturating_mul(uv_h))
+                .saturating_add(format.stride[2].saturating_mul(uv_h))
+        }
     }
-    y_len.saturating_add(format.stride[2].saturating_mul(format.h))
 }
 
 fn current_profiled_conn_ids(source: VideoSource, display: usize) -> HashSet<i32> {
@@ -1786,6 +2110,7 @@ fn handle_one_frame_without(
 ) -> ResultType<static_refresh::FrameEncodeResult> {
     let mut send_conn_ids: HashSet<i32> = Default::default();
     let mut vpx_no_output = false;
+    let mut encoded_bytes = 0u64;
     let first = *first_frame;
     *first_frame = false;
     match encoder.encode_to_message(frame, ms) {
@@ -1797,6 +2122,7 @@ fn handle_one_frame_without(
             vf.encoded_height = height as _;
             let mut msg = Message::new();
             msg.set_video_frame(vf);
+            encoded_bytes = msg.compute_size() as u64;
             recorder
                 .lock()
                 .unwrap()
@@ -1841,6 +2167,7 @@ fn handle_one_frame_without(
     Ok(static_refresh::FrameEncodeResult {
         send_conn_ids,
         vpx_no_output,
+        encoded_bytes,
     })
 }
 
@@ -1902,6 +2229,10 @@ pub fn apply_stream_config(
         log::warn!("Invalid stream profile for connection {conn_id} display {display}");
         return;
     };
+    if request.mode == stream_profile::StreamMode::Native {
+        remove_stream_profile_display(conn_id, source, display);
+        return;
+    }
     let (target_width, target_height) = request.target_size(source_width, source_height);
     let mut profiles = STREAM_PROFILES.lock().unwrap();
     let key = StreamProfileKey {
@@ -1966,13 +2297,21 @@ pub fn observe_stream_telemetry(conn_id: i32, telemetry: StreamTelemetry) {
             continue;
         };
         let now = time::Instant::now();
-        if let Some(height) = controller.observe_client_sample(
-            now,
-            telemetry.encoder_fps_x100 / 100,
-            telemetry.rendered_fps_x100,
-            telemetry.application_drop_ppm / 100_000,
-            profile.source_height as u32,
-        ) {
+        let queue_drop_ppm = telemetry.queue_frames.min(10).saturating_mul(100_000);
+        let sample = stream_profile::TelemetrySample {
+            budget_kbps: profile.target_bitrate_kbps.max(1),
+            sent_kbps: profile.measured_bitrate_kbps,
+            raw_loss_ppm: telemetry.raw_loss_ppm,
+            repaired_loss_ppm: telemetry.repaired_loss_ppm,
+            application_drop_ppm: telemetry.application_drop_ppm.max(queue_drop_ppm),
+            fresh: telemetry.rendered_fps_x100 > 0
+                || telemetry.raw_loss_ppm > 0
+                || telemetry.application_drop_ppm > 0
+                || telemetry.queue_frames > 0,
+        };
+        let decision = controller.observe_window(now, sample, profile.source_height as u32);
+        if decision != stream_profile::AutoTierDecision::Hold {
+            let height = controller.current_height();
             let (width, height) = stream_profile::fit_to_height(
                 profile.source_width as u32,
                 profile.source_height as u32,
@@ -2188,7 +2527,7 @@ fn handle_screenshot(screenshot: Screenshot, msg: String, w: usize, h: usize, da
 
 #[cfg(test)]
 mod tests {
-    use super::refresh_allowed;
+    use super::{refresh_allowed, scaled_buffer_len};
 
     #[test]
     fn refresh_waits_for_hw_encoder_warmup() {
@@ -2201,5 +2540,38 @@ mod tests {
         assert!(refresh_allowed(false, false, true));
         // Nothing fed yet: no warm-up to lose, and a refresh can restart a stalled capturer.
         assert!(refresh_allowed(true, false, false));
+    }
+
+    #[test]
+    fn scaled_buffer_len_accounts_for_all_yuv_planes() {
+        let i420 = scrap::EncodeYuvFormat {
+            pixfmt: scrap::Pixfmt::I420,
+            w: 16,
+            h: 16,
+            stride: vec![16, 8, 8],
+            u: 256,
+            v: 320,
+        };
+        assert_eq!(scaled_buffer_len(&i420), 384);
+
+        let i444 = scrap::EncodeYuvFormat {
+            pixfmt: scrap::Pixfmt::I444,
+            w: 16,
+            h: 16,
+            stride: vec![16, 16, 16],
+            u: 256,
+            v: 512,
+        };
+        assert_eq!(scaled_buffer_len(&i444), 768);
+
+        let nv12 = scrap::EncodeYuvFormat {
+            pixfmt: scrap::Pixfmt::NV12,
+            w: 16,
+            h: 16,
+            stride: vec![16, 16],
+            u: 256,
+            v: 0,
+        };
+        assert_eq!(scaled_buffer_len(&nv12), 384);
     }
 }

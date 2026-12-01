@@ -3,7 +3,7 @@ use hbb_common::{
     bytes::Bytes,
 };
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet, VecDeque},
     time::{Duration, Instant},
 };
 
@@ -17,6 +17,7 @@ pub const MEDIA_FLAG_KEYFRAME: u16 = 1 << 0;
 pub const MEDIA_FLAG_FEC_PRESENT: u16 = 1 << 1;
 pub const MEDIA_FLAG_FEC_PARITY: u16 = 1 << 2;
 pub const MEDIA_FEC_DEFAULT_GROUP: usize = 8;
+const MEDIA_COMPLETED_CACHE_MAX: usize = 256;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TransportKind {
@@ -415,6 +416,16 @@ pub fn quic_direct_enabled() -> bool {
     matches!(stream_transport_pref().trim(), "auto" | "quic")
 }
 
+/// Whether the controlled listener may accept an incoming direct QUIC hello on a punched UDP
+/// socket. A controller only sends `RDQ?` when it explicitly opted into `auto`/`quic`, so the
+/// listener accepts it unless this host explicitly pinned a non-QUIC transport in config.
+pub fn quic_listener_allowed() -> bool {
+    !matches!(
+        hbb_common::config::Config::get_option("stream-transport").trim(),
+        "tcp" | "kcp" | "kcp-relay" | "udp-relay"
+    )
+}
+
 /// Whether this installation opts into unreliable video datagrams on transports that have them.
 pub fn datagram_media_enabled() -> bool {
     config_flag("stream-media-datagram")
@@ -495,12 +506,14 @@ pub struct MediaReassembler {
     max_frame_bytes: usize,
     max_frames: usize,
     frames: HashMap<(u16, i64, u64), FrameAssembly>,
+    completed: HashSet<(u16, i64, u64)>,
+    completed_order: VecDeque<(u16, i64, u64)>,
     stats: MediaReassemblyStats,
 }
 
 impl Default for MediaReassembler {
     fn default() -> Self {
-        Self::new(Duration::from_millis(500), 32 << 20, 64)
+        Self::new(Duration::from_millis(120), 32 << 20, 64)
     }
 }
 
@@ -511,6 +524,8 @@ impl MediaReassembler {
             max_frame_bytes,
             max_frames: max_frames.max(1),
             frames: HashMap::new(),
+            completed: HashSet::new(),
+            completed_order: VecDeque::new(),
             stats: MediaReassemblyStats::default(),
         }
     }
@@ -525,20 +540,56 @@ impl MediaReassembler {
 
     /// Drops assemblies for every generation older than `generation` on one stream.
     pub fn drop_generation_below(&mut self, stream_id: u16, generation: i64) {
-        self.frames
-            .retain(|(stream, cached_generation, _), _| {
-                *stream != stream_id || *cached_generation >= generation
-            });
+        self.frames.retain(|(stream, cached_generation, _), _| {
+            *stream != stream_id || *cached_generation >= generation
+        });
+        self.completed.retain(|(stream, cached_generation, _)| {
+            *stream != stream_id || *cached_generation >= generation
+        });
+        self.completed_order.retain(|(stream, cached_generation, _)| {
+            *stream != stream_id || *cached_generation >= generation
+        });
+    }
+
+    /// Drops buffered assemblies and completed-frame markers for one stream (e.g. on codec switch).
+    pub fn clear_stream(&mut self, stream_id: u16) {
+        self.frames.retain(|(stream, _, _), _| *stream != stream_id);
+        self.completed.retain(|(stream, _, _)| *stream != stream_id);
+        self.completed_order
+            .retain(|(stream, _, _)| *stream != stream_id);
     }
 
     pub fn clear(&mut self) {
         self.frames.clear();
+        self.completed.clear();
+        self.completed_order.clear();
+    }
+
+    fn record_completed(&mut self, key: (u16, i64, u64)) {
+        if self.completed.insert(key) {
+            self.completed_order.push_back(key);
+            while self.completed_order.len() > MEDIA_COMPLETED_CACHE_MAX {
+                if let Some(oldest) = self.completed_order.pop_front() {
+                    self.completed.remove(&oldest);
+                }
+            }
+        }
     }
 
     pub fn push(&mut self, packet: MediaPacket, now: Instant) -> Option<ReassembledMedia> {
         self.stats.received_datagrams = self.stats.received_datagrams.saturating_add(1);
         self.expire(now);
         let key = (packet.stream_id, packet.generation, packet.frame_id);
+        if self.completed.contains(&key) {
+            // Trailing XOR parity packets (sent right after the last data fragment of a
+            // frame) or late duplicate fragments must not open a phantom FrameAssembly that
+            // later expires, inflates application drop, and triggers keyframe storms.
+            if !packet.is_parity() {
+                self.stats.duplicate_fragments =
+                    self.stats.duplicate_fragments.saturating_add(1);
+            }
+            return None;
+        }
         let (remove, assembled) = {
             let assembly = self
                 .frames
@@ -591,6 +642,7 @@ impl MediaReassembler {
         }
         self.trim_to_limit();
         if let Some((flags, frame)) = assembled {
+            self.record_completed(key);
             self.stats.completed_frames = self.stats.completed_frames.saturating_add(1);
             Some(ReassembledMedia {
                 stream_id: packet.stream_id,
@@ -931,5 +983,45 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(sampler.sample(second), (100_000, 0));
+    }
+
+    #[test]
+    fn trailing_xor_parity_after_completed_frame_does_not_expire() {
+        let payload: Vec<u8> = (0..(MEDIA_FRAGMENT_PAYLOAD_MAX * 3 + 123))
+            .map(|i| (i % 251) as u8)
+            .collect();
+        let packets = fragment_frame(
+            0,
+            42,
+            1,
+            0,
+            &payload,
+            MEDIA_DATAGRAM_MAX,
+            MEDIA_FEC_DEFAULT_GROUP,
+        )
+        .unwrap();
+        assert!(packets.iter().any(|p| p.is_parity()));
+
+        let mut reassembler = MediaReassembler::new(Duration::from_millis(120), 32 << 20, 64);
+        let t0 = Instant::now();
+        let mut assembled = None;
+        for packet in packets {
+            if let Some(frame) = reassembler.push(packet, t0) {
+                assembled = Some(frame);
+            }
+        }
+        assert_eq!(assembled.unwrap().frame.as_slice(), payload.as_slice());
+        assert_eq!(reassembler.buffered_frames(), 0);
+
+        // Push another frame well past the reassembly timeout so expire() runs.
+        let later = t0 + Duration::from_secs(1);
+        let next = fragment_frame(0, 43, 1, 0, b"next", MEDIA_DATAGRAM_MAX, 0).unwrap();
+        for packet in next {
+            reassembler.push(packet, later);
+        }
+        let stats = reassembler.stats();
+        assert_eq!(stats.completed_frames, 2);
+        assert_eq!(stats.expired_frames, 0);
+        assert_eq!(stats.duplicate_fragments, 0);
     }
 }

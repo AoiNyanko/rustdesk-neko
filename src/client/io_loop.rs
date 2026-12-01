@@ -72,10 +72,13 @@ use std::{
     },
 };
 
-/// The stream profile chosen on the settings page is a user default; a per-session
-/// value, when present, wins. Reading only the session value made the settings
-/// card a no-op for new sessions.
+/// Priority: one-shot per-session override (`stream-profile-session`, in-memory only) >
+/// saved per-peer `stream-profile` > global user default `stream-profile`.
 fn stream_profile_option(handler: &Session<impl InvokeUiSession>) -> String {
+    let one_shot = handler.get_option("stream-profile-session".to_owned());
+    if !one_shot.is_empty() {
+        return one_shot;
+    }
     let session = handler.get_option("stream-profile".to_owned());
     if session.is_empty() {
         hbb_common::config::UserDefaultConfig::load().get("stream-profile")
@@ -289,8 +292,16 @@ impl<T: InvokeUiSession> Remote<T> {
                     && !client::confirm_insecure_connection(&self.handler, &mut self.receiver).await
                 {
                     self.send_close_reason(&mut peer, "").await;
+                    let is_quic = matches!(
+                        stream_type,
+                        TransportKind::QuicDirect | TransportKind::QuicRelay
+                    );
                     if kcp.is_some() {
                         tokio::time::sleep(KCP_CLOSE_REASON_FLUSH_DELAY).await;
+                    }
+                    drop(peer);
+                    if is_quic {
+                        crate::quic_stream::drain_pending_closes(Duration::from_millis(250)).await;
                     }
                     self.handle_disconnected(round);
                     return;
@@ -361,6 +372,10 @@ impl<T: InvokeUiSession> Remote<T> {
                     media_datagrams = None;
                 }
                 let mut media_reassembler = crate::stream_transport::MediaReassembler::default();
+                let mut reliable_video_codec: HashMap<i32, (CodecFormat, i32, i32)> = HashMap::new();
+                let mut media_video_generation: HashMap<i32, i64> = HashMap::new();
+                let mut last_expired_frames = 0u64;
+                let mut last_keyframe_req: Option<Instant> = None;
                 let mut media_transport_sampler = media_stats_handle.map(|stats| {
                     crate::stream_transport::TransportStatsSampler::new(
                         stats,
@@ -384,6 +399,13 @@ impl<T: InvokeUiSession> Remote<T> {
                                         if !received {
                                             received = true;
                                             self.handler.update_received(true);
+                                        }
+                                        if media_datagrams.is_some() {
+                                            note_reliable_video_frame(
+                                                &mut reliable_video_codec,
+                                                &mut media_reassembler,
+                                                bytes,
+                                            );
                                         }
                                         self.data_count.fetch_add(bytes.len(), Ordering::Relaxed);
                                         if !self.handle_msg_from_peer(bytes, &mut peer).await {
@@ -416,9 +438,35 @@ impl<T: InvokeUiSession> Remote<T> {
                             if let Ok(packet) =
                                 crate::stream_transport::MediaPacket::decode(&datagram)
                             {
-                                if let Some(frame) = media_reassembler
-                                    .push(packet, std::time::Instant::now())
-                                {
+                                let stream_id = packet.stream_id as i32;
+                                let assembled =
+                                    media_reassembler.push(packet, std::time::Instant::now());
+                                let expired = media_reassembler.stats().expired_frames;
+                                if expired > last_expired_frames {
+                                    last_expired_frames = expired;
+                                    let due = last_keyframe_req
+                                        .map(|t| t.elapsed() >= Duration::from_millis(500))
+                                        .unwrap_or(true);
+                                    if due {
+                                        last_keyframe_req = Some(Instant::now());
+                                        let mut misc = Misc::new();
+                                        misc.set_refresh_video_display(stream_id);
+                                        let mut msg = Message::new();
+                                        msg.set_misc(misc);
+                                        allow_err!(peer.send(&msg).await);
+                                    }
+                                }
+                                if let Some(frame) = assembled {
+                                    if !should_accept_media_datagram_frame(
+                                        &reliable_video_codec,
+                                        &mut media_video_generation,
+                                        &mut media_reassembler,
+                                        frame.stream_id,
+                                        frame.generation,
+                                        &frame.frame,
+                                    ) {
+                                        continue;
+                                    }
                                     last_recv_time = Instant::now();
                                     if !received {
                                         received = true;
@@ -564,6 +612,18 @@ impl<T: InvokeUiSession> Remote<T> {
                                 ipv6: Some(family == IpFamily::V6),
                                 rendered_fps: Some(rendered_fps),
                                 queue_frames: Some(max_queued_frames),
+                                rtt_ms: transport_sample.map(|s| s.rtt_ms),
+                                jitter_ms: transport_sample.map(|s| s.jitter_ms),
+                                loss: transport_sample
+                                    .map(|s| s.raw_loss_ppm as f64 / 10_000.0),
+                                repaired_loss_ppm: media_datagrams
+                                    .is_some()
+                                    .then_some(repaired_loss_ppm),
+                                application_drop_ppm: media_datagrams
+                                    .is_some()
+                                    .then_some(application_drop_ppm),
+                                transport_epoch: transport_sample
+                                    .map(|s| s.transport_epoch),
                                 udp_relay_sent_datagrams: relay_stats
                                     .map(|stats| stats.sent_datagrams),
                                 udp_relay_received_datagrams: relay_stats
@@ -583,6 +643,10 @@ impl<T: InvokeUiSession> Remote<T> {
                 if let Some(s) = self.stop_voice_call_sender.take() {
                     s.send(()).ok();
                 }
+                let is_quic = matches!(
+                    stream_type,
+                    TransportKind::QuicDirect | TransportKind::QuicRelay
+                );
                 if kcp.is_some() {
                     // Attempted rather than skipped even here: if the loss was one-way the peer
                     // does get it, and drops its side instead of waiting out its own timeout.
@@ -594,6 +658,19 @@ impl<T: InvokeUiSession> Remote<T> {
                     // KCP does not send messages immediately, so wait to ensure the last message is sent.
                     // 1ms works in my test, but 30ms is more reliable.
                     tokio::time::sleep(KCP_CLOSE_REASON_FLUSH_DELAY).await;
+                    drop(peer);
+                } else if is_quic {
+                    // Drop the QUIC stream while this session's current_thread runtime is still
+                    // alive, then drain the spawned graceful-close task so CloseReason + FIN +
+                    // CONNECTION_CLOSE are actually transmitted over UDP instead of being aborted
+                    // when #[tokio::main] shuts down immediately after io_loop returns.
+                    drop(peer);
+                    crate::quic_stream::drain_pending_closes(Duration::from_millis(250)).await;
+                } else {
+                    if self.sent_close_reason {
+                        tokio::time::sleep(Duration::from_millis(20)).await;
+                    }
+                    drop(peer);
                 }
             }
             Err(err) => {
@@ -827,7 +904,7 @@ impl<T: InvokeUiSession> Remote<T> {
         misc.set_close_reason(reason.to_owned());
         let mut msg = Message::new();
         msg.set_misc(misc);
-        allow_err!(peer.send(&msg).await);
+        let _ = timeout(500, peer.send(&msg)).await;
         self.sent_close_reason = true;
     }
 
@@ -995,6 +1072,15 @@ impl<T: InvokeUiSession> Remote<T> {
                             if let Some(v) = self.video_threads.get_mut(&(display as usize)) {
                                 *v.discard_queue.write().unwrap() = true;
                             }
+                        }
+                        Some(misc::Union::StreamTelemetry(_))
+                            if !self
+                                .stream_capabilities
+                                .as_ref()
+                                .map(|c| c.telemetry)
+                                .unwrap_or(false) =>
+                        {
+                            return true;
                         }
                         _ => {}
                     },
@@ -2690,6 +2776,7 @@ impl<T: InvokeUiSession> Remote<T> {
                         log::info!("remote accepted stream config: display={} size={}x{}", config.display, config.width, config.height);
                     }
                     Some(misc::Union::StreamTelemetry(status)) => {
+                        let has_transport_sample = status.transport_epoch > 0;
                         self.handler.update_quality_status(QualityStatus {
                             fps: if status.rendered_fps_x100 > 0 {
                                 HashMap::from([(
@@ -2705,7 +2792,7 @@ impl<T: InvokeUiSession> Remote<T> {
                                     (status.bitrate_kbps > 0).then_some(status.bitrate_kbps as i32)
                                 }),
                             delay: (status.rtt_ms > 0).then_some(status.rtt_ms as i32),
-                            loss: (status.raw_loss_ppm > 0)
+                            loss: (has_transport_sample || status.raw_loss_ppm > 0)
                                 .then_some(status.raw_loss_ppm as f64 / 10_000.0),
                             transport: (!status.transport.is_empty() && status.transport != "server")
                                 .then(|| status.transport.clone()),
@@ -2724,14 +2811,16 @@ impl<T: InvokeUiSession> Remote<T> {
                                 .then_some(status.rendered_fps_x100 / 100),
                             actual_bitrate_kbps: (status.bitrate_kbps > 0)
                                 .then_some(status.bitrate_kbps),
-                            rtt_ms: (status.rtt_ms > 0).then_some(status.rtt_ms),
-                            jitter_ms: (status.jitter_ms > 0).then_some(status.jitter_ms),
+                            rtt_ms: (has_transport_sample || status.rtt_ms > 0)
+                                .then_some(status.rtt_ms),
+                            jitter_ms: (has_transport_sample || status.jitter_ms > 0)
+                                .then_some(status.jitter_ms),
                             queue_frames: (status.queue_frames > 0).then_some(status.queue_frames),
                             repaired_loss_ppm: (status.repaired_loss_ppm > 0)
                                 .then_some(status.repaired_loss_ppm),
                             application_drop_ppm: (status.application_drop_ppm > 0)
                                 .then_some(status.application_drop_ppm),
-                            transport_epoch: (status.transport_epoch > 0)
+                            transport_epoch: has_transport_sample
                                 .then_some(status.transport_epoch),
                             generation: (status.generation >= 0).then_some(status.generation),
                             codec_format: match status.codec.as_str() {
@@ -3575,6 +3664,228 @@ mod tests {
             let msg = Message::parse_from_bytes(&bytes).unwrap();
             assert_eq!(msg.misc().option().custom_fps, expected);
         }
+    }
+}
+
+fn note_reliable_video_frame(
+    reliable_video_codec: &mut HashMap<i32, (CodecFormat, i32, i32)>,
+    media_reassembler: &mut crate::stream_transport::MediaReassembler,
+    bytes: &[u8],
+) {
+    if let Ok(msg) = Message::parse_from_bytes(bytes) {
+        if let Some(message::Union::VideoFrame(vf)) = &msg.union {
+            let state = (CodecFormat::from(vf), vf.encoded_width, vf.encoded_height);
+            let prev = reliable_video_codec.insert(vf.display, state);
+            if prev != Some(state) {
+                media_reassembler.clear_stream(vf.display.max(0) as u16);
+            }
+        }
+    }
+}
+
+fn should_accept_media_datagram_frame(
+    reliable_video_codec: &HashMap<i32, (CodecFormat, i32, i32)>,
+    media_video_generation: &mut HashMap<i32, i64>,
+    media_reassembler: &mut crate::stream_transport::MediaReassembler,
+    stream_id: u16,
+    generation: i64,
+    frame_bytes: &[u8],
+) -> bool {
+    if let Ok(msg) = Message::parse_from_bytes(frame_bytes) {
+        if let Some(message::Union::VideoFrame(vf)) = &msg.union {
+            let state = (CodecFormat::from(vf), vf.encoded_width, vf.encoded_height);
+            let expected = reliable_video_codec.get(&vf.display).copied();
+            let min_gen = media_video_generation.get(&vf.display).copied().unwrap_or(0);
+            if expected != Some(state) || generation < min_gen {
+                log::debug!(
+                    "drop out-of-order media datagram display={} state={:?} expected={:?} gen={} min_gen={}",
+                    vf.display,
+                    state,
+                    expected,
+                    generation,
+                    min_gen
+                );
+                return false;
+            }
+            if generation > min_gen {
+                media_video_generation.insert(vf.display, generation);
+                media_reassembler.drop_generation_below(stream_id, generation);
+            }
+        }
+    }
+    true
+}
+
+#[cfg(test)]
+mod media_datagram_codec_tests {
+    use super::*;
+
+    fn encoded_video_msg(display: i32, codec: CodecFormat, key: bool) -> Vec<u8> {
+        let mut frame = EncodedVideoFrame::new();
+        frame.key = key;
+        frame.data = vec![1, 2, 3, 4].into();
+        let mut frames = EncodedVideoFrames::new();
+        frames.frames.push(frame);
+        let mut vf = VideoFrame::new();
+        vf.display = display;
+        match codec {
+            CodecFormat::H264 => vf.set_h264s(frames),
+            CodecFormat::H265 => vf.set_h265s(frames),
+            CodecFormat::VP9 => vf.set_vp9s(frames),
+            CodecFormat::AV1 => vf.set_av1s(frames),
+            _ => vf.set_vp8s(frames),
+        }
+        let mut msg = Message::new();
+        msg.set_video_frame(vf);
+        msg.write_to_bytes().unwrap()
+    }
+
+    #[test]
+    fn drops_datagram_before_reliable_codec_and_stale_codec_after_switch() {
+        let mut reliable_codec = HashMap::new();
+        let mut generations = HashMap::new();
+        let mut reassembler = crate::stream_transport::MediaReassembler::default();
+
+        let h264_p = encoded_video_msg(0, CodecFormat::H264, false);
+        let h264_k = encoded_video_msg(0, CodecFormat::H264, true);
+        let h265_p = encoded_video_msg(0, CodecFormat::H265, false);
+        let h265_k = encoded_video_msg(0, CodecFormat::H265, true);
+
+        // Before any reliable keyframe arrives, datagram P-frames must be dropped.
+        assert!(!should_accept_media_datagram_frame(
+            &reliable_codec,
+            &mut generations,
+            &mut reassembler,
+            0,
+            1,
+            &h264_p,
+        ));
+
+        // Reliable H264 keyframe arrives -> H264 datagrams at generation 1 are accepted.
+        note_reliable_video_frame(&mut reliable_codec, &mut reassembler, &h264_k);
+        assert!(should_accept_media_datagram_frame(
+            &reliable_codec,
+            &mut generations,
+            &mut reassembler,
+            0,
+            1,
+            &h264_p,
+        ));
+
+        // New-codec H265 datagram overtakes H265 reliable keyframe -> must be dropped.
+        assert!(!should_accept_media_datagram_frame(
+            &reliable_codec,
+            &mut generations,
+            &mut reassembler,
+            0,
+            2,
+            &h265_p,
+        ));
+
+        // Reliable H265 keyframe arrives -> stale H264 datagram is dropped, H265 gen 2 accepted.
+        note_reliable_video_frame(&mut reliable_codec, &mut reassembler, &h265_k);
+        assert!(!should_accept_media_datagram_frame(
+            &reliable_codec,
+            &mut generations,
+            &mut reassembler,
+            0,
+            1,
+            &h264_p,
+        ));
+        assert!(should_accept_media_datagram_frame(
+            &reliable_codec,
+            &mut generations,
+            &mut reassembler,
+            0,
+            2,
+            &h265_p,
+        ));
+
+        // Switching back to H264 (gen 3): stale gen-1 H264 datagram must still be rejected.
+        note_reliable_video_frame(&mut reliable_codec, &mut reassembler, &h264_k);
+        assert!(!should_accept_media_datagram_frame(
+            &reliable_codec,
+            &mut generations,
+            &mut reassembler,
+            0,
+            1,
+            &h264_p,
+        ));
+        assert!(should_accept_media_datagram_frame(
+            &reliable_codec,
+            &mut generations,
+            &mut reassembler,
+            0,
+            3,
+            &h264_p,
+        ));
+    }
+
+    #[test]
+    fn drops_datagram_on_same_codec_resolution_change() {
+        let mut reliable_codec = HashMap::new();
+        let mut generations = HashMap::new();
+        let mut reassembler = crate::stream_transport::MediaReassembler::default();
+
+        let make = |w: i32, h: i32, key: bool| {
+            let mut frame = EncodedVideoFrame::new();
+            frame.key = key;
+            frame.data = vec![1, 2, 3, 4].into();
+            let mut frames = EncodedVideoFrames::new();
+            frames.frames.push(frame);
+            let mut vf = VideoFrame::new();
+            vf.display = 0;
+            vf.encoded_width = w;
+            vf.encoded_height = h;
+            vf.set_h265s(frames);
+            let mut msg = Message::new();
+            msg.set_video_frame(vf);
+            msg.write_to_bytes().unwrap()
+        };
+
+        let k_1600p = make(2560, 1600, true);
+        let p_1600p = make(2560, 1600, false);
+        let k_1080p = make(1920, 1080, true);
+        let p_1080p = make(1920, 1080, false);
+
+        note_reliable_video_frame(&mut reliable_codec, &mut reassembler, &k_1600p);
+        assert!(should_accept_media_datagram_frame(
+            &reliable_codec,
+            &mut generations,
+            &mut reassembler,
+            0,
+            1,
+            &p_1600p,
+        ));
+
+        // 1080p datagram overtakes 1080p reliable keyframe -> must be dropped.
+        assert!(!should_accept_media_datagram_frame(
+            &reliable_codec,
+            &mut generations,
+            &mut reassembler,
+            0,
+            2,
+            &p_1080p,
+        ));
+
+        // 1080p reliable keyframe arrives -> old 1600p datagram dropped, 1080p accepted.
+        note_reliable_video_frame(&mut reliable_codec, &mut reassembler, &k_1080p);
+        assert!(!should_accept_media_datagram_frame(
+            &reliable_codec,
+            &mut generations,
+            &mut reassembler,
+            0,
+            1,
+            &p_1600p,
+        ));
+        assert!(should_accept_media_datagram_frame(
+            &reliable_codec,
+            &mut generations,
+            &mut reassembler,
+            0,
+            2,
+            &p_1080p,
+        ));
     }
 }
 

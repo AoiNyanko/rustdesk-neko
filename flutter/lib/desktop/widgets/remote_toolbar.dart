@@ -845,6 +845,7 @@ class _RemoteToolbarState extends State<RemoteToolbar> {
     // Do not show keyboard for camera connection type.
     if (widget.ffi.connType == ConnType.defaultConn) {
       toolbarItems.add(_KeyboardMenu(id: widget.id, ffi: widget.ffi));
+      toolbarItems.add(_GameMouseButton(ffi: widget.ffi));
     }
     toolbarItems.add(_ChatMenu(id: widget.id, ffi: widget.ffi));
     if (!isWeb) {
@@ -1764,6 +1765,7 @@ class _DisplayMenuState extends State<_DisplayMenu> {
         scrollStyle(state, colorScheme),
         imageQuality(),
         codec(),
+        if (ffi.connType == ConnType.defaultConn) streamProfile(),
         if (ffi.connType == ConnType.defaultConn)
           _ResolutionsMenu(
             id: widget.id,
@@ -1997,6 +1999,27 @@ class _DisplayMenuState extends State<_DisplayMenu> {
               child: Text(translate('Codec')),
               menuChildren: v
                   .map((e) => RdoMenuButton(
+                      value: e.value,
+                      groupValue: e.groupValue,
+                      onChanged: e.onChanged,
+                      child: e.child,
+                      ffi: ffi))
+                  .toList());
+        });
+  }
+
+  streamProfile() {
+    return futureBuilder(
+        future: toolbarStreamProfile(context, id, ffi),
+        hasData: (data) {
+          final v = data as List<TRadioMenu<String>>;
+          if (v.isEmpty) return Offstage();
+
+          return _SubmenuButton(
+              ffi: widget.ffi,
+              child: Text(translate('Stream Resolution (This Session)')),
+              menuChildren: v
+                  .map((e) => RdoMenuButton<String>(
                       value: e.value,
                       groupValue: e.groupValue,
                       onChanged: e.onChanged,
@@ -2541,6 +2564,52 @@ class _ResolutionsMenuState extends State<_ResolutionsMenu> {
     }
     return bestFitResolution.width == rect?.width.toInt() &&
         bestFitResolution.height == rect?.height.toInt();
+  }
+}
+
+class _GameMouseButton extends StatelessWidget {
+  final FFI ffi;
+  const _GameMouseButton({
+    Key? key,
+    required this.ffi,
+  }) : super(key: key);
+
+  @override
+  Widget build(BuildContext context) {
+    final ffiModel = Provider.of<FfiModel>(context);
+    final isWayland = isDesktop && isLinux && bind.mainCurrentIsWayland();
+    if (!isDesktop ||
+        isWeb ||
+        isWayland ||
+        !ffiModel.keyboard ||
+        ffiModel.viewOnly ||
+        !ffi.inputModel.isRelativeMouseModeSupported) {
+      return const Offstage();
+    }
+    return Obx(() {
+      final active = ffi.inputModel.relativeMouseMode.value &&
+          ffi.inputModel.gameMouseMode.value;
+      return _IconMenuButton(
+        tooltip: active
+            ? '${translate('Game mouse mode')} (ON)'
+            : translate('Game mouse mode'),
+        color: active ? Colors.green : _ToolbarTheme.blueColor,
+        hoverColor: active ? Colors.green.shade700 : _ToolbarTheme.hoverBlueColor,
+        onPressed: () {
+          ffi.inputModel.toggleGameMouseMode();
+        },
+        icon: SizedBox.square(
+          dimension: _ToolbarTheme.buttonSize,
+          child: Center(
+            child: Icon(
+              Icons.sports_esports_rounded,
+              color: Colors.white,
+              size: _ToolbarTheme.buttonSize * 0.72,
+            ),
+          ),
+        ),
+      );
+    });
   }
 }
 
@@ -3684,7 +3753,10 @@ class InputModeMenu {
   InputModeMenu({required this.key, required this.menu});
 }
 
-_menuDismissCallback(FFI ffi) => ffi.inputModel.refreshMousePos();
+_menuDismissCallback(FFI ffi) {
+  ffi.inputModel.refreshMousePos();
+  ffi.inputModel.onRestoreRemoteFocus?.call();
+}
 
 Widget _buildPointerTrackWidget(Widget child, FFI? ffi) {
   return Listener(

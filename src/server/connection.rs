@@ -448,6 +448,8 @@ pub struct Connection {
     media_datagram_enabled: bool,
     media_fec: bool,
     media_frame_id: u64,
+    media_codec: HashMap<i32, (scrap::CodecFormat, i32, i32)>,
+    media_codec_generation: HashMap<i32, i64>,
     media_transport_sampler: Option<crate::stream_transport::TransportStatsSampler>,
     services_subed: bool,
     delayed_read_dir: Option<(String, bool)>,
@@ -681,6 +683,8 @@ impl Connection {
             media_datagram_enabled: false,
             media_fec: false,
             media_frame_id: 0,
+            media_codec: HashMap::new(),
+            media_codec_generation: HashMap::new(),
             media_transport_sampler,
             services_subed: false,
             delayed_read_dir: None,
@@ -1489,21 +1493,46 @@ impl Connection {
         Ok(())
     }
 
-    /// Sends one ordinary video frame as unreliable media datagrams. Keyframes stay on the
-    /// reliable stream so a lost datagram can always be repaired by the next keyframe.
+    /// Tracks per-display codec and encoded-resolution transitions so every switch
+    /// increments the media datagram generation and forces the transition frame onto
+    /// the reliable stream.
+    fn note_video_frame_codec(&mut self, frame: &VideoFrame) -> (i64, bool) {
+        let state = (
+            scrap::CodecFormat::from(frame),
+            frame.encoded_width,
+            frame.encoded_height,
+        );
+        let changed = self.media_codec.get(&frame.display).copied() != Some(state);
+        if changed {
+            self.media_codec.insert(frame.display, state);
+            let entry = self.media_codec_generation.entry(frame.display).or_insert(0);
+            *entry = entry.saturating_add(1);
+        }
+        let generation = self
+            .media_codec_generation
+            .get(&frame.display)
+            .copied()
+            .unwrap_or(0);
+        (generation, changed)
+    }
+
+    /// Sends one ordinary video frame as unreliable media datagrams. Keyframes and codec
+    /// switch frames stay on the reliable stream so a lost or reordered datagram can never
+    /// reset the decoder to the wrong codec or skip the initial keyframe.
     fn send_video_datagram(&mut self, value: &Message) -> bool {
+        let Some(message::Union::VideoFrame(frame)) = &value.union else {
+            return false;
+        };
+        let (generation, codec_changed) = self.note_video_frame_codec(frame);
+        if codec_changed || video_message_has_key_frame(frame) {
+            return false;
+        }
         if !self.media_datagram_enabled {
             return false;
         }
         let Some(media) = self.media_datagrams.as_ref() else {
             return false;
         };
-        let Some(message::Union::VideoFrame(frame)) = &value.union else {
-            return false;
-        };
-        if video_message_has_key_frame(frame) {
-            return false;
-        }
         let Ok(bytes) = value.write_to_bytes() else {
             return false;
         };
@@ -1519,7 +1548,7 @@ impl Connection {
         let Ok(packets) = crate::stream_transport::fragment_frame(
             frame.display.max(0) as u16,
             self.media_frame_id,
-            0,
+            generation,
             0,
             &bytes,
             media.max_datagram_size(),
@@ -1527,20 +1556,19 @@ impl Connection {
         ) else {
             return false;
         };
-        let mut sent_any = false;
+        let mut sent_all = !packets.is_empty();
         for packet in packets {
             let Ok(encoded) = packet.encode() else {
-                continue;
+                sent_all = false;
+                break;
             };
-            match media.send(encoded) {
-                Ok(()) => sent_any = true,
-                Err(err) => {
-                    log::debug!("media datagram refused, using the stream instead: {err}");
-                    break;
-                }
+            if let Err(err) = media.send(encoded) {
+                log::debug!("media datagram refused, using the stream instead: {err}");
+                sent_all = false;
+                break;
             }
         }
-        sent_any
+        sent_all
     }
     async fn send_permission(&mut self, permission: Permission, enabled: bool) {
         let mut misc = Misc::new();
@@ -3343,15 +3371,6 @@ impl Connection {
                         "relay".to_owned()
                     };
                     video_service::observe_stream_telemetry(self.inner.id(), telemetry);
-                    let feedback_fps = if t.decoded_fps_x100 == 0 {
-                        video_service::VIDEO_QOS.lock().unwrap().fps()
-                    } else {
-                        (t.decoded_fps_x100 / 100).max(1)
-                    };
-                    video_service::VIDEO_QOS
-                        .lock()
-                        .unwrap()
-                        .user_auto_adjust_fps(self.inner.id(), feedback_fps);
                 }
                 let mut msg_out = Message::new();
                 msg_out.set_test_delay(t);
@@ -4287,6 +4306,7 @@ impl Connection {
                                 config.height,
                                 config.fps,
                             );
+                            self.refresh_video_display(Some(config.display as usize));
                         }
                     }
 
@@ -5699,7 +5719,8 @@ impl Connection {
         }
         let mut msg_out = Message::new();
         msg_out.set_misc(misc);
-        self.send(msg_out).await;
+        let _ = timeout(500, self.send(msg_out)).await;
+        tokio::time::sleep(Duration::from_millis(30)).await;
         raii::AuthedConnID::check_remove_session(self.inner.id(), self.session_key());
     }
 
@@ -6753,83 +6774,110 @@ pub fn claim_pending_switch_sides_uuid(id: &str, uuid: &uuid::Uuid) -> bool {
 }
 
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
+async fn launch_cm_process() -> ResultType<()> {
+    let args = vec!["--cm"];
+    let run_done;
+    if crate::platform::is_root() {
+        let mut res = Ok(None);
+        for _ in 0..10 {
+            #[cfg(not(any(target_os = "linux")))]
+            {
+                log::debug!("Start cm");
+                res = crate::platform::run_as_user(args.clone());
+            }
+            #[cfg(target_os = "linux")]
+            {
+                log::debug!("Start cm");
+                res = crate::platform::run_as_user(args.clone(), None, None::<(&str, &str)>);
+            }
+            if res.is_ok() {
+                break;
+            }
+            log::error!("Failed to run cm: {res:?}");
+            sleep(1.).await;
+        }
+        if let Some(task) = res? {
+            super::CHILD_PROCESS.lock().unwrap().push(task);
+        }
+        run_done = true;
+    } else {
+        run_done = false;
+    }
+    if !run_done {
+        log::debug!("Start cm");
+        super::CHILD_PROCESS
+            .lock()
+            .unwrap()
+            .push(crate::run_me(args)?);
+    }
+    Ok(())
+}
+
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+async fn connect_or_launch_cm(
+) -> ResultType<crate::ipc::ConnectionTmpl<parity_tokio_ipc::ConnectionClient>> {
+    if let Ok(s) = crate::ipc::connect(1000, "_cm").await {
+        return Ok(s);
+    }
+    // Try up to two launches: if an immediately preceding `--cm` was still releasing its
+    // named pipe when the first launch started, the second launch recovers cleanly.
+    for round in 0..2 {
+        launch_cm_process().await?;
+        let polls = if round == 0 { 10 } else { 15 };
+        for _ in 0..polls {
+            sleep(0.3).await;
+            if let Ok(s) = crate::ipc::connect(1000, "_cm").await {
+                return Ok(s);
+            }
+        }
+    }
+    bail!("Failed to connect to connection manager")
+}
+
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 // IPC bootstrap summary:
 // - Start CM when missing, then bridge bidirectional messages between this task and CM IPC.
+// - If the initial CM was already shutting down when we attached, reconnect once and replay
+//   the login payload so the new session pops up CM immediately instead of disconnecting.
 async fn start_ipc(
     mut rx_to_cm: mpsc::UnboundedReceiver<ipc::Data>,
     tx_from_cm: mpsc::UnboundedSender<ipc::Data>,
 ) -> ResultType<()> {
-    use hbb_common::anyhow::anyhow;
-
     loop {
         if !crate::platform::is_prelogin() {
             break;
         }
         sleep(1.).await;
     }
-    let mut stream = None;
-    if let Ok(s) = crate::ipc::connect(1000, "_cm").await {
-        stream = Some(s);
-    }
-    if stream.is_none() {
-        let args = vec!["--cm"];
-        let run_done;
-        if crate::platform::is_root() {
-            let mut res = Ok(None);
-            for _ in 0..10 {
-                #[cfg(not(any(target_os = "linux")))]
-                {
-                    log::debug!("Start cm");
-                    res = crate::platform::run_as_user(args.clone());
-                }
-                #[cfg(target_os = "linux")]
-                {
-                    log::debug!("Start cm");
-                    res = crate::platform::run_as_user(args.clone(), None, None::<(&str, &str)>);
-                }
-                if res.is_ok() {
-                    break;
-                }
-                log::error!("Failed to run cm: {res:?}");
-                sleep(1.).await;
-            }
-            if let Some(task) = res? {
-                super::CHILD_PROCESS.lock().unwrap().push(task);
-            }
-            run_done = true;
-        } else {
-            run_done = false;
-        }
-        if !run_done {
-            log::debug!("Start cm");
-            super::CHILD_PROCESS
-                .lock()
-                .unwrap()
-                .push(crate::run_me(args)?);
-        }
-        for _ in 0..20 {
-            sleep(0.3).await;
-            if let Ok(s) = crate::ipc::connect(1000, "_cm").await {
-                stream = Some(s);
-                break;
-            }
-        }
-    }
-    if stream.is_none() {
-        bail!("Failed to connect to connection manager");
-    }
 
-    let mut stream = stream.ok_or(anyhow!("none stream"))?;
+    let mut stream = connect_or_launch_cm().await?;
+    let mut last_login: Option<ipc::Data> = None;
+    let mut received_cm_close = false;
+    let mut recovery_attempts: u8 = 0;
+    const MAX_CM_RECOVERY_ATTEMPTS: u8 = 3;
+
     loop {
         tokio::select! {
             res = stream.next() => {
                 match res {
                     Err(err) => {
+                        if !received_cm_close && recovery_attempts < MAX_CM_RECOVERY_ATTEMPTS {
+                            recovery_attempts += 1;
+                            log::warn!(
+                                "CM IPC dropped unexpectedly ({err}); reconnecting (attempt {recovery_attempts}/{MAX_CM_RECOVERY_ATTEMPTS})"
+                            );
+                            sleep(0.15).await;
+                            stream = connect_or_launch_cm().await?;
+                            if let Some(login) = last_login.as_ref() {
+                                stream.send(login).await?;
+                            }
+                            continue;
+                        }
                         return Err(err.into());
                     }
                     Ok(Some(data)) => {
                         match data {
-                            ipc::Data::ClickTime(_)=> {
+                            ipc::Data::ClickTime(_) => {
                                 let ct = CLICK_TIME.load(Ordering::SeqCst);
                                 let data = ipc::Data::ClickTime(ct);
                                 stream.send(&data).await?;
@@ -6851,25 +6899,68 @@ async fn start_ipc(
                                     conn_id,
                                 })?;
                             }
-                            _ => {
-                                tx_from_cm.send(data)?;
+                            other => {
+                                if matches!(other, ipc::Data::Close) {
+                                    received_cm_close = true;
+                                }
+                                #[cfg(target_os = "linux")]
+                                if matches!(other, ipc::Data::CmWindowClosed) {
+                                    received_cm_close = true;
+                                }
+                                tx_from_cm.send(other)?;
                             }
                         }
                     }
-                    _ => {}
+                    Ok(None) => {
+                        if received_cm_close {
+                            return Ok(());
+                        }
+                        if recovery_attempts < MAX_CM_RECOVERY_ATTEMPTS {
+                            recovery_attempts += 1;
+                            log::warn!(
+                                "CM IPC closed before session close; reconnecting (attempt {recovery_attempts}/{MAX_CM_RECOVERY_ATTEMPTS})"
+                            );
+                            sleep(0.15).await;
+                            stream = connect_or_launch_cm().await?;
+                            if let Some(login) = last_login.as_ref() {
+                                stream.send(login).await?;
+                            }
+                            continue;
+                        }
+                        bail!("Connection manager IPC closed unexpectedly");
+                    }
                 }
             }
             res = rx_to_cm.recv() => {
                 match res {
                     Some(data) => {
+                        let is_login = matches!(data, ipc::Data::Login { .. });
+                        if is_login {
+                            last_login = Some(data.clone());
+                        }
                         if let Data::FS(ipc::FS::WriteBlock{id,
                             file_num,
                             data,
                             compressed}) = data {
                                 stream.send(&Data::FS(ipc::FS::WriteBlock{id, file_num, data: Bytes::new(), compressed})).await?;
                                 stream.send_raw(data).await?;
-                        } else {
-                            stream.send(&data).await?;
+                        } else if let Err(err) = stream.send(&data).await {
+                            if !received_cm_close && recovery_attempts < MAX_CM_RECOVERY_ATTEMPTS {
+                                recovery_attempts += 1;
+                                log::warn!(
+                                    "CM IPC send failed ({err}); reconnecting (attempt {recovery_attempts}/{MAX_CM_RECOVERY_ATTEMPTS})"
+                                );
+                                sleep(0.15).await;
+                                stream = connect_or_launch_cm().await?;
+                                if !is_login {
+                                    if let Some(login) = last_login.as_ref() {
+                                        stream.send(login).await?;
+                                    }
+                                }
+                                stream.send(&data).await?;
+                            } else {
+                                return Err(err.into());
+                            }
                         }
                     }
                     None => {

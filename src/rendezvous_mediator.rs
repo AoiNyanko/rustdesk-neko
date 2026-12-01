@@ -1217,6 +1217,10 @@ impl RendezvousMediator {
         // nat_type to make the two agree.
         if relay_v4 {
             let uuid = Uuid::new_v4().to_string();
+            let offer_udp_relay = !local_proxy && !crate::is_udp_disabled();
+            let offer_quic_relay =
+                offer_udp_relay && crate::stream_transport::quic_listener_allowed();
+            let udp_attempt = if offer_udp_relay { 1 } else { 0 };
             return self
                 .create_relay(
                     ph.socket_addr.into(),
@@ -1228,9 +1232,9 @@ impl RendezvousMediator {
                     socket_addr_v6.clone(),
                     webrtc_sdp_answer.clone(),
                     meta,
-                    false,
-                    0,
-                    false,
+                    offer_udp_relay,
+                    udp_attempt,
+                    offer_quic_relay,
                 )
                 .await;
         }
@@ -1558,7 +1562,7 @@ async fn start_ipv6(
         );
         return Default::default();
     };
-    crate::test_ipv6().await;
+    crate::ensure_ipv6_ready(350).await;
     if let Some((socket, local_addr_v6)) = crate::get_ipv6_socket().await {
         let server = server.clone();
         tokio::spawn(async move {
@@ -1590,35 +1594,50 @@ async fn udp_nat_listen(
     let tm = Instant::now();
     let socket_cloned = socket.clone();
     let func = async {
-        socket.connect(peer_addr).await?;
-        let init_packet = crate::punch_udp(socket.clone(), true).await?;
-        // Direct QUIC shares the punched socket with KCP: a new controller sends a hello after
-        // the punch, and we answer with our one-time certificate fingerprint before starting QUIC.
-        if crate::stream_transport::quic_direct_enabled() {
-            if let Some(tid) = init_packet.as_deref().and_then(crate::quic_hello_tid) {
-                let material = crate::quic_stream::server_material()?;
-                let offer = crate::quic_offer(tid, material.fingerprint())?;
-                socket.send(&offer).await?;
-                drop(slot);
-                let stream = crate::quic_stream::accept_direct(
-                    material,
-                    socket,
-                    peer_addr,
-                    Duration::from_millis(CONNECT_TIMEOUT as _),
-                )
-                .await?;
-                return crate::server::create_tcp_connection(
-                    server, stream, peer_addr_v4, true, meta,
-                )
-                .await;
-            }
-        }
-        let stream = crate::kcp_stream::KcpStream::accept(
-            socket,
-            Duration::from_millis(CONNECT_TIMEOUT as _),
-            init_packet,
+        let accept_deadline = Instant::now() + Duration::from_millis(CONNECT_TIMEOUT as _);
+        let (actual_peer, mut init_packet) = crate::punch_udp_multiport(
+            socket.clone(),
+            peer_addr,
+            true,
+            peer_addr.is_ipv4(),
         )
         .await?;
+        // Direct QUIC shares the punched socket with KCP: a new controller sends a hello after
+        // the punch, and we answer with our one-time certificate fingerprint. If the controller
+        // falls back to KCP before sending a QUIC Initial packet, we transparently fall through
+        // to KCP accept on the same socket.
+        if crate::stream_transport::quic_listener_allowed() {
+            if let Some(tid) = init_packet.as_deref().and_then(crate::quic_hello_tid) {
+                let remaining = accept_deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    bail!("UDP punch accept timed out before QUIC offer");
+                }
+                match crate::quic_stream::accept_direct_after_hello(
+                    socket.clone(),
+                    actual_peer,
+                    tid,
+                    remaining,
+                )
+                .await?
+                {
+                    crate::quic_stream::DirectQuicAccept::Quic(stream) => {
+                        drop(slot);
+                        return crate::server::create_tcp_connection(
+                            server, stream, peer_addr_v4, true, meta,
+                        )
+                        .await;
+                    }
+                    crate::quic_stream::DirectQuicAccept::FallbackKcp(pkt) => {
+                        init_packet = pkt;
+                    }
+                }
+            }
+        }
+        let remaining = accept_deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            bail!("UDP punch accept timed out before KCP accept");
+        }
+        let stream = crate::kcp_stream::KcpStream::accept(socket, remaining, init_packet).await?;
         // The KCP session is up: from here it is a connection like any other and the connection
         // layer's own limits apply to it, so the place goes back for the next punch.
         drop(slot);

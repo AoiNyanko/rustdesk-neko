@@ -636,15 +636,25 @@ class QualityMonitor extends StatelessWidget {
                           "Delay",
                           "${qualityMonitorModel.data.delay == null ? '-' : (qualityMonitorModel.data.fps ?? "").replaceAll(' ', '').replaceAll('0', '').isEmpty ? 0 : qualityMonitorModel.data.delay}ms",
                           rightColor: Colors.green),
-                      _row("Raw loss", qualityMonitorModel.data.loss,
+                      _row(
+                          "Raw loss",
+                          qualityMonitorModel.data.loss == null
+                              ? '-'
+                              : "${qualityMonitorModel.data.loss}%",
                           rightColor:
                               _lossColor(qualityMonitorModel.data.loss)),
-                      _row("Repaired loss",
-                          qualityMonitorModel.data.repairedLoss,
+                      _row(
+                          "Repaired loss",
+                          qualityMonitorModel.data.repairedLoss == null
+                              ? '-'
+                              : "${qualityMonitorModel.data.repairedLoss}%",
                           rightColor: _lossColor(
                               qualityMonitorModel.data.repairedLoss)),
-                      _row("Application drop",
-                          qualityMonitorModel.data.applicationDrop,
+                      _row(
+                          "Application drop",
+                          qualityMonitorModel.data.applicationDrop == null
+                              ? '-'
+                              : "${qualityMonitorModel.data.applicationDrop}%",
                           rightColor: _lossColor(
                               qualityMonitorModel.data.applicationDrop)),
                       _row("Queue",

@@ -78,12 +78,14 @@ pub mod input {
     /// 2. Lack of pointer lock API in Sciter/TIS
     /// 3. No OS cursor control (hide/show/clip) FFI bindings in Sciter UI
     pub const MOUSE_TYPE_MOVE_RELATIVE: i32 = 5;
-    /// End relative mode immediately. Older receivers ignore this event type.
+    /// End relative/game mouse mode immediately. Older receivers ignore this event type.
     pub const MOUSE_TYPE_RELATIVE_END: i32 = 6;
+    /// Enter Game Mouse Mode (prefer gvinput VHID on Windows). Older receivers ignore this type
+    /// and continue processing subsequent MOUSE_TYPE_MOVE_RELATIVE events normally.
+    pub const MOUSE_TYPE_GAME_MODE_START: i32 = 7;
 
     /// Mask to extract the mouse event type from the mask field.
     /// The lower 3 bits contain the event type (MOUSE_TYPE_*), giving a valid range of 0-7.
-    /// Currently defined types use values 0-6; value 7 is reserved for future use.
     pub const MOUSE_TYPE_MASK: i32 = 0x7;
 
     pub const MOUSE_BUTTON_LEFT: i32 = 0x01;
@@ -2901,6 +2903,38 @@ pub async fn test_ipv6() -> Option<tokio::task::JoinHandle<()>> {
     }))
 }
 
+/// Runs IPv6 STUN discovery if not cached yet and waits briefly (bounded by `wait_ms`) so the
+/// first connection on a dual-stack host includes IPv6 without blocking IPv4-only networks.
+pub async fn ensure_ipv6_ready(wait_ms: u64) {
+    if let Some(handle) = test_ipv6().await {
+        let _ = tokio::time::timeout(Duration::from_millis(wait_ms), handle).await;
+    }
+}
+
+/// Bounded neighbor port offsets probed around a peer's observed UDP port when the primary
+/// mapping does not answer (e.g., linear/sequential port-shifting NAT).
+pub fn udp_punch_neighbor_ports(primary: u16) -> Vec<u16> {
+    if primary == 0 {
+        return Vec::new();
+    }
+    let mut ports = Vec::with_capacity(12);
+    for delta in 1u16..=8 {
+        if let Some(p) = primary.checked_add(delta) {
+            if p > 0 {
+                ports.push(p);
+            }
+        }
+    }
+    for delta in 1u16..=4 {
+        if let Some(p) = primary.checked_sub(delta) {
+            if p > 0 {
+                ports.push(p);
+            }
+        }
+    }
+    ports
+}
+
 // A punch packet carries a magic and a transaction id so a reply can be *proven* to answer this
 // probe. The punch it replaces sent a zero-length datagram and called the hole open on whatever
 // arrived next - which the rendezvous NAT test's own leftover replies satisfied instantly, so the
@@ -2982,6 +3016,102 @@ pub fn parse_quic_offer(packet: &[u8]) -> Option<(u64, &str)> {
 /// shorter than its header. A listener that stopped here would go mute while a peer whose own
 /// probe or answer was lost - the normal state of a hole that is still opening - kept probing an
 /// endpoint that works, until it timed out. So the listener stops on the peer's first real packet.
+/// Unconnected UDP hole-punch that probes `primary_peer` first and, when `allow_port_scan` is
+/// enabled (IPv4 NAT) and the primary mapping stays silent, probes a bounded neighbor port
+/// window on the same peer IP. Locks the socket via `connect(actual_peer)` as soon as a valid
+/// probe/ack/data packet arrives from `primary_peer.ip()`.
+pub async fn punch_udp_multiport(
+    socket: Arc<UdpSocket>,
+    primary_peer: SocketAddr,
+    listen: bool,
+    allow_port_scan: bool,
+) -> ResultType<(SocketAddr, Option<bytes::BytesMut>)> {
+    let tid = ((hbb_common::time_based_rand() as u64) << 32) | hbb_common::time_based_rand() as u64;
+    let probe = punch_packet(&PUNCH_PROBE, tid);
+    let mut data = [0u8; 1500];
+    while socket.try_recv_from(&mut data).is_ok() {}
+
+    let neighbor_addrs: Vec<SocketAddr> = if allow_port_scan {
+        udp_punch_neighbor_ports(primary_peer.port())
+            .into_iter()
+            .map(|p| SocketAddr::new(primary_peer.ip(), p))
+            .collect()
+    } else {
+        Vec::new()
+    };
+
+    let mut retry_interval = Duration::from_millis(20);
+    const MAX_INTERVAL: Duration = Duration::from_millis(200);
+    const MAX_TIME: Duration = Duration::from_secs(3);
+    let mut probes_sent = 0u32;
+    let mut probes_seen = 0u32;
+    let mut acked = false;
+    let mut active_peer = primary_peer;
+    let mut recv_errors = 0u32;
+    let _ = socket.send_to(&probe, active_peer).await;
+    probes_sent += 1;
+    let tm = Instant::now();
+    let deadline = tm + MAX_TIME;
+    let mut next_probe = tm + retry_interval;
+
+    loop {
+        tokio::select! {
+            _ = tokio::time::sleep_until(deadline) => {
+                bail!("UDP multiport punch is timed out, {probes_sent} probes sent, {probes_seen} probes received, acked: {acked}, {recv_errors} recv errors absorbed");
+            }
+            _ = tokio::time::sleep_until(next_probe) => {
+                let _ = socket.send_to(&probe, active_peer).await;
+                probes_sent += 1;
+                if !acked && probes_sent >= 2 && !neighbor_addrs.is_empty() {
+                    for &addr in &neighbor_addrs {
+                        let _ = socket.send_to(&probe, addr).await;
+                    }
+                }
+                retry_interval = std::cmp::min(retry_interval.mul_f64(1.5), MAX_INTERVAL);
+                next_probe = Instant::now() + retry_interval;
+            }
+            res = socket.recv_from(&mut data) => match res {
+                Err(e) => {
+                    recv_errors += 1;
+                    if recv_errors == 1 {
+                        log::debug!("UDP multiport punch recv error (treated as loss): {e}");
+                    }
+                    hbb_common::sleep(0.01).await;
+                }
+                Ok((n, from)) => {
+                    if from.ip() != primary_peer.ip() {
+                        continue;
+                    }
+                    let ack = punch_tid(&data[..n], &PUNCH_ACK);
+                    if ack == Some(tid) {
+                        active_peer = from;
+                        if !listen {
+                            socket.connect(from).await?;
+                            log::debug!(
+                                "UDP multiport punch confirmed to {from} in {:?}, {probes_sent} probes sent, {probes_seen} received",
+                                tm.elapsed()
+                            );
+                            return Ok((from, None));
+                        }
+                        acked = true;
+                    } else if let Some(peer_tid) = punch_tid(&data[..n], &PUNCH_PROBE) {
+                        probes_seen += 1;
+                        active_peer = from;
+                        let _ = socket.send_to(&punch_packet(&PUNCH_ACK, peer_tid), from).await;
+                    } else if ack.is_none() && n > 0 {
+                        socket.connect(from).await?;
+                        log::debug!(
+                            "UDP multiport punch confirmed to {from} by {n} bytes of peer data in {:?}, {probes_sent} probes sent",
+                            tm.elapsed()
+                        );
+                        return Ok((from, Some(bytes::BytesMut::from(&data[..n]))));
+                    }
+                }
+            }
+        }
+    }
+}
+
 pub async fn punch_udp(
     socket: Arc<UdpSocket>,
     listen: bool,
@@ -3713,5 +3843,31 @@ mod tests {
         assert_eq!(parse_quic_offer(&offer), Some((tid, fingerprint.as_str())));
         assert!(quic_offer(7, "short").is_err());
         assert!(parse_quic_offer(&hello).is_none());
+    }
+
+    #[tokio::test]
+    async fn punch_udp_multiport_discovers_shifted_peer_port() {
+        let client = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let server = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let server_addr = server.local_addr().unwrap();
+        let client_addr = client.local_addr().unwrap();
+
+        // Simulate a NAT port shift: controller expects `server_addr.port() - 3` as primary,
+        // while the host actually answers on `server_addr.port()` (+3 offset).
+        let shifted_primary = SocketAddr::new(server_addr.ip(), server_addr.port().saturating_sub(3));
+        assert!(udp_punch_neighbor_ports(shifted_primary.port()).contains(&server_addr.port()));
+
+        let server_task = tokio::spawn(async move {
+            punch_udp_multiport(server, client_addr, true, true).await
+        });
+        let (matched_peer, _) = punch_udp_multiport(client.clone(), shifted_primary, false, true)
+            .await
+            .unwrap();
+        assert_eq!(matched_peer, server_addr);
+        // Send one data byte so listener completes.
+        client.send(b"hello").await.unwrap();
+        let (seen_client, init) = server_task.await.unwrap().unwrap();
+        assert_eq!(seen_client, client_addr);
+        assert_eq!(init.unwrap().as_ref(), b"hello");
     }
 }

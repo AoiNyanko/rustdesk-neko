@@ -166,8 +166,8 @@ class ServerModel with ChangeNotifier {
         } else {
           if (_clients.isEmpty) {
             hideCmWindow();
-            if (_zeroClientLengthCounter++ == 12) {
-              // 6 second
+            if (_zeroClientLengthCounter++ == 4) {
+              // 2 seconds fallback
               windowManager.close();
             }
           } else {
@@ -534,6 +534,9 @@ class ServerModel with ChangeNotifier {
 
   void addConnection(Map<String, dynamic> evt) {
     try {
+      _zeroClientLengthCounter = 0;
+      cmHiddenTimer?.cancel();
+      cmHiddenTimer = null;
       final client = Client.fromJson(jsonDecode(evt["client"]));
       if (client.authorized) {
         parent.target?.dialogManager.dismissByTag(getLoginDialogTag(client.id));
@@ -567,7 +570,7 @@ class ServerModel with ChangeNotifier {
         tabController.remove(index_disconnected);
       }
       if (desktopType == DesktopType.cm && !hideCm) {
-        showCmWindow();
+        showCmWindow(forceRestore: true);
       }
       scrollToBottom();
       notifyListeners();
@@ -588,10 +591,13 @@ class ServerModel with ChangeNotifier {
     Future.delayed(Duration.zero, () async {
       if (!hideCm) windowOnTop(null);
     });
-    // Only do the hidden task when on Desktop.
-    if (client.authorized && isDesktop) {
+    // Only do the hidden task when on Desktop and no client is waiting for approval.
+    if (client.authorized && isDesktop && !_clients.any((c) => !c.authorized)) {
+      cmHiddenTimer?.cancel();
       cmHiddenTimer = Timer(const Duration(seconds: 3), () {
-        if (!hideCm) windowManager.minimize();
+        if (!hideCm && !_clients.any((c) => !c.authorized)) {
+          windowManager.minimize();
+        }
         cmHiddenTimer = null;
       });
     }
@@ -720,7 +726,7 @@ class ServerModel with ChangeNotifier {
         parent.target?.dialogManager.dismissByTag(getLoginDialogTag(id));
         parent.target?.invokeMethod("cancel_notification", id);
       }
-      if (desktopType == DesktopType.cm && _clients.isEmpty) {
+      if (desktopType == DesktopType.cm && _clients.isEmpty && !close) {
         hideCmWindow();
       }
       if (isAndroid) androidUpdatekeepScreenOn();
@@ -734,12 +740,18 @@ class ServerModel with ChangeNotifier {
   /// peers to go. The sessions end either way; only the close reason differs, and with it
   /// whether the peer is allowed to reconnect. See `ipc::Data::CmWindowClosed`.
   Future<void> closeAll({bool byOperator = true}) async {
+    final hadClients = _clients.isNotEmpty;
     await Future.wait(_clients.map((client) => byOperator
         ? bind.cmCloseConnection(connId: client.id)
         : bind.cmCloseConnectionWindow(connId: client.id)));
     _clients.clear();
     tabController.state.value.tabs.clear();
     if (isAndroid) androidUpdatekeepScreenOn();
+    if (hadClients && isWindows) {
+      // Allow the async CM IPC task to flush Data::Close over the named pipe before
+      // the CM process exits; otherwise the service treats EOF as an unexpected CM crash.
+      await Future.delayed(const Duration(milliseconds: 120));
+    }
   }
 
   void jumpTo(int id) {

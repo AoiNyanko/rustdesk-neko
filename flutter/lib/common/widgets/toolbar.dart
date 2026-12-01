@@ -933,6 +933,43 @@ Future<List<TRadioMenu<String>>> toolbarCodec(
   ], ownedActionIds: _kToolbarCodecActionIds);
 }
 
+Future<List<TRadioMenu<String>>> toolbarStreamProfile(
+    BuildContext context, String id, FFI ffi) async {
+  final sessionId = ffi.sessionId;
+  final current = await bind.sessionGetOption(
+          sessionId: sessionId, arg: 'stream-profile-session') ??
+      '';
+  final configuredDefault =
+      bind.mainGetUserDefaultOption(key: 'stream-profile').trim();
+  final defaultLabel =
+      configuredDefault.isEmpty ? 'native' : configuredDefault;
+
+  onChanged(String? value) async {
+    if (value == null) return;
+    await bind.sessionPeerOption(
+        sessionId: sessionId, name: 'stream-profile-session', value: value);
+  }
+
+  TRadioMenu<String> radio(String label, String value) {
+    return TRadioMenu<String>(
+      child: Text(label),
+      value: value,
+      groupValue: current,
+      onChanged: onChanged,
+    );
+  }
+
+  return [
+    radio('${translate('Default')} ($defaultLabel)', ''),
+    radio(translate('Native (shared encoder)'), 'native'),
+    radio(translate('Auto (adaptive)'), 'auto'),
+    radio('2160p', '2160p'),
+    radio('1440p', '1440p'),
+    radio('1080p', '1080p'),
+    radio('720p', '720p'),
+  ];
+}
+
 Future<List<TToggleMenu>> toolbarCursor(
     BuildContext context, String id, FFI ffi) async {
   List<TToggleMenu> v = [];
@@ -1367,7 +1404,9 @@ List<TToggleMenu> toolbarKeyboardToggles(FFI ffi) {
       !ffiModel.viewOnly &&
       ffi.inputModel.isRelativeMouseModeSupported) {
     v.add(TToggleMenu(
-        value: ffi.inputModel.relativeMouseMode.value,
+        value: ffi.inputModel.relativeMouseMode.value &&
+            !ffi.inputModel.gameMouseMode.value,
+        actionId: kShortcutActionToggleRelativeMouseMode,
         onChanged: (value) {
           if (value == null) return;
           final previousValue = ffi.inputModel.relativeMouseMode.value;
@@ -1378,6 +1417,20 @@ List<TToggleMenu> toolbarKeyboardToggles(FFI ffi) {
           }
         },
         child: Text(translate('Relative mouse mode'))));
+    v.add(TToggleMenu(
+        value: ffi.inputModel.relativeMouseMode.value &&
+            ffi.inputModel.gameMouseMode.value,
+        onChanged: (value) {
+          if (value == null) return;
+          final previousValue = ffi.inputModel.relativeMouseMode.value;
+          final previousGameMode = ffi.inputModel.gameMouseMode.value;
+          final success = ffi.inputModel.setGameMouseMode(value);
+          if (!success) {
+            ffi.inputModel.relativeMouseMode.value = previousValue;
+            ffi.inputModel.gameMouseMode.value = previousGameMode;
+          }
+        },
+        child: Text(translate('Game mouse mode'))));
   }
 
   // reverse mouse wheel

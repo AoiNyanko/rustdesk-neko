@@ -1,11 +1,13 @@
 // original cm window in Sciter version.
 
 import 'dart:async';
+import 'dart:io';
 import 'dart:math';
 
 import 'package:flutter/material.dart';
 import 'package:flutter_hbb/common/widgets/audio_input.dart';
 import 'package:flutter_hbb/consts.dart';
+import 'package:flutter_hbb/main.dart';
 import 'package:flutter_hbb/desktop/widgets/tabbar_widget.dart';
 import 'package:flutter_hbb/models/chat_model.dart';
 import 'package:flutter_hbb/models/cm_file_model.dart';
@@ -21,6 +23,7 @@ import '../../common/widgets/chat_page.dart';
 import '../../models/file_model.dart';
 import '../../models/platform_model.dart';
 import '../../models/server_model.dart';
+import '../../models/state_model.dart';
 
 /// Set only by this window's own close control, and only once the user has confirmed. Any other
 /// way the window can go - a session logout closing every window, the window manager, a native
@@ -40,6 +43,8 @@ class DesktopServerPage extends StatefulWidget {
 class _DesktopServerPageState extends State<DesktopServerPage>
     with WindowListener, AutomaticKeepAliveClientMixin {
   final tabController = gFFI.serverModel.tabController;
+  bool _closingCm = false;
+  Timer? _forceExitTimer;
 
   _DesktopServerPageState() {
     gFFI.ffiModel.updateEventListener(gFFI.sessionId, "");
@@ -57,29 +62,85 @@ class _DesktopServerPageState extends State<DesktopServerPage>
 
   @override
   void dispose() {
+    _forceExitTimer?.cancel();
     windowManager.removeListener(this);
     super.dispose();
   }
 
   @override
-  void onWindowClose() {
-    // Other platforms keep the old behaviour exactly: the ambiguity this guards against is a
-    // Linux session logout, which closes every window in the session.
-    final byOperator = _cmClosedByOperator || !isLinux;
-    Future.wait([gFFI.serverModel.closeAll(byOperator: byOperator), gFFI.close()]).then((_) {
+  void onWindowMinimize() {
+    stateGlobal.setMinimized(true);
+    super.onWindowMinimize();
+  }
+
+  @override
+  void onWindowRestore() {
+    stateGlobal.setMinimized(false);
+    super.onWindowRestore();
+  }
+
+  void _closeCmWindowNow({bool fromEmptyTabs = false}) {
+    if (_closingCm) {
+      return;
+    }
+    if (fromEmptyTabs && gFFI.serverModel.clients.isNotEmpty) {
+      return;
+    }
+    _closingCm = true;
+    Future<void> teardown() async {
+      if (!fromEmptyTabs) {
+        // Other platforms keep the old behaviour exactly: the ambiguity this guards against is a
+        // Linux session logout, which closes every window in the session.
+        final byOperator = _cmClosedByOperator || !isLinux;
+        await Future.wait(
+            [gFFI.serverModel.closeAll(byOperator: byOperator), gFFI.close()]);
+      }
+      if (fromEmptyTabs && gFFI.serverModel.clients.isNotEmpty) {
+        _closingCm = false;
+        showCmWindow(forceRestore: true);
+        return;
+      }
       if (isMacOS) {
         RdPlatformChannel.instance.terminate();
+      } else if (isWindows) {
+        await windowManager.setPreventClose(false);
+        if (fromEmptyTabs && gFFI.serverModel.clients.isNotEmpty) {
+          _closingCm = false;
+          await windowManager.setPreventClose(true);
+          showCmWindow(forceRestore: true);
+          return;
+        }
+        await windowManager.close();
+        // Safety net if Windows WM_CLOSE stalls while the CM window is minimized/hidden,
+        // so \\.\pipe\RustDesk\query_cm is never left occupied by a lingering CM process.
+        // Once windowManager.close() has started tearing down the HWND, exit promptly so
+        // any concurrent reconnect in `start_ipc` immediately spawns a fresh visible CM.
+        _forceExitTimer?.cancel();
+        _forceExitTimer = Timer(const Duration(milliseconds: 300), () {
+          exit(0);
+        });
       } else {
-        windowManager.setPreventClose(false);
-        windowManager.close();
+        await windowManager.setPreventClose(false);
+        await windowManager.close();
       }
-    });
+    }
+
+    teardown();
+  }
+
+  @override
+  void onWindowClose() {
+    _closeCmWindowNow();
     super.onWindowClose();
   }
 
   void onRemoveId(String id) {
     if (tabController.state.value.tabs.isEmpty) {
-      windowManager.close();
+      if (isWindows) {
+        _closeCmWindowNow(fromEmptyTabs: true);
+      } else {
+        windowManager.close();
+      }
     }
   }
 

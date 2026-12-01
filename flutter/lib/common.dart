@@ -737,8 +737,9 @@ Future<void> windowOnTop(int? id) async {
   print("Bring window '$id' on top");
   if (id == null) {
     // main window
-    if (stateGlobal.isMinimized) {
+    if (stateGlobal.isMinimized || await windowManager.isMinimized()) {
       await windowManager.restore();
+      stateGlobal.setMinimized(false);
     }
     await windowManager.show();
     await windowManager.focus();

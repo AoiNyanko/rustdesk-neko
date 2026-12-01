@@ -303,7 +303,7 @@ void runConnectionManagerScreen() async {
 
 bool _isCmReadyToShow = false;
 
-showCmWindow({bool isStartup = false}) async {
+showCmWindow({bool isStartup = false, bool forceRestore = false}) async {
   if (isStartup) {
     WindowOptions windowOptions = getHiddenTitleBarWindowOptions(
         size: kConnectionManagerWindowSizeClosedChat, alwaysOnTop: true);
@@ -319,13 +319,21 @@ showCmWindow({bool isStartup = false}) async {
         kConnectionManagerWindowSizeClosedChat, Alignment.topRight);
     _isCmReadyToShow = true;
   } else if (_isCmReadyToShow) {
-    if (await windowManager.getOpacity() != 1) {
-      await windowManager.setOpacity(1);
-      await windowManager.focus();
-      await windowManager.minimize(); //needed
+    final hidden = await windowManager.getOpacity() != 1;
+    final minimized = await windowManager.isMinimized();
+    if (hidden || (forceRestore && minimized)) {
+      if (minimized) {
+        await windowManager.restore();
+        stateGlobal.setMinimized(false);
+      }
+      if (hidden) {
+        await windowManager.setOpacity(1);
+      }
       await windowManager.setSizeAlignment(
           kConnectionManagerWindowSizeClosedChat, Alignment.topRight);
-      windowOnTop(null);
+      await windowOnTop(null);
+    } else if (forceRestore) {
+      await windowOnTop(null);
     }
   }
 }

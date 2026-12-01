@@ -71,6 +71,7 @@ pub(super) fn annotate_video_frame(vf: &mut VideoFrame, width: usize, height: us
 pub(super) struct FrameEncodeResult {
     pub(super) send_conn_ids: HashSet<i32>,
     pub(super) vpx_no_output: bool,
+    pub(super) encoded_bytes: u64,
 }
 
 pub(super) struct StaticRefresh<'a> {

@@ -492,16 +492,21 @@ impl VideoRenderer {
         }
 
         if info.size.0 != rgba.w || info.size.1 != rgba.h {
-            log::error!(
-                "width/height mismatch: ({},{}) != ({},{})",
-                info.size.0,
-                info.size.1,
-                rgba.w,
-                rgba.h
-            );
-            // Peer info's handling is async and may be late than video frame's handling
-            // Allow peer info not set, but not allow wrong width/height for correct local cursor position
-            if info.size != (0, 0) {
+            // Independent stream profiles (e.g. Auto / 1080p / 720p on a 2560x1600 monitor)
+            // intentionally deliver downscaled frames whose dimensions are smaller than the
+            // host desktop's DisplayInfo size. Only reject frames that exceed the expected
+            // display dimensions (stale frames from a larger display during monitor switches)
+            // or have invalid zero dimensions.
+            let valid_scaled_frame =
+                rgba.w > 0 && rgba.h > 0 && rgba.w <= info.size.0 && rgba.h <= info.size.1;
+            if info.size != (0, 0) && !valid_scaled_frame {
+                log::error!(
+                    "width/height mismatch: ({},{}) != ({},{})",
+                    info.size.0,
+                    info.size.1,
+                    rgba.w,
+                    rgba.h
+                );
                 return false;
             }
         }
@@ -734,7 +739,7 @@ impl InvokeUiSession for FlutterHandler {
                     &status.codec_format.map_or(NULL, |it| it.to_string()),
                 ),
                 ("chroma", &status.chroma.map_or(NULL, |it| it.to_string())),
-                ("loss", &status.loss.map_or(NULL, |it| it.to_string())),
+                ("loss", &status.loss.map_or(NULL, |it| format!("{it:.3}"))),
                 ("transport", &status.transport.map_or(NULL, |it| it)),
                 ("direct", &status.direct.map_or(NULL, |it| it.to_string())),
                 ("ipv6", &status.ipv6.map_or(NULL, |it| it.to_string())),

@@ -496,8 +496,10 @@ impl Client {
 
         // Same relay gate as the v6 socket below: under any forced relay the v6 punch cannot
         // be used, so probing v6 reachability is wasted work on every such connection.
+        // Wait briefly for first-time IPv6 STUN discovery so the very first session on a
+        // dual-stack host includes IPv6 alongside IPv4 without stalling IPv4-only networks.
         if crate::get_ipv6_punch_enabled() && !interface.is_force_relay() {
-            crate::test_ipv6().await;
+            crate::ensure_ipv6_ready(350).await;
         }
 
         let (stop_udp_tx, stop_udp_rx) = oneshot::channel::<()>();
@@ -612,20 +614,22 @@ impl Client {
             .await
         }
         .boxed();
-        if has_webrtc_offerer {
-            return race_transports_prefer_webrtc(
-                preferred_fut,
-                vec![fallback_fut],
-                Self::relay_fallback_delay_ms(),
-                |result| result.0 .1,
-            )
-            .await;
-        }
-        let connect_futures = vec![preferred_fut, fallback_fut];
-        match select_ok(connect_futures).await {
-            Ok(conn) => Ok((conn.0 .0, conn.0 .1, conn.0 .2)),
-            Err(e) => Err(e),
-        }
+        // When native UDP or WebRTC is racing against the pure-TCP fallback, hold a relayed
+        // result from the fallback long enough for the native UDP/IPv6/WebRTC punch to finish
+        // instead of letting a fast-failing TCP punch's relay cancel it once `direct_failures > 0`
+        // shrinks TCP's connect timeout. Direct TCP P2P still wins immediately.
+        let outer_relay_delay_ms = if native_pref || has_webrtc_offerer {
+            Self::relay_fallback_delay_ms().max(Self::WEBRTC_CONNECT_FLOOR_MS)
+        } else {
+            Self::relay_fallback_delay_ms()
+        };
+        race_transports_prefer_webrtc(
+            preferred_fut,
+            vec![fallback_fut],
+            outer_relay_delay_ms,
+            |result| result.0 .1,
+        )
+        .await
     }
 
     fn is_expected_webrtc_ice_candidate(ice: &IceCandidate, session_key: &str) -> bool {
@@ -667,10 +671,10 @@ impl Client {
     /// user lowering that knob does not also abort WebRTC setup early.
     const WEBRTC_CONNECT_FLOOR_MS: u64 = 2500;
 
-    /// Happy-Eyeballs-style IPv4 head start: when both families are present, the IPv4 punch
-    /// begins at most this long after the first IPv6 candidate, so IPv6 is not preempted by a
-    /// faster IPv4 mapping.
-    const IPV4_AFTER_IPV6_DELAY_MS: u64 = 200;
+    /// Dual-stack IPv4/IPv6 race delay: 0ms lets both families race concurrently so the
+    /// OS/network picks whichever direct path completes first without artificially penalizing
+    /// IPv4 or requiring IPv6.
+    const IPV4_AFTER_IPV6_DELAY_MS: u64 = 0;
 
     /// The total budget for racing every direct candidate before handing over to the relay. The
     /// individual per-leg timeouts (`connect_timeout`, the WebRTC floor) can exceed this on slow
@@ -1082,8 +1086,20 @@ impl Client {
                             let s = udp.0.take();
                             if udp_nat_port > 0 && ph.is_udp && s.is_some() {
                                 if let Some(s) = s {
-                                    allow_err!(s.connect(peer_addr).await);
-                                    udp.0 = Some(s);
+                                    // Keep the IPv4 UDP punch socket unconnected until
+                                    // `punch_udp_multiport` confirms the peer's actual NAT port,
+                                    // so replies from a shifted port are not dropped by the OS.
+                                    let family_matches = s
+                                        .local_addr()
+                                        .map(|a| a.is_ipv4() == peer_addr.is_ipv4())
+                                        .unwrap_or(false);
+                                    if family_matches {
+                                        udp.0 = Some(s);
+                                    } else {
+                                        log::debug!(
+                                            "udp punch socket family mismatch for peer {peer_addr}"
+                                        );
+                                    }
                                 }
                             }
                             let s = ipv6.0.take();
@@ -1091,8 +1107,12 @@ impl Client {
                                 let addr = AddrMangle::decode(&ph.socket_addr_v6);
                                 if addr.port() > 0 {
                                     if let Some(s) = s {
-                                        allow_err!(s.connect(addr).await);
-                                        ipv6.0 = Some(s);
+                                        match s.connect(addr).await {
+                                            Ok(()) => ipv6.0 = Some(s),
+                                            Err(err) => log::debug!(
+                                                "ipv6 punch socket connect({addr}) failed: {err}"
+                                            ),
+                                        }
                                     }
                                 }
                             }
@@ -1115,7 +1135,7 @@ impl Client {
                                     connect_futures.push(
                                         async move {
                                             let (conn, kcp, typ, family) =
-                                                udp_nat_connect(s, CONNECT_TIMEOUT, IpFamily::V6).await?;
+                                                udp_nat_connect(s, None, CONNECT_TIMEOUT, IpFamily::V6).await?;
                                             Ok((conn, kcp, typ, true, family))
                                         }
                                         .boxed(),
@@ -1240,6 +1260,18 @@ impl Client {
                                 )
                                 .await
                             }
+                        } else if !interface.is_policy_relay() && connect_futures.len() > 1 {
+                            // Hold an already-ready relay for the 600 ms preference window so a
+                            // direct IPv6 P2P attempt in flight is not preempted by a fast TCP
+                            // relay connect.
+                            let preferred = connect_futures.remove(0);
+                            race_transports_prefer_webrtc(
+                                preferred,
+                                connect_futures,
+                                Self::relay_fallback_delay_ms(),
+                                |result| result.3,
+                            )
+                            .await
                         } else {
                             // Run all connection attempts concurrently, take the first success.
                             select_ok(connect_futures).await.map(|r| r.0)
@@ -1489,6 +1521,8 @@ impl Client {
         let direct_failures = interface.get_lch().read().unwrap().direct_failures;
         let mut connect_timeout = 0;
         const MIN: u64 = 1000;
+        const UDP_PUNCH_MIN: u64 = 2000;
+        let has_udp_punch = udp_socket_nat.is_some() || udp_socket_v6.is_some();
         if is_local || peer_nat_type == NatType::SYMMETRIC {
             connect_timeout = MIN;
         } else {
@@ -1514,8 +1548,9 @@ impl Client {
                     connect_timeout = punch_time_used * (n as u64);
                 }
             }
-            if connect_timeout < MIN {
-                connect_timeout = MIN;
+            let min_timeout = if has_udp_punch { UDP_PUNCH_MIN } else { MIN };
+            if connect_timeout < min_timeout {
+                connect_timeout = min_timeout;
             }
         }
         log::info!("peer address: {}, timeout: {}", peer, connect_timeout);
@@ -1551,7 +1586,8 @@ impl Client {
                         tokio::time::sleep(head_start).await;
                     }
                     let (conn, kcp, typ, family) =
-                        udp_nat_connect(udp_socket_nat, connect_timeout, IpFamily::V4).await?;
+                        udp_nat_connect(udp_socket_nat, Some(peer), connect_timeout, IpFamily::V4)
+                            .await?;
                     Ok((conn, kcp, typ, true, family))
                 }
                 .boxed(),
@@ -1562,7 +1598,7 @@ impl Client {
             direct_futures.push(
                 async move {
                     let (conn, kcp, typ, family) =
-                        udp_nat_connect(udp_socket_v6, connect_timeout, IpFamily::V6).await?;
+                        udp_nat_connect(udp_socket_v6, None, connect_timeout, IpFamily::V6).await?;
                     Ok((conn, kcp, typ, true, family))
                 }
                 .boxed(),
@@ -1933,6 +1969,8 @@ impl Client {
         quic: bool,
         quic_fingerprint: &str,
     ) -> ResultType<(Stream, Option<KcpStream>, TransportKind)> {
+        const UDP_RELAY_HANDSHAKE_TIMEOUT: Duration = Duration::from_millis(1200);
+        let mut udp_relay_timed_out = false;
         if quic && udp_attempt != 0 && !quic_fingerprint.is_empty() {
             match hbb_common::udp_relay::resolve_relay_udp(
                 &relay_server,
@@ -1943,25 +1981,28 @@ impl Client {
             .await
             {
                 Ok(relay_udp_addr) => {
-                    let quic_timeout = Duration::from_millis(CONNECT_TIMEOUT as _);
                     match tokio::time::timeout(
-                        quic_timeout + Duration::from_secs(1),
+                        UDP_RELAY_HANDSHAKE_TIMEOUT + Duration::from_millis(300),
                         crate::quic_stream::connect_via_udp_relay(
                             relay_udp_addr,
                             &uuid,
                             key,
                             udp_attempt,
                             quic_fingerprint,
-                            quic_timeout,
+                            UDP_RELAY_HANDSHAKE_TIMEOUT,
                         ),
                     )
                     .await
                     {
                         Ok(Ok(stream)) => return Ok((stream, None, TransportKind::QuicRelay)),
                         Ok(Err(err)) => {
+                            if err.to_string().to_ascii_lowercase().contains("timed out") {
+                                udp_relay_timed_out = true;
+                            }
                             log::warn!("QUIC relay failed, trying the next relay transport: {err}");
                         }
                         Err(_) => {
+                            udp_relay_timed_out = true;
                             log::warn!("QUIC relay handshake timed out, trying the next relay transport");
                         }
                     }
@@ -1971,7 +2012,14 @@ impl Client {
                 }
             }
         }
-        if udp && udp_attempt != 0 {
+        if udp && udp_attempt != 0 && !udp_relay_timed_out {
+            // Whenever the host advertised QUIC (`!quic_fingerprint.is_empty()`), it listens
+            // for QUIC on `udp_attempt` and concurrently for KCP on `udp_attempt + 1`.
+            let kcp_attempt = if !quic_fingerprint.is_empty() {
+                udp_attempt.wrapping_add(1).max(1)
+            } else {
+                udp_attempt
+            };
             match hbb_common::udp_relay::resolve_relay_udp(
                 &relay_server,
                 RELAY_PORT as u16,
@@ -1985,8 +2033,8 @@ impl Client {
                         relay_udp_addr,
                         &uuid,
                         key,
-                        udp_attempt,
-                        Duration::from_millis(CONNECT_TIMEOUT as _),
+                        kcp_attempt,
+                        UDP_RELAY_HANDSHAKE_TIMEOUT,
                     )
                     .await
                     {
@@ -2908,6 +2956,7 @@ pub struct VideoHandler {
     _display: usize, // useful for debug
     fail_counter: usize,
     first_frame: bool,
+    last_encoded_size: (i32, i32),
 }
 
 impl VideoHandler {
@@ -2940,6 +2989,20 @@ impl VideoHandler {
             _display,
             fail_counter: 0,
             first_frame: true,
+            last_encoded_size: (0, 0),
+        }
+    }
+
+    fn video_frame_has_key_frame(vf: &VideoFrame) -> bool {
+        match &vf.union {
+            Some(
+                video_frame::Union::Vp8s(frames)
+                | video_frame::Union::Vp9s(frames)
+                | video_frame::Union::Av1s(frames)
+                | video_frame::Union::H264s(frames)
+                | video_frame::Union::H265s(frames),
+            ) => frames.frames.iter().any(|frame| frame.key),
+            _ => false,
         }
     }
 
@@ -2952,8 +3015,27 @@ impl VideoHandler {
         chroma: &mut Option<Chroma>,
     ) -> ResultType<bool> {
         let format = CodecFormat::from(&vf);
-        if format != self.decoder.format() {
+        let encoded_size = (vf.encoded_width, vf.encoded_height);
+        let size_changed = encoded_size.0 > 0
+            && encoded_size.1 > 0
+            && self.last_encoded_size != (0, 0)
+            && self.last_encoded_size != encoded_size;
+        if format != self.decoder.format() || size_changed {
+            if !Self::video_frame_has_key_frame(&vf) {
+                log::debug!(
+                    "ignore non-keyframe for stream switch {:?} {:?} -> {:?} {:?} on display #{}",
+                    self.decoder.format(),
+                    self.last_encoded_size,
+                    format,
+                    encoded_size,
+                    self._display
+                );
+                return Ok(false);
+            }
             self.reset(Some(format));
+        }
+        if encoded_size.0 > 0 && encoded_size.1 > 0 {
+            self.last_encoded_size = encoded_size;
         }
         match &vf.union {
             Some(frame) => {
@@ -3010,6 +3092,7 @@ impl VideoHandler {
         self.decoder = Decoder::new(format, luid);
         self.fail_counter = 0;
         self.first_frame = true;
+        self.last_encoded_size = (0, 0);
     }
 
     /// Start or stop screen record.
@@ -3144,6 +3227,8 @@ pub struct LoginConfigHandler {
     pub enable_trusted_devices: bool,
     pub record_state: bool,
     pub record_permission: bool,
+    /// Ephemeral one-shot stream resolution override for the current session only (never saved to disk).
+    pub session_stream_profile: Option<String>,
 }
 
 impl Deref for LoginConfigHandler {
@@ -5864,15 +5949,25 @@ async fn test_udp_uat(
 #[inline]
 async fn udp_nat_connect(
     socket: Arc<UdpSocket>,
+    peer_addr: Option<SocketAddr>,
     ms_timeout: u64,
     family: IpFamily,
 ) -> ResultType<(Stream, Option<KcpStream>, TransportKind, IpFamily)> {
-    crate::punch_udp(socket.clone(), false)
-        .await
-        .map_err(|err| {
-            log::debug!("{err}");
-            anyhow!(err)
-        })?;
+    if let Some(peer_addr) = peer_addr {
+        crate::punch_udp_multiport(socket.clone(), peer_addr, false, family == IpFamily::V4)
+            .await
+            .map_err(|err| {
+                log::debug!("{err}");
+                anyhow!(err)
+            })?;
+    } else {
+        crate::punch_udp(socket.clone(), false)
+            .await
+            .map_err(|err| {
+                log::debug!("{err}");
+                anyhow!(err)
+            })?;
+    }
     if crate::stream_transport::quic_direct_enabled() {
         match direct_quic_connect(socket.clone(), std::time::Duration::from_millis(ms_timeout))
             .await

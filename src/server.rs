@@ -434,43 +434,106 @@ async fn create_relay_connection_(
     } else {
         None
     };
-    if let (Some(material), Some(relay_udp_addr)) = (quic_material, relay_udp_addr) {
-        match crate::quic_stream::accept_via_udp_relay(
-            material,
-            relay_udp_addr,
-            &uuid,
-            &licence_key,
-            udp_attempt,
-            std::time::Duration::from_millis(CONNECT_TIMEOUT as _),
-        )
-        .await
-        {
-            Ok(stream) => {
-                create_tcp_connection(server, stream, peer_addr, secure, meta).await?;
-                return Ok(());
-            }
-            Err(err) => {
-                log::warn!("QUIC relay accept failed, trying KCP/TCP: {err}");
-            }
-        }
-    }
+    const UDP_RELAY_HANDSHAKE_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(2500);
+    const TCP_RELAY_HEADSTART_DELAY: std::time::Duration = std::time::Duration::from_millis(200);
     if let Some(relay_udp_addr) = relay_udp_addr {
-        match crate::kcp_stream::KcpStream::accept_via_udp_relay(
-            relay_udp_addr,
-            &uuid,
-            &licence_key,
-            udp_attempt,
-            std::time::Duration::from_millis(CONNECT_TIMEOUT as _),
-        )
-        .await
+        let quic_offered = quic_material.is_some();
+        let kcp_attempt = if quic_offered {
+            udp_attempt.wrapping_add(1).max(1)
+        } else {
+            udp_attempt
+        };
+        // Start TCP relay fallback in parallel after a short headstart so old controllers
+        // (which ignore UDP/QUIC relay fields) or servers without UDP_RELAY=1 never stall
+        // behind the UDP handshake timeout. If QUIC or KCP relay wins first, abort the
+        // unused TCP relay task before any LoginRequest is exchanged.
+        let tcp_server = server.clone();
+        let tcp_relay_server = relay_server.clone();
+        let tcp_licence_key = licence_key.clone();
+        let tcp_uuid = uuid.clone();
+        let tcp_meta = meta.clone();
+        let tcp_handle = tokio::spawn(async move {
+            tokio::time::sleep(TCP_RELAY_HEADSTART_DELAY).await;
+            let mut stream = match socket_client::connect_tcp(
+                socket_client::ipv4_to_ipv6(tcp_relay_server, ipv4 || use_ws_proxy),
+                CONNECT_TIMEOUT,
+            )
+            .await
+            {
+                Ok(s) => s,
+                Err(err) => {
+                    log::debug!("parallel TCP relay fallback connect failed: {err}");
+                    return;
+                }
+            };
+            let mut msg_out = RendezvousMessage::new();
+            msg_out.set_request_relay(RequestRelay {
+                licence_key: tcp_licence_key,
+                uuid: tcp_uuid,
+                ..Default::default()
+            });
+            if let Err(err) = stream.send(&msg_out).await {
+                log::debug!("parallel TCP relay fallback RequestRelay failed: {err}");
+                return;
+            }
+            if let Err(err) =
+                create_tcp_connection(tcp_server, stream, peer_addr, secure, tcp_meta).await
+            {
+                log::debug!("parallel TCP relay fallback session ended: {err}");
+            }
+        });
+
+        let mut udp_futs: Vec<
+            std::pin::Pin<
+                Box<
+                    dyn std::future::Future<
+                            Output = ResultType<(Stream, Option<crate::kcp_stream::KcpStream>)>,
+                        > + Send,
+                >,
+            >,
+        > = Vec::new();
+        if let Some(material) = quic_material {
+            let uuid_q = uuid.clone();
+            let key_q = licence_key.clone();
+            udp_futs.push(Box::pin(async move {
+                let stream = crate::quic_stream::accept_via_udp_relay(
+                    material,
+                    relay_udp_addr,
+                    &uuid_q,
+                    &key_q,
+                    udp_attempt,
+                    UDP_RELAY_HANDSHAKE_TIMEOUT,
+                )
+                .await?;
+                Ok((stream, None))
+            }));
+        }
         {
-            Ok((kcp, stream)) => {
+            let uuid_k = uuid.clone();
+            let key_k = licence_key.clone();
+            udp_futs.push(Box::pin(async move {
+                let (kcp, stream) = crate::kcp_stream::KcpStream::accept_via_udp_relay(
+                    relay_udp_addr,
+                    &uuid_k,
+                    &key_k,
+                    kcp_attempt,
+                    UDP_RELAY_HANDSHAKE_TIMEOUT,
+                )
+                .await?;
+                Ok((stream, Some(kcp)))
+            }));
+        }
+        match hbb_common::futures::future::select_ok(udp_futs).await {
+            Ok(((stream, kcp), _rest)) => {
+                tcp_handle.abort();
                 create_tcp_connection(server, stream, peer_addr, secure, meta).await?;
                 drop(kcp);
                 return Ok(());
             }
             Err(err) => {
-                log::warn!("KCP relay accept failed, trying TCP relay: {err}");
+                log::debug!("UDP relay (QUIC/KCP) did not pair ({err}); TCP relay fallback active");
+                let _ = tcp_handle.await;
+                return Ok(());
             }
         }
     }

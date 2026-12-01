@@ -131,8 +131,21 @@ class _RemotePageState extends State<RemotePage>
 
   late FFI _ffi;
   Worker? _waylandKeyboardModeWorker;
+  Worker? _relativeMouseFocusWorker;
   bool _waylandKeyboardModeNormalized = false;
   bool _waylandKeyboardModeNormalizing = false;
+
+  void _restoreWindowsRemoteFocus() {
+    if (!mounted || !isWindows) return;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted) return;
+      if (!_isWindowBlur &&
+          _windowsCanFocusRemoteInput &&
+          !_rawKeyFocusNode.hasFocus) {
+        _rawKeyFocusNode.requestFocus();
+      }
+    });
+  }
 
   SessionID get sessionId => _ffi.sessionId;
 
@@ -176,7 +189,12 @@ class _RemotePageState extends State<RemotePage>
             tabController: widget.tabController,
             toolbarState: widget.toolbarState);
         registerToolbarShortcuts(context, widget.id, _ffi);
+        _restoreWindowsRemoteFocus();
       }
+    });
+    _ffi.inputModel.onRestoreRemoteFocus = _restoreWindowsRemoteFocus;
+    _relativeMouseFocusWorker = ever(_ffi.inputModel.relativeMouseMode, (_) {
+      _restoreWindowsRemoteFocus();
     });
     _ffi.canvasModel.initializeEdgeScrollFallback(this);
     _ffi.start(
@@ -673,8 +691,10 @@ class _RemotePageState extends State<RemotePage>
     _pointerLockCenterDebounceTimer?.cancel();
     _pointerLockCenterDebounceTimer = null;
     _waylandKeyboardModeWorker?.dispose();
+    _relativeMouseFocusWorker?.dispose();
     // Clear callback reference to prevent memory leaks and stale references
     _ffi.inputModel.onRelativeMouseModeDisabled = null;
+    _ffi.inputModel.onRestoreRemoteFocus = null;
     // Relative mouse mode cleanup is centralized in FFI.close(closeSession: ...).
     _ffi.textureModel.onRemotePageDispose(closeSession);
     if (closeSession && !isMacOS) {
@@ -996,20 +1016,22 @@ class _RemotePageState extends State<RemotePage>
     ];
 
     if (!_ffi.canvasModel.cursorEmbedded) {
-      paints
-          .add(Obx(() => _showRemoteCursor.isFalse || _remoteCursorMoved.isFalse
-              ? Offstage()
-              : CursorPaint(
-                  id: widget.id,
-                  zoomCursor: _zoomCursor,
-                )));
+      paints.add(Obx(() => _showRemoteCursor.isFalse ||
+              (_remoteCursorMoved.isFalse &&
+                  !_ffi.inputModel.relativeMouseMode.value)
+          ? Offstage()
+          : CursorPaint(
+              id: widget.id,
+              zoomCursor: _zoomCursor,
+            )));
     }
     paints.add(
       Positioned(
         top: 10,
         right: 10,
-        child: _buildRawTouchAndPointerRegion(
-            QualityMonitor(_ffi.qualityMonitorModel), null, null),
+        child: IgnorePointer(
+          child: QualityMonitor(_ffi.qualityMonitorModel),
+        ),
       ),
     );
     return Stack(

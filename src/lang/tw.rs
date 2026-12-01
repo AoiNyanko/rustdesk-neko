@@ -716,6 +716,7 @@ pub static ref T: std::collections::HashMap<&'static str, &'static str> =
         ("note-at-conn-end-tip", "在連接結束時請求備註"),
         ("Show terminal extra keys", "顯示終端機額外按鍵"),
         ("Relative mouse mode", "相對滑鼠模式"),
+        ("Game mouse mode", "遊戲滑鼠模式"),
         ("rel-mouse-not-supported-peer-tip", "被控端不支援相對滑鼠模式"),
         ("rel-mouse-not-ready-tip", "相對滑鼠模式尚未就緒，請稍候再試"),
         ("rel-mouse-lock-failed-tip", "無法鎖定游標，相對滑鼠模式已停用"),

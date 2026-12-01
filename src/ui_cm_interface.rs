@@ -854,8 +854,28 @@ pub async fn start_ipc<T: InvokeUiCM>(cm: ConnectionManager<T>) {
         ContextSend::enable(enabled);
         *lock = Some(enabled);
     }
-    match ipc::new_listener("_cm").await {
-        Ok(mut incoming) => {
+    // On Windows a previous `--cm` process can still be releasing the named pipe for a
+    // short window right after the last session closes. Retry binding before giving up so
+    // an immediately reconnecting session does not hit ERROR_ACCESS_DENIED (os error 5).
+    let mut listener = None;
+    let mut last_err = None;
+    for attempt in 0..25u32 {
+        match ipc::new_listener("_cm").await {
+            Ok(incoming) => {
+                listener = Some(incoming);
+                break;
+            }
+            Err(err) => {
+                if attempt == 0 {
+                    log::debug!("cm ipc listener busy ({err}), retrying...");
+                }
+                last_err = Some(err);
+                tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+            }
+        }
+    }
+    match listener {
+        Some(mut incoming) => {
             while let Some(result) = incoming.next().await {
                 match result {
                     Ok(stream) => {
@@ -871,8 +891,10 @@ pub async fn start_ipc<T: InvokeUiCM>(cm: ConnectionManager<T>) {
                 }
             }
         }
-        Err(err) => {
-            log::error!("Failed to start cm ipc server: {}", err);
+        None => {
+            if let Some(err) = last_err {
+                log::error!("Failed to start cm ipc server: {}", err);
+            }
         }
     }
     quit_cm();

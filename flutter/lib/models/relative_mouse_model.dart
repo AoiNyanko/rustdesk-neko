@@ -18,6 +18,7 @@ import 'platform_model.dart';
 class RelativeMouseModel {
   final SessionID sessionId;
   final RxBool enabled;
+  final RxBool gameMode;
 
   final bool Function() keyboardPerm;
   final bool Function() isViewCamera;
@@ -32,6 +33,7 @@ class RelativeMouseModel {
   RelativeMouseModel({
     required this.sessionId,
     required this.enabled,
+    required this.gameMode,
     required this.keyboardPerm,
     required this.isViewCamera,
     required this.peerVersion,
@@ -394,14 +396,38 @@ class RelativeMouseModel {
       return;
     }
     _lastToggle = now;
-    setRelativeMouseMode(!enabled.value);
+    if (enabled.value && !gameMode.value) {
+      setRelativeMouseMode(false);
+    } else {
+      setRelativeMouseMode(true, useGameMode: false);
+    }
   }
 
-  bool setRelativeMouseMode(bool value) {
+  void toggleGameMouseMode() {
+    final now = DateTime.now();
+    if (_lastToggle != null &&
+        now.difference(_lastToggle!).inMilliseconds <
+            kRelativeMouseModeToggleDebounceMs) {
+      return;
+    }
+    _lastToggle = now;
+    if (enabled.value && gameMode.value) {
+      setRelativeMouseMode(false);
+    } else {
+      setRelativeMouseMode(true, useGameMode: true);
+    }
+  }
+
+  bool setRelativeMouseMode(bool value, {bool useGameMode = false}) {
+    if (_disposed) return false;
+    if (value && enabled.value && gameMode.value != useGameMode) {
+      // Cleanly exit the previous mode before entering the newly requested mode.
+      setRelativeMouseMode(false);
+    }
     if (isWindows &&
         value &&
-        (enabled.value || _windowsRawMouse.isCapturing || _disposed)) {
-      return !_disposed;
+        (enabled.value || _windowsRawMouse.isCapturing)) {
+      return true;
     }
     // Web is not supported due to Pointer Lock API integration complexity with Flutter's input system
     if (isWeb) {
@@ -428,6 +454,7 @@ class RelativeMouseModel {
 
     if (value) {
       try {
+        gameMode.value = useGameMode;
         if (isDesktop) {
           final requestId = ++_enableRequestId;
           if (isMacOS) {
@@ -441,13 +468,17 @@ class RelativeMouseModel {
               }
               if (success) {
                 _completeEnableRelativeMouseMode();
+              } else {
+                gameMode.value = false;
               }
               // Note: _enableNativeRelativeMouseMode already handles its own cleanup on failure
             });
-          } else if (isWindows) {
+          } else if (isWindows && useGameMode) {
+            // Game Mouse Mode uses Windows Raw Input + gvinput VHID on the host.
             _enableWindowsRawMouseInput(requestId);
           } else {
-            // Windows/Linux: Use Flutter-based cursor recenter approach
+            // Original Relative Mouse Mode (Windows/Linux): preserve upstream cursor-recenter
+            // + SendInput behavior untouched.
             if (!getPointerInsideImage()) {
               _releaseCursorClip();
             }
@@ -462,6 +493,7 @@ class RelativeMouseModel {
                 return;
               }
               debugPrint('[RelMouse] Platform setup failed: $e');
+              gameMode.value = false;
               _resetState();
             });
           }
@@ -500,6 +532,7 @@ class RelativeMouseModel {
         }
       }
       enabled.value = false;
+      gameMode.value = false;
       _resetState();
       onDisabled?.call();
     }
@@ -544,6 +577,7 @@ class RelativeMouseModel {
     _sendMouseMessageToSession(
       {
         'relative_mouse_mode': '1',
+        if (gameMode.value) 'game_mode': '1',
         'type': 'move_relative',
         'x': '0',
         'y': '0',
