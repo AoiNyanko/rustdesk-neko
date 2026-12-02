@@ -577,6 +577,18 @@ async fn probe_stun_and_classify(
 ///     (Offerer sprays `50` linear + `500` random => exact **`150 × 500`** against ADM ↔ ADM!)
 ///   - `local == Linear` & `remote` in `{Linear, UnverifiedCone}` => `30` sockets (`BothLinear`)
 ///   - `local == Linear` & `remote == Cone` => `4` sockets
+/// Symmetric multi-socket budget used when single-IP STUN leaves both sides `UnverifiedCone`
+/// (neither side knows who is Cone vs ADM Symmetric): both Offerer and Answerer open 16 local
+/// sockets and spray 50 linear ports (then 64 random), opening port-restricted pinholes in
+/// BOTH directions without flooding routers.
+pub const GV_UNVERIFIED_ADM_SOCKETS: usize = 16;
+
+/// Plans how many local UDP STUN sockets `webrtc-ice` should open for this peer while keeping
+/// the Cartesian `L × R` checklist inside router-safe bounds:
+///   - `local == Random`: Offerer = `150`, Answerer = `1` if remote is already `Random` else `150`
+///   - `UnverifiedCone ↔ UnverifiedCone` (single-IP STUN): symmetric `16` sockets on BOTH sides so
+///     both peers spray 50 linear ports and open port-restricted pinholes in both directions
+///   - `local == Linear`: Offerer = `4`, Answerer = `30` (vs Linear) or `4` (vs Cone)
 ///   - `local == Cone` => `1` socket
 pub fn plan_webrtc_local_stun_sockets(
     is_offerer: bool,
@@ -586,15 +598,16 @@ pub fn plan_webrtc_local_stun_sockets(
     if is_offerer {
         return match local.kind {
             WebRtcNatKind::Random => GV_RANDOM_TO_CONE_SOCKETS,
+            WebRtcNatKind::UnverifiedCone => GV_UNVERIFIED_ADM_SOCKETS,
             WebRtcNatKind::Linear => GV_LINEAR_TO_CONE_SOCKETS,
-            WebRtcNatKind::Cone | WebRtcNatKind::UnverifiedCone | WebRtcNatKind::Unknown => 1,
+            WebRtcNatKind::Cone | WebRtcNatKind::Unknown => 1,
         };
     }
 
     let remote_kind = remote.map(|r| r.kind).unwrap_or(WebRtcNatKind::Unknown);
     if remote_kind == WebRtcNatKind::Random {
         // Offerer already opened 150 local sockets; keep Answerer at 1 so Answerer can safely
-        // spray 500 unique random remote ports (`150 × 500` birthday collision).
+        // spray unique random remote ports.
         return 1;
     }
 
@@ -603,7 +616,7 @@ pub fn plan_webrtc_local_stun_sockets(
         (
             WebRtcNatKind::UnverifiedCone,
             WebRtcNatKind::UnverifiedCone | WebRtcNatKind::Cone | WebRtcNatKind::Unknown,
-        ) => GV_RANDOM_TO_CONE_SOCKETS,
+        ) => GV_UNVERIFIED_ADM_SOCKETS,
         (WebRtcNatKind::UnverifiedCone, WebRtcNatKind::Linear) => GV_BOTH_LINEAR_SOCKETS,
         (WebRtcNatKind::Linear, WebRtcNatKind::Linear | WebRtcNatKind::UnverifiedCone) => {
             GV_BOTH_LINEAR_SOCKETS
@@ -967,27 +980,18 @@ impl WebRtcFullPuncher {
                         6,
                     ),
                     PunchCombo::UnverifiedAdm { remote_stride } => {
-                        if remote_stride > 0 {
-                            (
-                                predict_linear_ports(
-                                    srflx.port,
-                                    remote_stride,
-                                    GV_CONE_TO_LINEAR_COUNT,
-                                ),
-                                1500,
-                                WEBRTC_ICE_RANDOM_PORTS,
-                                8,
-                            )
+                        let step = remote_stride.max(1);
+                        let random_cap = if local_sockets >= GV_UNVERIFIED_ADM_SOCKETS {
+                            64
                         } else {
-                            // Give real srflx + 24 neighbor probes 1.5s (covers transoceanic RTT)
-                            // before escalating to 250 random birthday ports.
-                            (
-                                predict_linear_ports(srflx.port, 1, 24),
-                                1500,
-                                WEBRTC_ICE_RANDOM_PORTS,
-                                8,
-                            )
-                        }
+                            WEBRTC_ICE_RANDOM_PORTS
+                        };
+                        (
+                            predict_linear_ports(srflx.port, step, GV_CONE_TO_LINEAR_COUNT),
+                            1500,
+                            random_cap,
+                            8,
+                        )
                     }
                     PunchCombo::ConeToLinear { remote_stride } => (
                         predict_linear_ports(srflx.port, remote_stride, GV_CONE_TO_LINEAR_COUNT),
@@ -1277,11 +1281,12 @@ mod tests {
             ..Default::default()
         };
 
-        // UnverifiedCone ↔ UnverifiedCone (ADM ↔ ADM): Offerer=1 (sprays 500), Answerer=150
-        assert_eq!(plan_webrtc_local_stun_sockets(true, unverified, None), 1);
+        // UnverifiedCone ↔ UnverifiedCone (single-IP STUN): symmetric 16×16 so both sides spray
+        // 50 linear ports and open port-restricted pinholes in both directions.
+        assert_eq!(plan_webrtc_local_stun_sockets(true, unverified, None), 16);
         assert_eq!(
             plan_webrtc_local_stun_sockets(false, unverified, Some(unverified)),
-            150
+            16
         );
 
         // Random ↔ Random: Offerer=150, Answerer sees remote=Random => 1 (sprays 500)

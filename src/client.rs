@@ -605,10 +605,17 @@ impl Client {
         );
         // The fallback request exists only to carry a TCP punch, so it is pointless once TCP
         // punch is off — it would reach `connect()` with nothing to try and just open a second
-        // relay.
+        // relay. Likewise, when the user explicitly chose QUIC or KCP (not Auto/Native/TCP), do
+        // not spawn a pure-TCP fallback round that cannot negotiate QUIC/KCP and can race into a
+        // spurious RelayResponse; LAN `FetchLocalAddr` TCP is already handled inside `preferred_fut`.
         if force_relay
             || !policy.allow_tcp_punch()
             || !policy.allow_ipv4()
+            || matches!(
+                policy.protocol,
+                crate::stream_transport::ProtocolPreference::Quic
+                    | crate::stream_transport::ProtocolPreference::Kcp
+            )
             || (udp.0.is_none() && !has_webrtc_offerer)
             || !tcp_punch_allowed()
         {
@@ -1238,10 +1245,12 @@ impl Client {
                         crate::nat_punch::remember_relay_server(&rr.relay_server);
                         start = Instant::now();
                         let mut connect_futures = Vec::new();
+                        let policy = interface.transport_policy();
                         if let Some(s) = ipv6.0 {
                             let addr = AddrMangle::decode(&rr.socket_addr_v6);
-                            let v6_policy = interface.transport_policy();
-                            if addr.port() > 0 {
+                            let v6_lan_ok = !policy.is_lan_only()
+                                || crate::stream_transport::is_lan_ip(addr.ip());
+                            if addr.port() > 0 && policy.allow_ipv6() && v6_lan_ok {
                                 if s.connect(addr).await.is_ok() {
                                     connect_futures.push(
                                         async move {
@@ -1250,7 +1259,7 @@ impl Client {
                                                 None,
                                                 CONNECT_TIMEOUT,
                                                 IpFamily::V6,
-                                                v6_policy,
+                                                policy,
                                                 hbb_common::webrtc::WebRtcNatProfile::default(),
                                             )
                                             .await?;
@@ -1331,40 +1340,47 @@ impl Client {
                         // coordinates a FRESH uuid via the rendezvous server, so it works even if
                         // the raced create_relay already consumed the original uuid pairing.
                         let relay_server_rr = rr.relay_server.clone();
-                        let policy = interface.transport_policy();
-                        let udp_relay = Self::allow_udp_relay_for(policy)
-                            && rr.udp
-                            && rr.udp_attempt != 0;
-                        let quic_relay = Self::allow_quic_relay_for(policy) && rr.quic;
-                        let udp_attempt = rr.udp_attempt;
-                        let udp_port = rr.udp_port;
-                        let relay_ipv4 = policy.prefer_ipv4_for_relay(my_addr.is_ipv4());
-                        let relay_family = if relay_ipv4 {
-                            IpFamily::V4
-                        } else {
-                            IpFamily::V6
-                        };
-                        let fut = Self::create_relay_transport(
-                            &peer,
-                            rr.uuid,
-                            rr.relay_server,
-                            &key,
-                            conn_type,
-                            relay_ipv4,
-                            udp_relay,
-                            udp_attempt,
-                            udp_port,
-                            quic_relay,
-                            &rr.quic_fingerprint,
-                            policy,
-                        );
-                        connect_futures.push(
-                            async move {
-                                let (conn, kcp, kind) = fut.await?;
-                                Ok((conn, kcp, kind, false, relay_family))
+                        if policy.allow_relay_fallback() {
+                            let udp_relay = Self::allow_udp_relay_for(policy)
+                                && rr.udp
+                                && rr.udp_attempt != 0;
+                            let quic_relay = Self::allow_quic_relay_for(policy) && rr.quic;
+                            let udp_attempt = rr.udp_attempt;
+                            let udp_port = rr.udp_port;
+                            let relay_ipv4 = policy.prefer_ipv4_for_relay(my_addr.is_ipv4());
+                            let relay_family = if relay_ipv4 {
+                                IpFamily::V4
+                            } else {
+                                IpFamily::V6
+                            };
+                            let fut = Self::create_relay_transport(
+                                &peer,
+                                rr.uuid,
+                                rr.relay_server,
+                                &key,
+                                conn_type,
+                                relay_ipv4,
+                                udp_relay,
+                                udp_attempt,
+                                udp_port,
+                                quic_relay,
+                                &rr.quic_fingerprint,
+                                policy,
+                            );
+                            connect_futures.push(
+                                async move {
+                                    let (conn, kcp, kind) = fut.await?;
+                                    Ok((conn, kcp, kind, false, relay_family))
+                                }
+                                .boxed(),
+                            );
+                        } else if connect_futures.is_empty() && webrtc_for_connect.is_none() {
+                            if let Some(stop) = webrtc_bridge_stop {
+                                let _ = stop.send(());
                             }
-                            .boxed(),
-                        );
+                            interface.update_direct(Some(true));
+                            bail!("Direct P2P/LAN connection failed (relay fallback disabled by transport policy)");
+                        }
                         // Keep the adopted offerer in a guard that stays armed across the race AND
                         // secure_connection, so cancellation of this future by the outer race (or a
                         // secure-handshake failure) closes the pc instead of leaking it. It is
@@ -1373,6 +1389,7 @@ impl Client {
                         let race_result = if let Some(webrtc) = webrtc_for_connect {
                             webrtc_guard = Some(OffererGuard::new(webrtc.clone()));
                             let mut raced = webrtc;
+                            let allow_relay = policy.allow_relay_fallback();
                             let webrtc_fut = async move {
                                 raced.wait_connected(CONNECT_TIMEOUT).await?;
                                 // Resolve relayed-ness here, not from the label: WebRTC is only a
@@ -1381,10 +1398,15 @@ impl Client {
                                 // cancels a genuine direct attempt still in flight — the same
                                 // inversion the preference window exists to prevent, one level up.
                                 let relayed = raced.is_relayed().await.unwrap_or(true);
+                                if relayed && !allow_relay {
+                                    bail!("WebRTC TURN relay rejected by P2P/LAN-only policy");
+                                }
                                 Ok((Stream::WebRTC(raced), None, TransportKind::WebRtc, !relayed, IpFamily::V4))
                             }
                             .boxed();
-                            if interface.is_policy_relay() {
+                            if connect_futures.is_empty() {
+                                webrtc_fut.await
+                            } else if interface.is_policy_relay() {
                                 // Relay-only WebRTC can use only TURN, so it has no P2P advantage
                                 // over the RustDesk relay. Take the first successful relay instead
                                 // of delaying an already-ready result for the preference window.
@@ -1416,14 +1438,13 @@ impl Client {
                                 .await
                             }
                         } else if !interface.is_policy_relay() && connect_futures.len() > 1 {
-                            // Hold an already-ready relay for the 600 ms preference window so a
-                            // direct IPv6 P2P attempt in flight is not preempted by a fast TCP
-                            // relay connect.
+                            // Hold an already-ready relay long enough for a direct IPv6 QUIC/KCP
+                            // punch in flight to finish instead of losing to a fast relay connect.
                             let preferred = connect_futures.remove(0);
                             race_transports_prefer_webrtc(
                                 preferred,
                                 connect_futures,
-                                Self::relay_fallback_delay_ms(),
+                                Self::relay_fallback_delay_ms().max(1500),
                                 |result| result.3,
                             )
                             .await
@@ -1436,7 +1457,20 @@ impl Client {
                         }
                         // The ? / secure_connection failures below return early; webrtc_guard stays
                         // in scope and closes the offerer on any such exit (loss, error, cancellation).
-                        let (mut conn, mut kcp, mut typ, mut direct, mut family) = race_result?;
+                        let (mut conn, mut kcp, mut typ, mut direct, mut family) = match race_result {
+                            Ok(res) => res,
+                            Err(err) => {
+                                if !policy.allow_relay_fallback() {
+                                    interface.update_direct(Some(true));
+                                    bail!("Direct P2P/LAN connection failed (relay fallback disabled by transport policy): {err}");
+                                }
+                                return Err(err);
+                            }
+                        };
+                        if !policy.allow_relay_fallback() && !direct {
+                            interface.update_direct(Some(true));
+                            bail!("Direct P2P/LAN connection failed (relay fallback disabled by transport policy)");
+                        }
                         feedback = rr.feedback;
                         log::info!("{:?} used to establish {} connection", start.elapsed(), typ.label());
                         let pk = match Self::secure_connection(
@@ -1448,7 +1482,7 @@ impl Client {
                         .await
                         {
                             Ok(pk) => pk,
-                            Err(e) if typ == TransportKind::WebRtc => {
+                            Err(e) if typ == TransportKind::WebRtc && policy.allow_relay_fallback() => {
                                 // WebRTC won the race but identity/DTLS binding failed. Fall back
                                 // to a freshly-coordinated relay (request_relay negotiates a new
                                 // uuid, immune to the raced create_relay having consumed the
@@ -1738,13 +1772,43 @@ impl Client {
         let mut direct_futures = Vec::new();
         let mut candidates = Vec::new();
         let peer_lan_ok = !policy.is_lan_only() || is_local || crate::stream_transport::is_lan_ip(peer.ip());
-        if allow_tcp_punch && peer_lan_ok && policy.allow_ipv4() {
-            candidates.push(TransportCandidate::for_route(TransportKind::Tcp, IpFamily::V4, true));
-            let fut = connect_tcp_local(peer, Some(local_addr), connect_timeout);
+        let peer_family = if peer.is_ipv6() {
+            IpFamily::V6
+        } else {
+            IpFamily::V4
+        };
+        let peer_family_ok = if peer.is_ipv6() {
+            policy.allow_ipv6()
+        } else {
+            policy.allow_ipv4()
+        };
+        // Same-LAN `FetchLocalAddr` -> `LocalAddr` (`is_local == true`) exposes a listening LAN
+        // socket without needing simultaneous-open TCP port reuse, so connect to it directly even
+        // when this request originally carried a WebRTC offer that `hbbs` stripped on intranet.
+        let allow_lan_direct_tcp = is_local && policy.allow_direct() && peer_family_ok;
+        if (allow_tcp_punch || allow_lan_direct_tcp) && peer_lan_ok && peer_family_ok {
+            candidates.push(TransportCandidate::for_route(TransportKind::Tcp, peer_family, true));
+            let bind_local = if is_local && !allow_tcp_punch {
+                None
+            } else if local_addr.is_ipv4() == peer.is_ipv4() {
+                Some(local_addr)
+            } else {
+                None
+            };
+            // On dual-stack LAN with QUIC/KCP preferred, give IPv6 UDP a short head start before
+            // LAN TCP connects so QUIC/KCP direct can win when IPv6 UDP is reachable.
+            let tcp_delay = if is_local && udp_socket_v6.is_some() && policy.prefers_native_udp() {
+                Duration::from_millis(250)
+            } else {
+                Duration::ZERO
+            };
             direct_futures.push(
                 async move {
-                    let conn = fut.await?;
-                    Ok((conn, None, TransportKind::Tcp, true, IpFamily::V4))
+                    if !tcp_delay.is_zero() {
+                        tokio::time::sleep(tcp_delay).await;
+                    }
+                    let conn = connect_tcp_local(peer, bind_local, connect_timeout).await?;
+                    Ok((conn, None, TransportKind::Tcp, true, peer_family))
                 }
                 .boxed(),
             );
@@ -1786,7 +1850,9 @@ impl Client {
                 .boxed(),
             );
         }
-        if let Some(udp_socket_v6) = udp_socket_v6.filter(|_| policy.allow_ipv6()) {
+        if let Some(udp_socket_v6) =
+            udp_socket_v6.filter(|_| policy.allow_ipv6() && (!policy.is_lan_only() || is_local))
+        {
             candidates.push(TransportCandidate::for_route(TransportKind::KcpDirect, IpFamily::V6, true));
             direct_futures.push(
                 async move {
@@ -1808,6 +1874,7 @@ impl Client {
         // still closes the pc (select_ok drops the future's clone without closing).
         let webrtc_fut = webrtc_guard
             .as_ref()
+            .filter(|_| peer_lan_ok)
             .and_then(|g| g.stream())
             .map(|stream| {
                 let mut raced = stream.clone();
@@ -2157,14 +2224,14 @@ impl Client {
         }
     }
     fn allow_udp_relay_for(policy: crate::stream_transport::TransportPolicy) -> bool {
-        if crate::is_udp_disabled() || use_ws() || policy.prefer_ws() || Config::is_proxy() {
+        if crate::is_udp_disabled() || policy.prefer_ws() || Config::is_proxy() {
             return false;
         }
         policy.allow_kcp_relay()
     }
 
     fn allow_quic_relay_for(policy: crate::stream_transport::TransportPolicy) -> bool {
-        if crate::is_udp_disabled() || use_ws() || policy.prefer_ws() || Config::is_proxy() {
+        if crate::is_udp_disabled() || policy.prefer_ws() || Config::is_proxy() {
             return false;
         }
         policy.allow_quic_relay()
@@ -2280,13 +2347,47 @@ impl Client {
                 }
             }
         }
-        let conn = Self::create_relay(peer, uuid, relay_server, key, conn_type, relay_ipv4).await?;
-        let kind = if use_ws() || policy.prefer_ws() {
-            TransportKind::WebSocket
-        } else {
-            TransportKind::TcpRelay
-        };
-        Ok((conn, None, kind))
+        // Strict relay priority: QUIC Relay > KCP Relay > TCP Relay > WebSocket Relay.
+        // Only go directly to WebSocket when the user explicitly selected `WebSocket (WS)`.
+        // Otherwise always prefer raw TCP Relay first (`connect_tcp_local` bypasses `check_ws`),
+        // and only fall back to WebSocket if TCP Relay fails while `allow-websocket` is enabled.
+        if policy.prefer_ws() || is_ws_endpoint(&relay_server) {
+            let conn =
+                Self::create_relay(peer, uuid, relay_server, key, conn_type, relay_ipv4).await?;
+            let kind = if matches!(conn, Stream::WebSocket(_)) {
+                TransportKind::WebSocket
+            } else {
+                TransportKind::TcpRelay
+            };
+            return Ok((conn, None, kind));
+        }
+        match Self::create_relay_tcp_only(
+            peer,
+            uuid.clone(),
+            relay_server.clone(),
+            key,
+            conn_type,
+            relay_ipv4,
+        )
+        .await
+        {
+            Ok(conn) => Ok((conn, None, TransportKind::TcpRelay)),
+            Err(tcp_err) if use_ws() => {
+                log::warn!(
+                    "TCP relay failed ({tcp_err}), falling back to WebSocket relay because allow-websocket is enabled"
+                );
+                let conn =
+                    Self::create_relay(peer, uuid, relay_server, key, conn_type, relay_ipv4)
+                        .await?;
+                let kind = if matches!(conn, Stream::WebSocket(_)) {
+                    TransportKind::WebSocket
+                } else {
+                    TransportKind::TcpRelay
+                };
+                Ok((conn, None, kind))
+            }
+            Err(tcp_err) => Err(tcp_err),
+        }
     }
 
     /// Request a relay connection to the server.
@@ -2389,7 +2490,37 @@ impl Client {
         .await
     }
 
-    /// Create a relay connection to the server.
+    /// Create a raw TCP relay connection (bypasses `check_ws` so TCP strictly precedes WebSocket).
+    async fn create_relay_tcp_only(
+        peer: &str,
+        uuid: String,
+        relay_server: String,
+        key: &str,
+        conn_type: ConnType,
+        ipv4: bool,
+    ) -> ResultType<Stream> {
+        crate::common::check_relay_uuid(&uuid)?;
+        let relay_server = check_port(relay_server, RELAY_PORT);
+        let mut conn = connect_tcp_local(
+            ipv4_to_ipv6(relay_server, ipv4),
+            None,
+            CONNECT_TIMEOUT,
+        )
+        .await
+        .with_context(|| "Failed to connect to TCP relay server")?;
+        let mut msg_out = RendezvousMessage::new();
+        msg_out.set_request_relay(RequestRelay {
+            licence_key: key.to_owned(),
+            id: peer.to_owned(),
+            uuid,
+            conn_type: conn_type.into(),
+            ..Default::default()
+        });
+        conn.send(&msg_out).await?;
+        Ok(conn)
+    }
+
+    /// Create a relay connection to the server (uses WebSocket when `allow-websocket` is active).
     async fn create_relay(
         peer: &str,
         uuid: String,
@@ -3440,6 +3571,10 @@ pub struct LoginConfigHandler {
     pub policy_relay: bool,
     // The peer-scoped part of it, and the only part that may be written back to the peer.
     pub peer_relay: bool,
+    /// One-shot session relay override (e.g. clicking "Connect via relay" in the error popup or
+    /// connecting with `id/r`). Overrides P2P/LAN-only for THIS session only and is NEVER saved
+    /// back into the peer's persistent `force-always-relay` option.
+    pub session_force_relay: bool,
     pub direct: Option<bool>,
     pub received: bool,
     switch_uuid: Option<String>,
@@ -3560,13 +3695,14 @@ impl LoginConfigHandler {
         self.session_id = sid;
         self.supported_encoding = Default::default();
         self.clear_restarting_remote_device();
-        // Three scopes: what was decided about this PEER, what this CLIENT is set up as (proxy),
-        // and what its TRANSPORT forces (ws). Only the first may be written back to the peer's
-        // config — persisting the others would make a local setup a permanent peer property.
+        // Three scopes: what was decided about this PEER (`force-always-relay`), what was
+        // requested for THIS SESSION ONLY (popup "Connect via relay" or `id/r`), and what this
+        // CLIENT / TRANSPORT forces (proxy / ws). Only `peer_relay` is ever written back to the
+        // peer's config so a one-shot relay retry never permanently locks the peer into relay.
         self.peer_relay =
-            config::option2bool("force-always-relay", &self.get_option("force-always-relay"))
-                || force_relay;
-        self.policy_relay = self.peer_relay || Config::is_proxy();
+            config::option2bool("force-always-relay", &self.get_option("force-always-relay"));
+        self.session_force_relay = force_relay;
+        self.policy_relay = self.peer_relay || self.session_force_relay || Config::is_proxy();
         self.force_relay = self.policy_relay || use_ws();
         if let Some((real_id, server, key)) = &self.other_server {
             let other_server_key = self.get_option("other-server-key");
@@ -5568,16 +5704,18 @@ pub trait Interface: Send + Clone + 'static + Sized {
         let peer_path = lch.get_option("stream-path-mode");
         let peer_ip = lch.get_option("stream-ip-family");
         let peer_proto = lch.get_option("stream-transport");
+        let relay_override = lch.peer_relay || lch.session_force_relay;
         let policy = crate::stream_transport::TransportPolicy::from_peer_and_global(
             &peer_path,
             &peer_ip,
             &peer_proto,
-            lch.peer_relay,
+            relay_override,
         );
-        // Peer-card "Always connect via relay" (`peer_relay`) and reconnect-via-relay
-        // take highest priority for initial connection; only non-peer transport relay
-        // (`use_ws()` / proxy) yields to explicit P2P/LAN policy.
-        if lch.peer_relay {
+        // Peer-card "Always connect via relay" (`peer_relay`) and one-shot session relay
+        // (`session_force_relay` from the popup "Connect via relay" button or `id/r`) take
+        // highest priority for initial connection; only non-peer transport relay (`use_ws()` /
+        // proxy) yields to explicit P2P/LAN policy.
+        if relay_override {
             return true;
         }
         if matches!(
@@ -5586,7 +5724,10 @@ pub trait Interface: Send + Clone + 'static + Sized {
         ) {
             return false;
         }
-        lch.force_relay || policy.is_relay_forced() || policy.prefer_ws()
+        // Do not let the global `allow-websocket` (`use_ws()`) flag hijack `Auto (P2P with Relay)`
+        // or explicit QUIC/KCP/WebRTC/TCP modes into `force_relay`: TCP and P2P take strictly
+        // higher priority than WebSocket, which is only forced when explicitly selected (`ws`).
+        lch.policy_relay || policy.is_relay_forced() || policy.prefer_ws()
     }
 
     fn is_policy_relay(&self) -> bool {
@@ -5607,7 +5748,7 @@ pub trait Interface: Send + Clone + 'static + Sized {
             &peer_path,
             &peer_ip,
             &peer_proto,
-            lch.peer_relay,
+            lch.peer_relay || lch.session_force_relay,
         )
     }
 

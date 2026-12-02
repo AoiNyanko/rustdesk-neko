@@ -473,6 +473,7 @@ impl<T: InvokeUiSession> Remote<T> {
                                     media_datagrams = new_media;
                                     media_reassembler.clear();
                                     media_video_gate.clear();
+                                    last_keyframe_req = None;
                                     self.last_test_delay_ms = None;
                                     self.test_delay_jitter_ms = 0.0;
                                     media_transport_sampler = new_stats.map(|stats| {
@@ -585,6 +586,7 @@ impl<T: InvokeUiSession> Remote<T> {
                                                 media_datagrams = new_media;
                                                 media_reassembler.clear();
                                                 media_video_gate.clear();
+                                                last_keyframe_req = None;
                                                 self.last_test_delay_ms = None;
                                                 self.test_delay_jitter_ms = 0.0;
                                                 media_transport_sampler = new_stats.map(|stats| {
@@ -708,6 +710,7 @@ impl<T: InvokeUiSession> Remote<T> {
                                         media_datagrams = new_media;
                                         media_reassembler.clear();
                                         media_video_gate.clear();
+                                        last_keyframe_req = None;
                                         self.last_test_delay_ms = None;
                                         self.test_delay_jitter_ms = 0.0;
                                         media_transport_sampler = new_stats.map(|stats| {
@@ -845,7 +848,7 @@ impl<T: InvokeUiSession> Remote<T> {
                                 }
                                 if let Some(refresh_display) = need_refresh_display {
                                     let due = last_keyframe_req
-                                        .map(|t| t.elapsed() >= Duration::from_millis(350))
+                                        .map(|t| t.elapsed() >= Duration::from_millis(500))
                                         .unwrap_or(true);
                                     if due {
                                         last_keyframe_req = Some(Instant::now());

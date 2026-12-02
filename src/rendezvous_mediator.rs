@@ -874,7 +874,7 @@ impl RendezvousMediator {
             )
             .await;
         }
-        if is_ipv4(&self.addr) && !relay && !config::is_disable_tcp_listen() {
+        if !relay && !config::is_disable_tcp_listen() {
             if let Err(err) = self
                 .handle_intranet_(
                     fla.clone(),
@@ -935,9 +935,11 @@ impl RendezvousMediator {
         };
         let mut socket = connect_tcp(&*self.host, CONNECT_TIMEOUT).await?;
         let local_addr = socket.local_addr();
-        // we saw invalid local_addr while using proxy, local_addr.ip() == "::1"
-        let local_addr: SocketAddr =
-            format!("{}:{}", local_addr.ip(), local_addr.port()).parse()?;
+        // we saw invalid local_addr while using proxy, local_addr.ip() == "::1" or "127.0.0.1"
+        if local_addr.ip().is_loopback() || local_addr.ip().is_unspecified() {
+            bail!("invalid loopback/unspecified local_addr for intranet: {local_addr}");
+        }
+        let local_addr = SocketAddr::new(local_addr.ip(), local_addr.port());
         let mut msg_out = Message::new();
         msg_out.set_local_addr(LocalAddr {
             id: Config::get_id(),

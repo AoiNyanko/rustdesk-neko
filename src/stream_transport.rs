@@ -1639,21 +1639,28 @@ impl<S: Copy + PartialEq> MediaVideoOrderingGate<S> {
             return decision;
         }
 
-        // If we are waiting for a clean keyframe after prior loss, drop all P-frames.
+        // If we are waiting for a clean keyframe after prior loss, drop all P-frames AND keep
+        // requesting a keyframe (caller throttles PLI to ~500ms) so a dropped or throttled
+        // refresh can never leave the session deadlocked at 0 FPS.
         if entry.awaiting_keyframe {
+            decision.need_keyframe = true;
             return decision;
         }
 
         // Unlocking a fresh generation right after a reliable keyframe arrived.
         if generation > entry.accepted_generation {
-            if entry.accepted_generation > 0 {
-                entry.server_bumps_gen_on_keyframe = true;
-            }
             entry.accepted_generation = generation;
             entry.min_unlocked_generation = generation;
             entry.keyframe_unlocked = false;
             entry.last_delivered_frame_id = 0;
-            entry.expected_frame_id = Some(1);
+            // New servers (`MEDIA_FLAG_GOP_GEN`) strictly reset per-display `frame_id` to `1`
+            // on every keyframe. Legacy servers keep a connection-wide counter (e.g. `571`
+            // after a hot switch), so anchor on the first arriving `frame_id` for legacy peers.
+            entry.expected_frame_id = if entry.server_bumps_gen_on_keyframe {
+                Some(1)
+            } else {
+                Some(frame_id)
+            };
             entry.reorder_buf.clear();
             decision.drop_generation_below = Some(generation);
         } else if entry.keyframe_unlocked {
@@ -2161,7 +2168,8 @@ mod tests {
         let timed_out = gate.poll_timeouts(t0 + Duration::from_millis(200));
         assert_eq!(timed_out, vec![0]);
 
-        // Subsequent broken P-frames while awaiting keyframe MUST be dropped.
+        // Subsequent broken P-frames while awaiting keyframe MUST be dropped AND keep signaling
+        // `need_keyframe` so a throttled/lost PLI can never deadlock the stream at 0 FPS.
         let d6 = gate.on_datagram_video_frame(
             0,
             vp9,
@@ -2172,6 +2180,7 @@ mod tests {
             t0 + Duration::from_millis(210),
         );
         assert!(d6.deliver.is_empty());
+        assert!(d6.need_keyframe);
 
         // New reliable keyframe (gen 2) recovers cleanly; old gen 1 P-frames are rejected.
         let (accept_kf2, _, _) =
@@ -2198,5 +2207,22 @@ mod tests {
         );
         assert_eq!(new_p1.deliver, vec![b"g2-p1".to_vec()]);
         assert_eq!(new_p1.drop_generation_below, Some(2));
+
+        // Legacy server (no MEDIA_FLAG_GOP_GEN, e.g. fixed14 after hot switch starting at frame 571):
+        // must anchor on frame 571 instead of locking at 0 FPS expecting frame 1.
+        let mut legacy_gate = MediaVideoOrderingGate::<(u8, i32, i32)>::default();
+        let (accept_lkf, _, _) = legacy_gate.on_reliable_video_frame(0, vp9, true, t0);
+        assert!(accept_lkf);
+        let legacy_571 = legacy_gate.on_datagram_video_frame(
+            0,
+            vp9,
+            1,
+            571,
+            0,
+            b"legacy-571".to_vec(),
+            t0 + Duration::from_millis(10),
+        );
+        assert_eq!(legacy_571.deliver, vec![b"legacy-571".to_vec()]);
+        assert!(!legacy_571.need_keyframe);
     }
 }

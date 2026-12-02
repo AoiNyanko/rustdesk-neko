@@ -1461,6 +1461,16 @@ impl Connection {
                         conn.on_close("Timeout", true).await;
                         break;
                     }
+                    // Recover if an in-flight TestDelay probe was lost across a transport glitch
+                    // while the session is still actively receiving traffic; otherwise
+                    // `last_test_delay` would remain `Some` forever and lock VIDEO_QOS at 5 FPS.
+                    if let Some(sent_at) = conn.last_test_delay {
+                        if sent_at.elapsed() >= Duration::from_secs(10)
+                            && last_recv_time.elapsed() < Duration::from_secs(10)
+                        {
+                            conn.last_test_delay = None;
+                        }
+                    }
                     // The control end will jump out of the loop after receiving LoginResponse and will not reply to the TestDelay
                     if conn.last_test_delay.is_none() && !(conn.port_forward_socket.is_some() && conn.authorized) {
                         conn.last_test_delay = Some(Instant::now());
@@ -1743,6 +1753,13 @@ impl Connection {
         self.media_codec.clear();
         self.media_codec_generation.clear();
         self.media_display_frame_id.clear();
+        // Clear any pending TestDelay probe sent on the old transport and reset per-user QoS
+        // stall counters so a hot-switch onto a fresh fast link never inherits a 5 FPS lock.
+        self.last_test_delay = None;
+        video_service::VIDEO_QOS
+            .lock()
+            .unwrap()
+            .reset_user_transport(id);
         *last_recv_time = Instant::now();
         let mut ack = TransportMigration::new();
         ack.action = transport_migration::Action::ACK.into();

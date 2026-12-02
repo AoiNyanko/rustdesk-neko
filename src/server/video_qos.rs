@@ -423,6 +423,19 @@ impl VideoQoS {
         }
     }
 
+    /// Resets per-user delay/stall state after a live transport hot-switch so an old congested
+    /// path (or an orphaned `TestDelay` probe) cannot leave the new transport stuck at 5 FPS.
+    pub fn reset_user_transport(&mut self, id: i32) {
+        if let Some(user) = self.users.get_mut(&id) {
+            user.delay = Default::default();
+        }
+        let target_ratio = self.latest_quality().ratio();
+        if self.ratio < target_ratio {
+            self.ratio = target_ratio;
+        }
+        self.adjust_fps();
+    }
+
     pub fn fps_for_user(&self, id: i32) -> u32 {
         self.users
             .get(&id)
