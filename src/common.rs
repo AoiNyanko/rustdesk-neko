@@ -3062,7 +3062,7 @@ pub async fn punch_udp_gameviewer(
     let mut extra_tasks = Vec::new();
 
     if allow_port_scan && extra_socket_count > 0 && primary_peer.is_ipv4() {
-        let pool_cap = extra_socket_count.min(64);
+        let pool_cap = extra_socket_count.min(crate::nat_punch::GV_RANDOM_TO_CONE_SOCKETS);
         let mut pool_sockets = Vec::with_capacity(pool_cap);
         for _ in 0..pool_cap {
             match UdpSocket::bind("0.0.0.0:0").await {

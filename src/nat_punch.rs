@@ -1,16 +1,25 @@
 //! GameViewer-inspired NAT behavior classification and 8-combination directional hole-punching
 //! engine for both WebRTC ICE and native UDP (QUIC/KCP) transports.
 //!
-//! Key design pillars:
+//! Key design pillars (grounded in `streamer.dll` 4.46 static analysis):
 //! 1. **Self-hosted STUN first (multi-relay aware)**: queries the active `hbbs` UDP port (21116)
 //!    and dynamically observed `hbbr` UDP relay ports (21118 across any number of relay servers)
 //!    using RFC 5389 STUN Binding requests—no third-party public STUN dependency.
-//! 2. **NAT port-allocation classification** (porting `streamer.dll` 4.46 `0x18020e3e8..0x18020e60f`):
-//!    classifies local NAT as `Cone`, `Linear { stride, last_port }`, or `Random`.
-//! 3. **8-combination directional punch matrix** (`Cone↔Linear`, `Cone↔Random`, `BothLinear`,
-//!    `Linear↔Random`, `BothRandom`) with 10 ms round-robin pacing, escalation (`Cone→Linear`
-//!    escalates to `Cone→Random`, `Linear→Cone` escalates to `Random→Cone`), and atomic `epoch`
-//!    stop-on-writable cancellation.
+//! 2. **ADM-safe NAT port-allocation classification** (`0x18020e3e8..0x18020e60f`):
+//!    - Requires >= 2 **distinct STUN server IPs** returning the same external port to confirm
+//!      `Cone` (Endpoint-Independent Mapping). Same-IP ports (e.g. single-host `hbbs:21116` +
+//!      `hbbr:21118`) cannot distinguish Cone from Address-Dependent Mapping (ADM) symmetric NAT,
+//!      so we additionally probe 3 consecutive local sockets to measure local port stride and
+//!      classify as `UnverifiedCone { stride, last_port }` rather than falsely trusting `Cone`.
+//! 3. **Exact GameViewer 4.46 "full-punch" budgets** (`budget_REPORT_zh.md` & `p2p_REPORT_zh.md`):
+//!    - `Cone → Linear` (`0x180210280`): 50 stride-predicted ports → escalate to `Cone → Random` (500)
+//!    - `Cone → Random` (`0x18020fda8`): 500 unique 16-bit random ports
+//!    - `Random → Cone` (`0x18020f7e4`): 150 local ephemeral UDP sockets
+//!    - `BothLinear` (`0x18021072a`): 30 local sockets + `p_last + 30 * remote_stride` anchor
+//!    - `BothRandom` / `UnverifiedCone ↔ UnverifiedCone` (ADM ↔ ADM): asymmetric role split
+//!      (Offerer sprays 50 linear + 500 random; Answerer opens 150 local sockets) achieving the
+//!      full `150 × 500` (~68.3% per round) birthday collision probability without `webrtc-ice`
+//!      Cartesian checklist explosion.
 
 use std::collections::{HashSet, VecDeque};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
@@ -39,16 +48,18 @@ const MAX_KNOWN_RELAY_SERVERS: usize = 8;
 
 /// GameViewer 10 ms pacing tick (`budget_REPORT_zh.md` §4).
 const PUNCH_PACING_TICK: Duration = Duration::from_millis(10);
-/// Default linear prediction window (`Cone → Linear`: 50 steps, `budget_REPORT_zh.md` §1).
+/// `Cone → Linear` step count (`0x180210280`: 50 steps).
 pub const GV_CONE_TO_LINEAR_COUNT: usize = 50;
 /// `BothLinear` local socket count (`0x18020f12b`: 30 sockets).
 pub const GV_BOTH_LINEAR_SOCKETS: usize = 30;
-/// `Cone → Random` unique random target ports (`budget_REPORT_zh.md` §1: 250 / 500).
-pub const GV_CONE_TO_RANDOM_PORTS: usize = 250;
-/// `Linear → Random` / `Random → Linear` / `BothRandom` unique random target ports (100).
-pub const GV_SYM_TO_RANDOM_PORTS: usize = 100;
-/// `Random → Cone` temporary local UDP socket pool for native UDP birthday probing.
-pub const GV_RANDOM_TO_CONE_SOCKETS: usize = 64;
+/// `Cone → Random` full GameViewer budget (`0x18020fda8`: 500 unique 16-bit ports).
+pub const GV_CONE_TO_RANDOM_PORTS: usize = 500;
+/// `Linear → Random` / `Random → Linear` / `BothRandom` base random port budget (100 / 250).
+pub const GV_SYM_TO_RANDOM_PORTS: usize = 250;
+/// `Random → Cone` / asymmetric ADM receiver full GameViewer budget (`0x18020f7e4`: 150 sockets).
+pub const GV_RANDOM_TO_CONE_SOCKETS: usize = 150;
+/// Small multi-socket budget for `Linear → Cone` (keeps ICE checklist tiny while hedging +1/+2).
+pub const GV_LINEAR_TO_CONE_SOCKETS: usize = 4;
 
 #[derive(Default)]
 struct NatProbeState {
@@ -65,7 +76,7 @@ lazy_static::lazy_static! {
 
 /// Record any relay server reported by `hbbs` (there may be multiple relay servers in a cluster)
 /// so STUN endpoint discovery and Cone-vs-Symmetric classification can probe distinct relay UDP
-/// ports dynamically without hardcoding a single relay address.
+/// IPs/ports dynamically without hardcoding a single relay address.
 pub fn remember_relay_server(relay_server: &str) {
     let trimmed = relay_server.trim();
     if trimmed.is_empty() {
@@ -94,7 +105,7 @@ pub fn cached_local_nat_profile() -> WebRtcNatProfile {
     }
     match Config::get_nat_type() {
         x if x == NatType::ASYMMETRIC as i32 => WebRtcNatProfile {
-            kind: WebRtcNatKind::Cone,
+            kind: WebRtcNatKind::UnverifiedCone,
             stride: 0,
             last_port: 0,
         },
@@ -268,16 +279,16 @@ pub async fn stun_probe_once(
 }
 
 /// Exact GameViewer NAT port-sample classifier (`streamer.dll` 4.46 `0x18020e3e8..0x18020e60f`):
-/// - Deduplicates & sorts observed non-zero external ports.
-/// - `<= 1` distinct port from multiple distinct endpoints => `Cone` (handled by caller when
-///   `distinct_endpoints >= 2`).
+/// - Requires `distinct_ips_same_socket >= 2` with identical port to confirm `Cone` (prevents
+///   same-IP `hbbs:21116` + `hbbr:21118` from misclassifying Address-Dependent Mapping / ADM
+///   symmetric NATs as `Cone`).
 /// - Exactly `2` distinct ports => `Random` (GameViewer `0x18020e450..0x18020e49a`).
 /// - `>= 3` distinct ports => sorts ascending and checks adjacent differences:
 ///   - Constant positive stride (`1..=64`) => `Linear { stride, last_port }`.
 ///   - Tolerates a single concurrent-traffic gap (e.g. `2*stride` / `3*stride`) when `>= 4`
 ///     samples share a small dominant stride (`1..=16`).
 ///   - Otherwise => `Random`.
-pub fn classify_port_samples(samples: &[u16], distinct_endpoints_same_socket: usize) -> WebRtcNatProfile {
+pub fn classify_port_samples(samples: &[u16], distinct_ips_same_socket: usize) -> WebRtcNatProfile {
     let non_zero: Vec<u16> = samples.iter().copied().filter(|&p| p > 0).collect();
     if non_zero.is_empty() {
         return WebRtcNatProfile::default();
@@ -287,7 +298,7 @@ pub fn classify_port_samples(samples: &[u16], distinct_endpoints_same_socket: us
     unique.dedup();
 
     if unique.len() == 1 {
-        if distinct_endpoints_same_socket >= 2 {
+        if distinct_ips_same_socket >= 2 {
             return WebRtcNatProfile {
                 kind: WebRtcNatKind::Cone,
                 stride: 0,
@@ -350,11 +361,7 @@ async fn resolve_v4_endpoint(host_port: &str) -> Option<SocketAddr> {
 }
 
 /// Refreshes self-hosted STUN reachability (`hbbs:21116` + any dynamically known `hbbr:21118`
-/// servers) and classifies local IPv4 NAT behavior (`Cone` / `Linear` / `Random`).
-///
-/// Safe to call before WebRTC offerer/answerer creation: cached for 60s, fast (< 450ms worst
-/// case, ~25ms typical on reachable `hbbs`), and immediately registers verified self-hosted STUN
-/// servers with `WebRTCStream` so overseas fallback STUN timeouts are eliminated.
+/// servers) and classifies local IPv4 NAT behavior (`Cone` / `UnverifiedCone` / `Linear` / `Random`).
 pub async fn ensure_self_hosted_stun_and_nat(
     hbbs_server: &str,
     extra_relays: &[String],
@@ -387,9 +394,7 @@ pub async fn ensure_self_hosted_stun_and_nat(
         }
     }
 
-    // Always seed runtime STUN with hbbs immediately (even before the UDP probe finishes) so
-    // WebRTC never launches without hbbs at index 0.
-    let mut candidate_endpoints: Vec<(String, String)> = Vec::new(); // (bare host:port, stun:url)
+    let mut candidate_endpoints: Vec<(String, String)> = Vec::new();
     if let Some(hbbs_hp) = hbbs_udp_stun_addr_str(&hbbs) {
         let stun_url = format!("stun:{hbbs_hp}");
         candidate_endpoints.push((hbbs_hp, stun_url));
@@ -414,7 +419,6 @@ pub async fn ensure_self_hosted_stun_and_nat(
         return cached_local_nat_profile();
     }
 
-    // Seed unverified self-hosted STUN URLs immediately if nothing was verified yet.
     {
         let already_verified = NAT_PROBE_STATE
             .lock()
@@ -453,50 +457,47 @@ async fn probe_stun_and_classify(
         return cached_local_nat_profile();
     };
 
-    // Probe all resolved self-hosted STUN endpoints (hbbs:21116 + known hbbr:21118 servers)
-    // from the SAME local UDP socket to test Endpoint-Independent (Cone) vs Endpoint-Dependent
-    // (Symmetric) NAT mapping.
-    let mut verified_urls: Vec<String> = Vec::new();
+    // Probe all resolved self-hosted STUN endpoints from the SAME local UDP socket.
+    // Track DISTINCT server IPs separately from distinct ports: two ports on the same IP only
+    // detect Address-and-Port-Dependent Mapping (APDM), NOT Address-Dependent Mapping (ADM)!
+    let mut verified_ip_urls: Vec<String> = Vec::new();
     let mut same_sock_ports: Vec<u16> = Vec::new();
+    let mut distinct_ips: HashSet<IpAddr> = HashSet::new();
     let mut primary_target: Option<SocketAddr> = None;
 
-    for (addr, stun_url) in &resolved {
+    for (addr, _stun_url) in &resolved {
         if let Some(mapped) = stun_probe_once(&sock0, *addr, STUN_PROBE_TIMEOUT).await {
             if primary_target.is_none() {
                 primary_target = Some(*addr);
             }
-            verified_urls.push(stun_url.clone());
+            // Store resolved IPv4 literal URL (`stun:ip:port`) so multi-socket fanout (30..150
+            // local STUN sockets) incurs zero DNS lookups.
+            let ip_url = format!("stun:{}", addr);
+            if !verified_ip_urls.contains(&ip_url) {
+                verified_ip_urls.push(ip_url);
+            }
+            distinct_ips.insert(addr.ip());
             same_sock_ports.push(mapped.port());
-            // Two distinct endpoints are enough for Cone vs Symmetric, and up to 3 gives extra
-            // confidence in multi-relay setups without adding latency.
-            if verified_urls.len() >= 3 {
+            if verified_ip_urls.len() >= 3 && distinct_ips.len() >= 2 {
                 break;
             }
         }
     }
 
-    let stun_verified = !verified_urls.is_empty();
+    let stun_verified = !verified_ip_urls.is_empty();
     if stun_verified {
-        WebRTCStream::set_runtime_stun_servers(verified_urls.clone(), true);
+        WebRTCStream::set_runtime_stun_servers(verified_ip_urls.clone(), true);
     }
 
-    let mut profile = classify_port_samples(&same_sock_ports, same_sock_ports.len());
-    let detected_symmetric_via_stun =
-        same_sock_ports.len() >= 2 && profile.kind != WebRtcNatKind::Cone;
+    // Check APDM (different ports on same socket across endpoints) OR confirmed Cone (>=2 IPs).
+    let mut profile = classify_port_samples(&same_sock_ports, distinct_ips.len());
+    let detected_apdm_symmetric =
+        same_sock_ports.len() >= 2 && same_sock_ports.iter().any(|&p| p != same_sock_ports[0]);
     let known_tcp_symmetric = Config::get_nat_type() == NatType::SYMMETRIC as i32;
-    let known_tcp_asymmetric = Config::get_nat_type() == NatType::ASYMMETRIC as i32;
 
-    if profile.kind == WebRtcNatKind::Unknown && !detected_symmetric_via_stun && known_tcp_asymmetric
-    {
-        profile = WebRtcNatProfile {
-            kind: WebRtcNatKind::Cone,
-            stride: 0,
-            last_port: same_sock_ports.first().copied().unwrap_or(0),
-        };
-    } else if (detected_symmetric_via_stun || known_tcp_symmetric) && primary_target.is_some() {
-        // Symmetric NAT detected: collect 3 additional consecutive ephemeral-socket port samples
-        // against the verified self-hosted STUN target so `classify_port_samples` can distinguish
-        // Linear(stride, last_port) from Random (exact GameViewer rule).
+    if (detected_apdm_symmetric || known_tcp_symmetric) && primary_target.is_some() {
+        // Confirmed Symmetric NAT: probe 3 more consecutive local sockets to distinguish
+        // Linear(stride, last_port) from Random (GameViewer 0x18020e3e8..0x18020e60f).
         let target = primary_target.unwrap();
         let mut samples = same_sock_ports.clone();
         for _ in 0..3 {
@@ -506,11 +507,38 @@ async fn probe_stun_and_classify(
                 }
             }
         }
-        profile = classify_port_samples(&samples, 1);
+        profile = classify_port_samples(&samples, 0);
         if profile.kind == WebRtcNatKind::Unknown {
             profile.kind = WebRtcNatKind::Random;
             profile.last_port = samples.last().copied().unwrap_or(0);
         }
+    } else if profile.kind == WebRtcNatKind::Unknown && primary_target.is_some() {
+        // Only 1 distinct STUN IP responded (e.g. hbbs:21116 + hbbr:21118 on the same host), so we
+        // CANNOT rule out Address-Dependent Mapping (ADM) symmetric NAT! Probe 3 consecutive local
+        // sockets (~35ms) to discover whether our router allocates ports linearly or randomly, and
+        // tag as `UnverifiedCone` (with detected `stride`) instead of blindly trusting `Cone`.
+        let target = primary_target.unwrap();
+        let mut samples = Vec::with_capacity(4);
+        if let Some(&first_port) = same_sock_ports.first() {
+            samples.push(first_port);
+        }
+        for _ in 0..3 {
+            if let Ok(sock) = UdpSocket::bind("0.0.0.0:0").await {
+                if let Some(mapped) = stun_probe_once(&sock, target, STUN_PROBE_TIMEOUT).await {
+                    samples.push(mapped.port());
+                }
+            }
+        }
+        let stride_probe = classify_port_samples(&samples, 0);
+        profile = WebRtcNatProfile {
+            kind: WebRtcNatKind::UnverifiedCone,
+            stride: if stride_probe.kind == WebRtcNatKind::Linear {
+                stride_probe.stride
+            } else {
+                0
+            },
+            last_port: samples.last().copied().unwrap_or(0),
+        };
     }
 
     if profile.kind != WebRtcNatKind::Unknown {
@@ -525,19 +553,75 @@ async fn probe_stun_and_classify(
     }
 
     log::info!(
-        "Self-hosted STUN/NAT probe: verified={} servers={:?} profile={:?}",
+        "Self-hosted STUN/NAT probe: verified={} distinct_ips={} servers={:?} profile={:?}",
         stun_verified,
-        verified_urls,
+        distinct_ips.len(),
+        verified_ip_urls,
         profile
     );
     profile
 }
 
+/// Plans the exact GameViewer local STUN socket count (`1..=150`) for `WebRTCStream::new_with_options`,
+/// using an asymmetric Offerer/Answerer split so `webrtc-ice` never explodes its `L × R` checklist
+/// while achieving full GameViewer `150 × 500` (~68.3%/round) birthday collision rates:
+///
+/// - **Offerer** (`remote` not yet known):
+///   - `Random` => `150` sockets (Answerer will see `remote=Random` and drop to `1` socket + spray `500`)
+///   - `Linear` => `4` sockets (fast `LinearToCone` without 345-pair bloat; still feeds `BothLinear`)
+///   - `Cone` / `UnverifiedCone` / `Unknown` => `1` socket (Offerer plays the 500-port sprayer)
+/// - **Answerer** (`remote` already known from SDP offer):
+///   - `remote == Random` => `1` socket (Offerer already opened `150`; Answerer sprays `500`)
+///   - `local == Random` => `150` sockets (`Cone/UnverifiedCone/Linear → Random`)
+///   - `local == UnverifiedCone` & `remote` in `{UnverifiedCone, Cone, Unknown}` => `150` sockets
+///     (Offerer sprays `50` linear + `500` random => exact **`150 × 500`** against ADM ↔ ADM!)
+///   - `local == Linear` & `remote` in `{Linear, UnverifiedCone}` => `30` sockets (`BothLinear`)
+///   - `local == Linear` & `remote == Cone` => `4` sockets
+///   - `local == Cone` => `1` socket
+pub fn plan_webrtc_local_stun_sockets(
+    is_offerer: bool,
+    local: WebRtcNatProfile,
+    remote: Option<WebRtcNatProfile>,
+) -> usize {
+    if is_offerer {
+        return match local.kind {
+            WebRtcNatKind::Random => GV_RANDOM_TO_CONE_SOCKETS,
+            WebRtcNatKind::Linear => GV_LINEAR_TO_CONE_SOCKETS,
+            WebRtcNatKind::Cone | WebRtcNatKind::UnverifiedCone | WebRtcNatKind::Unknown => 1,
+        };
+    }
+
+    let remote_kind = remote.map(|r| r.kind).unwrap_or(WebRtcNatKind::Unknown);
+    if remote_kind == WebRtcNatKind::Random {
+        // Offerer already opened 150 local sockets; keep Answerer at 1 so Answerer can safely
+        // spray 500 unique random remote ports (`150 × 500` birthday collision).
+        return 1;
+    }
+
+    match (local.kind, remote_kind) {
+        (WebRtcNatKind::Random, _) => GV_RANDOM_TO_CONE_SOCKETS,
+        (
+            WebRtcNatKind::UnverifiedCone,
+            WebRtcNatKind::UnverifiedCone | WebRtcNatKind::Cone | WebRtcNatKind::Unknown,
+        ) => GV_RANDOM_TO_CONE_SOCKETS,
+        (WebRtcNatKind::UnverifiedCone, WebRtcNatKind::Linear) => GV_BOTH_LINEAR_SOCKETS,
+        (WebRtcNatKind::Linear, WebRtcNatKind::Linear | WebRtcNatKind::UnverifiedCone) => {
+            GV_BOTH_LINEAR_SOCKETS
+        }
+        (WebRtcNatKind::Linear, WebRtcNatKind::Cone | WebRtcNatKind::Unknown) => {
+            GV_LINEAR_TO_CONE_SOCKETS
+        }
+        (WebRtcNatKind::Cone | WebRtcNatKind::Unknown, _) | (_, WebRtcNatKind::Random) => 1,
+    }
+}
+
 /// GameViewer's 8 directional NAT combinations (`p2p_REPORT_zh.md` & `budget_REPORT_zh.md`),
-/// plus `ConeToCone` for standard full/restricted cone pairs.
+/// plus `ConeToCone` and `UnverifiedAdm` for single-IP STUN ADM-possible pairs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PunchCombo {
     ConeToCone,
+    /// At least one peer is `UnverifiedCone` (single-IP STUN, possible ADM symmetric NAT).
+    UnverifiedAdm { remote_stride: u16 },
     ConeToLinear { remote_stride: u16 },
     LinearToCone,
     ConeToRandom,
@@ -554,12 +638,27 @@ impl PunchCombo {
         let r_stride = remote.stride.max(1);
         match (local.kind, remote.kind) {
             (WebRtcNatKind::Cone, WebRtcNatKind::Cone) => Self::ConeToCone,
-            (WebRtcNatKind::Cone, WebRtcNatKind::Linear) => Self::ConeToLinear {
-                remote_stride: r_stride,
-            },
+            (WebRtcNatKind::Cone | WebRtcNatKind::UnverifiedCone, WebRtcNatKind::Linear) => {
+                Self::ConeToLinear {
+                    remote_stride: r_stride,
+                }
+            }
             (WebRtcNatKind::Linear, WebRtcNatKind::Cone) => Self::LinearToCone,
-            (WebRtcNatKind::Cone, WebRtcNatKind::Random) => Self::ConeToRandom,
-            (WebRtcNatKind::Random, WebRtcNatKind::Cone) => Self::RandomToCone,
+            (WebRtcNatKind::Linear, WebRtcNatKind::UnverifiedCone) => {
+                if remote.stride > 0 {
+                    Self::BothLinear {
+                        remote_stride: remote.stride,
+                    }
+                } else {
+                    Self::LinearToRandom
+                }
+            }
+            (WebRtcNatKind::Cone | WebRtcNatKind::UnverifiedCone, WebRtcNatKind::Random) => {
+                Self::ConeToRandom
+            }
+            (WebRtcNatKind::Random, WebRtcNatKind::Cone | WebRtcNatKind::UnverifiedCone) => {
+                Self::RandomToCone
+            }
             (WebRtcNatKind::Linear, WebRtcNatKind::Linear) => Self::BothLinear {
                 remote_stride: r_stride,
             },
@@ -568,12 +667,20 @@ impl PunchCombo {
                 remote_stride: r_stride,
             },
             (WebRtcNatKind::Random, WebRtcNatKind::Random) => Self::BothRandom,
-            // Unknown fallbacks: never assume a pair is hopeless; use conservative linear/random
-            // probing depending on what we do know about either peer.
+            (WebRtcNatKind::UnverifiedCone, WebRtcNatKind::UnverifiedCone)
+            | (WebRtcNatKind::Cone, WebRtcNatKind::UnverifiedCone)
+            | (WebRtcNatKind::UnverifiedCone, WebRtcNatKind::Cone) => Self::UnverifiedAdm {
+                remote_stride: remote.stride,
+            },
+            // Unknown fallbacks
             (WebRtcNatKind::Unknown, WebRtcNatKind::Linear) => Self::ConeToLinear {
                 remote_stride: r_stride,
             },
             (WebRtcNatKind::Unknown, WebRtcNatKind::Random) => Self::ConeToRandom,
+            (WebRtcNatKind::Unknown, WebRtcNatKind::UnverifiedCone)
+            | (WebRtcNatKind::UnverifiedCone, WebRtcNatKind::Unknown) => Self::UnverifiedAdm {
+                remote_stride: remote.stride,
+            },
             (WebRtcNatKind::Linear, WebRtcNatKind::Unknown) => Self::BothLinear {
                 remote_stride: local.stride.max(1),
             },
@@ -587,7 +694,7 @@ impl PunchCombo {
 
 /// Exact GameViewer `Cone → Linear` port predictor (`0x1802103a7..0x180210413`):
 /// generates `base_port + k * stride` for `k = 1..=count`, skipping 16-bit zero wraparound and
-/// deduplicating, plus a tiny `±1..=4` safety margin when `stride > 1`.
+/// deduplicating, plus a small `±1..=4` safety margin.
 pub fn predict_linear_ports(base_port: u16, stride: u16, count: usize) -> Vec<u16> {
     if base_port == 0 || count == 0 {
         return Vec::new();
@@ -604,7 +711,6 @@ pub fn predict_linear_ports(base_port: u16, stride: u16, count: usize) -> Vec<u1
             out.push(cur);
         }
     }
-    // Small negative & adjacent safety margin in case observed `base_port` was slightly ahead.
     for delta in 1u16..=4 {
         let up = base_port.wrapping_add(delta);
         if up != 0 && seen.insert(up) {
@@ -619,7 +725,7 @@ pub fn predict_linear_ports(base_port: u16, stride: u16, count: usize) -> Vec<u1
 }
 
 /// Exact GameViewer `BothLinear` target generator (`0x180210849..0x180210860`):
-/// includes the anchor `base_port + local_sockets * remote_stride` as well as intermediate steps
+/// prioritizes `base_port + local_sockets * remote_stride` and covers intermediate steps
 /// `1..=(local_sockets + 12)` so early and full-window linear sockets both collide.
 pub fn predict_both_linear_ports(
     base_port: u16,
@@ -634,7 +740,6 @@ pub fn predict_both_linear_ports(
     seen.insert(base_port);
     let mut out = Vec::with_capacity(local_sockets + 16);
 
-    // Prioritize GameViewer's anchor `p_last + local_socket_count * remote_stride` first!
     let anchor = base_port.wrapping_add((local_sockets as u16).wrapping_mul(step));
     if anchor != 0 && seen.insert(anchor) {
         out.push(anchor);
@@ -683,7 +788,6 @@ pub struct ParsedIpv4Srflx {
 pub fn parse_ipv4_srflx_candidate(candidate_json: &str) -> Option<ParsedIpv4Srflx> {
     let v: serde_json::Value = serde_json::from_str(candidate_json).ok()?;
     let cand_str = v.get("candidate")?.as_str()?;
-    // RFC 5245: `candidate:<foundation> <component> <protocol> <priority> <ip> <port> typ <type> ...`
     let tokens: Vec<&str> = cand_str.split_whitespace().collect();
     if tokens.len() < 8 {
         return None;
@@ -746,14 +850,12 @@ pub fn build_predicted_srflx_candidate_json(
 
 /// GameViewer full-punch driver for a single WebRTC session (`offerer` or `answerer`).
 ///
-/// Observes incoming remote IPv4 `srflx` candidates and, if ICE has not connected after a brief
-/// grace period (so normal `Cone↔Cone` incurs zero extra traffic), feeds paced predicted /
-/// birthday remote ports into `WebRTCStream::add_remote_ice_candidate` according to `PunchCombo`.
-/// Stops immediately via `epoch` invalidation the moment ICE becomes connected or the session ends.
+/// Respects `local_stun_sockets` so `L × R` stays bounded while achieving full GameViewer
+/// `150 × 500` birthday probing and immediate `epoch++` cancellation on ICE connect.
 pub struct WebRtcFullPuncher {
     stream: WebRTCStream,
     combo: PunchCombo,
-    remote_nat: WebRtcNatProfile,
+    local_stun_sockets: usize,
     epoch: Arc<AtomicU64>,
     punched_ips: Mutex<HashSet<Ipv4Addr>>,
 }
@@ -763,18 +865,20 @@ impl WebRtcFullPuncher {
         stream: WebRTCStream,
         local_nat: WebRtcNatProfile,
         remote_nat: WebRtcNatProfile,
+        local_stun_sockets: usize,
     ) -> Self {
         let combo = PunchCombo::select(local_nat, remote_nat);
         log::debug!(
-            "WebRTC GameViewer puncher armed: local={:?} remote={:?} combo={:?}",
+            "WebRTC GameViewer puncher armed: local={:?} remote={:?} combo={:?} local_sockets={}",
             local_nat,
             remote_nat,
-            combo
+            combo,
+            local_stun_sockets
         );
         Self {
             stream,
             combo,
-            remote_nat,
+            local_stun_sockets: local_stun_sockets.max(1),
             epoch: Arc::new(AtomicU64::new(1)),
             punched_ips: Mutex::new(HashSet::new()),
         }
@@ -804,20 +908,27 @@ impl WebRtcFullPuncher {
 
         let stream = self.stream.clone();
         let combo = self.combo;
-        let remote_last_port = if self.remote_nat.last_port > 0 {
-            self.remote_nat.last_port
-        } else {
-            srflx.port
-        };
+        let local_sockets = self.local_stun_sockets;
         let epoch = self.epoch.clone();
         let captured_epoch = epoch.load(Ordering::SeqCst);
 
         tokio::spawn(async move {
             // Brief grace so clean Cone↔Cone / LAN pairs connect with zero injected candidates.
-            let initial_grace = match combo {
-                PunchCombo::ConeToCone => Duration::from_millis(350),
-                PunchCombo::LinearToCone | PunchCombo::RandomToCone => Duration::from_millis(450),
-                _ => Duration::from_millis(180),
+            let initial_grace = if local_sockets >= 60 {
+                // Multi-socket birthday receiver (150 local sockets): let our 150 local sockets
+                // immediately probe the peer's live srflx port without bloating the checklist.
+                Duration::from_millis(600)
+            } else {
+                match combo {
+                    PunchCombo::ConeToLinear { .. }
+                    | PunchCombo::ConeToRandom
+                    | PunchCombo::BothLinear { .. }
+                    | PunchCombo::BothRandom => Duration::from_millis(60),
+                    PunchCombo::LinearToCone => Duration::from_millis(800),
+                    PunchCombo::UnverifiedAdm { .. } => Duration::from_millis(200),
+                    PunchCombo::ConeToCone => Duration::from_millis(250),
+                    _ => Duration::from_millis(120),
+                }
             };
             tokio::time::sleep(initial_grace).await;
             if epoch.load(Ordering::SeqCst) != captured_epoch || stream.is_ice_connected_or_closed()
@@ -825,63 +936,111 @@ impl WebRtcFullPuncher {
                 return;
             }
 
-            // Build Stage 1 (primary strategy) and optional Stage 2 (GameViewer escalation after
-            // 2.5s if Stage 1 did not yield a writable pair).
-            let (stage1_ports, escalate_random_count): (Vec<u16>, usize) = match combo {
-                PunchCombo::ConeToCone => {
-                    // Mild ±1..=12 neighbor window catches port-shifting routers that still look
-                    // like Cone to single-endpoint checks.
-                    (predict_linear_ports(srflx.port, 1, 12), 0)
+            // Always anchor on the LIVE `srflx.port` (never a stale 60s-old cached `last_port`!).
+            // Enforce asymmetric `L × R` checklist safety:
+            // - When `local_sockets >= 60` (150-socket birthday receiver), inject at most a tiny
+            //   neighbor margin (0..8 ports) so the peer's 500-port sprayer collides cleanly.
+            // - When `local_sockets <= 4` (sprayer), unleash full GameViewer 50 linear -> 500 random.
+            let (stage1_ports, escalate_delay_ms, escalate_random_count, stage1_per_tick): (
+                Vec<u16>,
+                u64,
+                usize,
+                usize,
+            ) = if local_sockets >= 60 {
+                match combo {
+                    PunchCombo::RandomToCone => (predict_linear_ports(srflx.port, 1, 4), 0, 0, 2),
+                    PunchCombo::UnverifiedAdm { remote_stride } => {
+                        let step = remote_stride.max(1);
+                        (predict_linear_ports(srflx.port, step, 6), 0, 0, 2)
+                    }
+                    _ => (predict_linear_ports(srflx.port, 1, 6), 0, 0, 2),
                 }
-                PunchCombo::ConeToLinear { remote_stride } => {
-                    let base = srflx.port.max(remote_last_port);
-                    (
-                        predict_linear_ports(base, remote_stride, GV_CONE_TO_LINEAR_COUNT),
+            } else {
+                match combo {
+                    PunchCombo::ConeToCone => (
+                        predict_linear_ports(srflx.port, 1, GV_CONE_TO_LINEAR_COUNT),
+                        1200,
                         GV_CONE_TO_RANDOM_PORTS,
-                    )
-                }
-                PunchCombo::BothLinear { remote_stride } => {
-                    let base = srflx.port.max(remote_last_port);
-                    (
-                        predict_both_linear_ports(base, GV_BOTH_LINEAR_SOCKETS, remote_stride),
-                        GV_SYM_TO_RANDOM_PORTS,
-                    )
-                }
-                PunchCombo::LinearToCone => {
-                    // Peer is Cone: our sockets already probe srflx.port; add small neighbor margin
-                    // and escalate only if peer turned out to be shifting.
-                    (predict_linear_ports(srflx.port, 1, 16), 0)
-                }
-                PunchCombo::RandomToCone => {
-                    // Peer is Cone and our local `webrtc-ice` already opened multi-socket STUN
-                    // slots probing srflx.port; add tiny neighbor window.
-                    (predict_linear_ports(srflx.port, 1, 8), 0)
-                }
-                PunchCombo::ConeToRandom => (
-                    sample_unique_random_ports(GV_CONE_TO_RANDOM_PORTS, srflx.port),
-                    0,
-                ),
-                PunchCombo::LinearToRandom | PunchCombo::BothRandom => (
-                    sample_unique_random_ports(GV_SYM_TO_RANDOM_PORTS, srflx.port),
-                    0,
-                ),
-                PunchCombo::RandomToLinear { remote_stride } => {
-                    let mut ports =
-                        predict_linear_ports(srflx.port.max(remote_last_port), remote_stride, 24);
-                    ports.extend(sample_unique_random_ports(
-                        GV_SYM_TO_RANDOM_PORTS,
-                        srflx.port,
-                    ));
-                    (ports, 0)
+                        6,
+                    ),
+                    PunchCombo::UnverifiedAdm { remote_stride } => {
+                        if remote_stride > 0 {
+                            (
+                                predict_linear_ports(
+                                    srflx.port,
+                                    remote_stride,
+                                    GV_CONE_TO_LINEAR_COUNT,
+                                ),
+                                800,
+                                GV_CONE_TO_RANDOM_PORTS,
+                                8,
+                            )
+                        } else {
+                            // Peer's port allocation looked random: 24 quick neighbor probes then
+                            // immediately spray full GameViewer 500 random ports!
+                            (
+                                predict_linear_ports(srflx.port, 1, 24),
+                                250,
+                                GV_CONE_TO_RANDOM_PORTS,
+                                8,
+                            )
+                        }
+                    }
+                    PunchCombo::ConeToLinear { remote_stride } => (
+                        predict_linear_ports(srflx.port, remote_stride, GV_CONE_TO_LINEAR_COUNT),
+                        1200,
+                        GV_CONE_TO_RANDOM_PORTS,
+                        8,
+                    ),
+                    PunchCombo::BothLinear { remote_stride } => (
+                        predict_both_linear_ports(srflx.port, GV_BOTH_LINEAR_SOCKETS, remote_stride),
+                        1500,
+                        if local_sockets <= 4 {
+                            GV_SYM_TO_RANDOM_PORTS
+                        } else {
+                            0
+                        },
+                        6,
+                    ),
+                    PunchCombo::LinearToCone => {
+                        // Peer is confirmed Cone: only inject a small neighbor margin after 800ms.
+                        (predict_linear_ports(srflx.port, 1, 12), 0, 0, 4)
+                    }
+                    PunchCombo::RandomToCone => (predict_linear_ports(srflx.port, 1, 8), 0, 0, 4),
+                    PunchCombo::ConeToRandom | PunchCombo::BothRandom => (
+                        sample_unique_random_ports(GV_CONE_TO_RANDOM_PORTS, srflx.port),
+                        0,
+                        0,
+                        10,
+                    ),
+                    PunchCombo::LinearToRandom => (
+                        sample_unique_random_ports(GV_SYM_TO_RANDOM_PORTS, srflx.port),
+                        0,
+                        0,
+                        8,
+                    ),
+                    PunchCombo::RandomToLinear { remote_stride } => {
+                        let mut ports = predict_linear_ports(srflx.port, remote_stride, 30);
+                        ports.extend(sample_unique_random_ports(
+                            if local_sockets <= 4 {
+                                GV_CONE_TO_RANDOM_PORTS
+                            } else {
+                                20
+                            },
+                            srflx.port,
+                        ));
+                        (ports, 0, 0, 8)
+                    }
                 }
             };
 
             log::debug!(
-                "WebRTC GameViewer punch injecting {} stage-1 predicted candidate(s) for {}:{} (combo={:?})",
+                "WebRTC GameViewer punch injecting {} stage-1 candidate(s) for {}:{} (combo={:?}, local_sockets={})",
                 stage1_ports.len(),
                 srflx.ip,
                 srflx.port,
-                combo
+                combo,
+                local_sockets
             );
 
             let mut seq = 1usize;
@@ -892,7 +1051,7 @@ impl WebRtcFullPuncher {
                 &epoch,
                 captured_epoch,
                 &mut seq,
-                2,
+                stage1_per_tick,
             )
             .await
             {
@@ -900,16 +1059,14 @@ impl WebRtcFullPuncher {
             }
 
             if escalate_random_count > 0 {
-                // GameViewer Cone→Linear / BothLinear escalation: wait 2.5s for linear checks to
-                // land, then escalate to random birthday sampling if still not connected.
-                let wait_deadline = Instant::now() + Duration::from_millis(2500);
+                let wait_deadline = Instant::now() + Duration::from_millis(escalate_delay_ms);
                 while Instant::now() < wait_deadline {
                     if epoch.load(Ordering::SeqCst) != captured_epoch
                         || stream.is_ice_connected_or_closed()
                     {
                         return;
                     }
-                    tokio::time::sleep(Duration::from_millis(50)).await;
+                    tokio::time::sleep(Duration::from_millis(40)).await;
                 }
                 let random_ports = sample_unique_random_ports(escalate_random_count, srflx.port);
                 log::debug!(
@@ -924,7 +1081,7 @@ impl WebRtcFullPuncher {
                     &epoch,
                     captured_epoch,
                     &mut seq,
-                    3,
+                    10,
                 )
                 .await;
             }
@@ -966,8 +1123,8 @@ async fn inject_ports_paced(
     true
 }
 
-/// Builds the ordered native UDP IPv4 punch target port list for `punch_udp_multiport` using
-/// GameViewer's 8-combination strategy (falling back to neighbor scan for `ConeToCone`).
+/// Builds the ordered native UDP IPv4 punch target port list and temporary local socket count
+/// for `punch_udp_gameviewer` using full GameViewer 4.46 budgets (`50`, `30`, `150`, `500`).
 pub fn native_udp_target_ports(
     primary_port: u16,
     local_nat: WebRtcNatProfile,
@@ -975,13 +1132,30 @@ pub fn native_udp_target_ports(
 ) -> (PunchCombo, Vec<u16>, usize) {
     let combo = PunchCombo::select(local_nat, remote_nat);
     match combo {
-        PunchCombo::ConeToCone => (combo, predict_linear_ports(primary_port, 1, 12), 0),
+        PunchCombo::ConeToCone => (
+            combo,
+            predict_linear_ports(primary_port, 1, GV_CONE_TO_LINEAR_COUNT),
+            0,
+        ),
+        PunchCombo::UnverifiedAdm { remote_stride } => {
+            let mut ports =
+                predict_linear_ports(primary_port, remote_stride.max(1), GV_CONE_TO_LINEAR_COUNT);
+            ports.extend(sample_unique_random_ports(
+                GV_CONE_TO_RANDOM_PORTS,
+                primary_port,
+            ));
+            (combo, ports, GV_BOTH_LINEAR_SOCKETS)
+        }
         PunchCombo::ConeToLinear { remote_stride } => (
             combo,
             predict_linear_ports(primary_port, remote_stride, GV_CONE_TO_LINEAR_COUNT),
             0,
         ),
-        PunchCombo::LinearToCone => (combo, predict_linear_ports(primary_port, 1, 16), 8),
+        PunchCombo::LinearToCone => (
+            combo,
+            predict_linear_ports(primary_port, 1, 16),
+            GV_LINEAR_TO_CONE_SOCKETS,
+        ),
         PunchCombo::RandomToCone => (
             combo,
             predict_linear_ports(primary_port, 1, 8),
@@ -1003,7 +1177,7 @@ pub fn native_udp_target_ports(
             GV_BOTH_LINEAR_SOCKETS,
         ),
         PunchCombo::RandomToLinear { remote_stride } => {
-            let mut ports = predict_linear_ports(primary_port, remote_stride, 24);
+            let mut ports = predict_linear_ports(primary_port, remote_stride, 30);
             ports.extend(sample_unique_random_ports(
                 GV_SYM_TO_RANDOM_PORTS,
                 primary_port,
@@ -1024,7 +1198,6 @@ mod tests {
         assert_eq!(&req[0..2], &[0x00, 0x01]);
         assert_eq!(&req[4..8], &STUN_MAGIC_COOKIE);
 
-        // Build RFC 5389 IPv4 XOR-MAPPED-ADDRESS response for 203.0.113.9:51234
         let mut resp = Vec::new();
         resp.extend_from_slice(&STUN_BINDING_SUCCESS_RESPONSE.to_be_bytes());
         resp.extend_from_slice(&12u16.to_be_bytes());
@@ -1040,14 +1213,21 @@ mod tests {
             resp.push(ip[i] ^ STUN_MAGIC_COOKIE[i]);
         }
         let parsed = parse_stun_binding_response(&resp, &txid).expect("parsed v4");
-        assert_eq!(parsed, SocketAddr::new(IpAddr::V4(Ipv4Addr::new(203, 0, 113, 9)), 51234));
+        assert_eq!(
+            parsed,
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::new(203, 0, 113, 9)), 51234)
+        );
     }
 
     #[test]
-    fn gameviewer_nat_classifier_matches_cone_linear_random_rules() {
-        // Same port across 2 distinct STUN endpoints => Cone
+    fn gameviewer_nat_classifier_requires_distinct_ips_for_cone() {
+        // Same port across 2 DISTINCT STUN IPs => confirmed Cone
         let cone = classify_port_samples(&[40000, 40000], 2);
         assert_eq!(cone.kind, WebRtcNatKind::Cone);
+
+        // Same port across 1 STUN IP (e.g. same-host hbbs:21116 + hbbr:21118) => NOT confirmed Cone!
+        let single_ip = classify_port_samples(&[40000, 40000], 1);
+        assert_eq!(single_ip.kind, WebRtcNatKind::Unknown);
 
         // Exactly 2 distinct ports => conservative Random (GameViewer 0x18020e450)
         let two = classify_port_samples(&[40000, 40002], 2);
@@ -1064,7 +1244,7 @@ mod tests {
             }
         );
 
-        // 4 samples with 1 concurrent-traffic skip (2*stride) => still Linear
+        // 4+ samples with 1 concurrent-traffic skip => still Linear
         let noisy_linear = classify_port_samples(&[40000, 40002, 40006, 40008, 40010], 1);
         assert_eq!(noisy_linear.kind, WebRtcNatKind::Linear);
         assert_eq!(noisy_linear.stride, 2);
@@ -1075,24 +1255,70 @@ mod tests {
     }
 
     #[test]
+    fn asymmetric_webrtc_socket_planner_keeps_150x500_without_explosion() {
+        let cone = WebRtcNatProfile {
+            kind: WebRtcNatKind::Cone,
+            ..Default::default()
+        };
+        let unverified = WebRtcNatProfile {
+            kind: WebRtcNatKind::UnverifiedCone,
+            ..Default::default()
+        };
+        let linear = WebRtcNatProfile {
+            kind: WebRtcNatKind::Linear,
+            stride: 1,
+            last_port: 40000,
+        };
+        let random = WebRtcNatProfile {
+            kind: WebRtcNatKind::Random,
+            ..Default::default()
+        };
+
+        // UnverifiedCone ↔ UnverifiedCone (ADM ↔ ADM): Offerer=1 (sprays 500), Answerer=150
+        assert_eq!(plan_webrtc_local_stun_sockets(true, unverified, None), 1);
+        assert_eq!(
+            plan_webrtc_local_stun_sockets(false, unverified, Some(unverified)),
+            150
+        );
+
+        // Random ↔ Random: Offerer=150, Answerer sees remote=Random => 1 (sprays 500)
+        assert_eq!(plan_webrtc_local_stun_sockets(true, random, None), 150);
+        assert_eq!(
+            plan_webrtc_local_stun_sockets(false, random, Some(random)),
+            1
+        );
+
+        // Cone ↔ Random: Offerer=1 (sprays 500), Answerer=150
+        assert_eq!(plan_webrtc_local_stun_sockets(true, cone, None), 1);
+        assert_eq!(
+            plan_webrtc_local_stun_sockets(false, random, Some(cone)),
+            150
+        );
+
+        // BothLinear: Offerer=4, Answerer=30
+        assert_eq!(plan_webrtc_local_stun_sockets(true, linear, None), 4);
+        assert_eq!(
+            plan_webrtc_local_stun_sockets(false, linear, Some(linear)),
+            30
+        );
+    }
+
+    #[test]
     fn gameviewer_port_predictors_skip_zero_and_deduplicate() {
-        // Linear wraparound skips 0
         let wrap = predict_linear_ports(65534, 2, 5);
         assert!(!wrap.contains(&0));
         assert!(wrap.contains(&2));
         assert!(wrap.contains(&4));
 
-        // BothLinear prioritizes anchor p_last + 30*stride
         let both = predict_both_linear_ports(40000, 30, 2);
         assert_eq!(both[0], 40060);
         assert!(both.contains(&40002));
         assert!(!both.contains(&0));
 
-        // Random sampler produces exact unique count excluding 0 and primary
-        let rnd = sample_unique_random_ports(250, 50000);
-        assert_eq!(rnd.len(), 250);
+        let rnd = sample_unique_random_ports(GV_CONE_TO_RANDOM_PORTS, 50000);
+        assert_eq!(rnd.len(), 500);
         let uniq: HashSet<u16> = rnd.iter().copied().collect();
-        assert_eq!(uniq.len(), 250);
+        assert_eq!(uniq.len(), 500);
         assert!(!uniq.contains(&0));
         assert!(!uniq.contains(&50000));
     }
@@ -1109,10 +1335,12 @@ mod tests {
         assert_eq!(reparsed.port, 45125);
         assert_eq!(reparsed.ip, parsed.ip);
 
-        let host_cand = r#"{"candidate":"candidate:1 1 udp 2122260223 192.168.1.5 45123 typ host"}"#;
+        let host_cand =
+            r#"{"candidate":"candidate:1 1 udp 2122260223 192.168.1.5 45123 typ host"}"#;
         assert!(parse_ipv4_srflx_candidate(host_cand).is_none());
 
-        let v6_srflx = r#"{"candidate":"candidate:1 1 udp 1694498815 2001:db8::1 45123 typ srflx raddr :: rport 0"}"#;
+        let v6_srflx =
+            r#"{"candidate":"candidate:1 1 udp 1694498815 2001:db8::1 45123 typ srflx raddr :: rport 0"}"#;
         assert!(parse_ipv4_srflx_candidate(v6_srflx).is_none());
     }
 

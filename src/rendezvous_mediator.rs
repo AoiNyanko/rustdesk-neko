@@ -988,8 +988,20 @@ impl RendezvousMediator {
             crate::nat_punch::cached_local_nat_profile()
         };
         let remote_nat = WebRTCStream::endpoint_nat_profile(&ph.webrtc_sdp_offer);
-        let mut stream =
-            WebRTCStream::new(&ph.webrtc_sdp_offer, relay_only_ice, CONNECT_TIMEOUT).await?;
+        let local_stun_sockets = if relay_only_ice {
+            1
+        } else {
+            crate::nat_punch::plan_webrtc_local_stun_sockets(false, local_nat, Some(remote_nat))
+        };
+        let ipv4_only = local_stun_sockets >= 16 && crate::get_ipv6_socket().await.is_none();
+        let mut stream = WebRTCStream::new_with_options(
+            &ph.webrtc_sdp_offer,
+            relay_only_ice,
+            CONNECT_TIMEOUT,
+            local_stun_sockets,
+            ipv4_only,
+        )
+        .await?;
         let answer = stream.local_endpoint().to_owned();
         let session_key = stream.session_key().to_owned();
         let return_route = ph.socket_addr.clone();
@@ -1009,6 +1021,7 @@ impl RendezvousMediator {
                 stream.clone(),
                 local_nat,
                 remote_nat,
+                local_stun_sockets,
             ))
         });
 

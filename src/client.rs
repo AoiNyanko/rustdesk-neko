@@ -549,21 +549,35 @@ impl Client {
         // WebRTC uses its own ICE sockets and does not depend on the legacy UDP punch socket.
         // When this request carries an offer, `_start_inner` keeps its rendezvous socket solely
         // for trickle signaling; a separate offer-less request owns any TCP punch attempt.
+        let mut webrtc_local_sockets = 1usize;
         let webrtc_offerer = if Self::should_create_webrtc_offerer(&interface) {
-            if !interface.is_policy_relay() {
+            let local_nat = if !interface.is_policy_relay() {
                 // Ensure self-hosted hbbs/hbbr STUN servers are registered and local GameViewer
-                // NAT profile (Cone / Linear / Random) is ready before building the offerer.
-                let _ = crate::nat_punch::ensure_self_hosted_stun_and_nat(
-                    &rendezvous_server,
-                    &[],
-                    450,
-                )
-                .await;
-            }
+                // NAT profile (Cone / UnverifiedCone / Linear / Random) is ready before building
+                // the offerer.
+                crate::nat_punch::ensure_self_hosted_stun_and_nat(&rendezvous_server, &[], 450)
+                    .await
+            } else {
+                crate::nat_punch::cached_local_nat_profile()
+            };
+            webrtc_local_sockets = if interface.is_policy_relay() {
+                1
+            } else {
+                crate::nat_punch::plan_webrtc_local_stun_sockets(true, local_nat, None)
+            };
+            let ipv4_only = !policy.allow_ipv6() || (ipv6.is_none() && webrtc_local_sockets >= 16);
             // ICE policy follows relay-by-POLICY, not force_relay: under WebSocket the
             // latter is set for the classic paths, but ICE opens its own sockets and may
             // still go direct - that is the only P2P path ws deployments have.
-            match WebRTCStream::new("", interface.is_policy_relay(), CONNECT_TIMEOUT).await {
+            match WebRTCStream::new_with_options(
+                "",
+                interface.is_policy_relay(),
+                CONNECT_TIMEOUT,
+                webrtc_local_sockets,
+                ipv4_only,
+            )
+            .await
+            {
                 Ok(stream) => Some(stream),
                 Err(err) => {
                     log::warn!("webrtc offerer setup failed: {}", err);
@@ -584,6 +598,7 @@ impl Client {
             Some(stop_udp_tx),
             ipv6,
             webrtc_offerer,
+            webrtc_local_sockets,
             rendezvous_server.clone(),
             servers.clone(),
             contained,
@@ -633,6 +648,7 @@ impl Client {
                 None,
                 None,
                 None,
+                1,
                 rendezvous_server,
                 servers,
                 contained,
@@ -645,7 +661,7 @@ impl Client {
         // instead of letting a fast-failing TCP punch's relay cancel it once `direct_failures > 0`
         // shrinks TCP's connect timeout. Direct TCP P2P still wins immediately.
         let outer_relay_delay_ms = if native_pref || has_webrtc_offerer {
-            Self::relay_fallback_delay_ms().max(Self::WEBRTC_CONNECT_FLOOR_MS)
+            Self::relay_fallback_delay_ms().max(Self::WEBRTC_AUTO_PREFERENCE_MS)
         } else {
             Self::relay_fallback_delay_ms()
         };
@@ -702,24 +718,23 @@ impl Client {
     const WEBRTC_CONNECT_FLOOR_MS: u64 = 2500;
 
     /// When WebRTC answered on a relay-raced path (e.g. symmetric NAT), give public IPv4 STUN +
-    /// ICE + GameViewer port prediction + DTLS a fair window before committing a fast TCP relay.
-    const WEBRTC_AUTO_PREFERENCE_MS: u64 = 1500;
+    /// ICE + GameViewer port prediction + DTLS + SCTP `on_open` enough headroom before committing
+    /// a fast relay (observed 1.64s–2.24s on Linear↔Cone WAN).
+    const WEBRTC_AUTO_PREFERENCE_MS: u64 = 3000;
 
     /// When the user explicitly selects WebRTC as the target transport, hold relay fallback long
-    /// enough for STUN timeouts + ICE connectivity checks + DTLS handshake to complete instead of
-    /// letting a 600ms TCP relay preempt WebRTC.
-    const WEBRTC_EXPLICIT_PREFERENCE_MS: u64 = 6000;
+    /// enough for GameViewer's full 150×500 birthday punch + ICE + DTLS + SCTP handshake to land.
+    const WEBRTC_EXPLICIT_PREFERENCE_MS: u64 = 10_000;
 
     /// Dual-stack IPv4/IPv6 race delay: 0ms lets both families race concurrently so the
     /// OS/network picks whichever direct path completes first without artificially penalizing
     /// IPv4 or requiring IPv6.
     const IPV4_AFTER_IPV6_DELAY_MS: u64 = 0;
 
-    /// The total budget for racing every direct candidate before handing over to the relay. The
-    /// individual per-leg timeouts (`connect_timeout`, the WebRTC floor) can exceed this on slow
-    /// NAT or aggressive ICE, so an outer cap keeps the whole punch round bounded. The plan's
-    /// locked constant is 8 s.
-    const TOTAL_ATTEMPT_WINDOW_MS: u64 = 8_000;
+    /// The total budget for racing every direct candidate before handing over to the relay.
+    /// Sized above `WEBRTC_EXPLICIT_PREFERENCE_MS` so explicit WebRTC GameViewer punching is not
+    /// truncated by the outer race cap.
+    const TOTAL_ATTEMPT_WINDOW_MS: u64 = 12_000;
 
     /// When a native UDP transport is preferred ("auto"/"kcp"/"quic"), how long the pure TCP
     /// punch round waits before it joins the race. Enough for a UDP punch + KCP/QUIC handshake
@@ -786,16 +801,60 @@ impl Client {
         let (stop_tx, mut stop_rx) = oneshot::channel::<()>();
         tokio::spawn(async move {
             let mut pending_resend: Vec<(Instant, RendezvousMessage)> = Vec::new();
-            loop {
-                match stop_rx.try_recv() {
-                    Ok(_) | Err(tokio::sync::oneshot::error::TryRecvError::Closed) => break,
-                    Err(tokio::sync::oneshot::error::TryRecvError::Empty) => {}
-                }
+            let mut resend_tick = tokio::time::interval(Duration::from_millis(100));
+            resend_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
 
-                if let Some(rx) = local_ice_rx.as_mut() {
-                    loop {
-                        match rx.try_recv() {
-                            Ok(candidate) => {
+            // Drain any candidates already gathered before the bridge started without waiting.
+            if let Some(rx) = local_ice_rx.as_mut() {
+                loop {
+                    match rx.try_recv() {
+                        Ok(candidate) => {
+                            let mut msg = RendezvousMessage::new();
+                            msg.set_ice_candidate(IceCandidate {
+                                id: peer.clone(),
+                                session_key: session_key.clone(),
+                                candidate,
+                                ..Default::default()
+                            });
+                            match timeout(3000, socket.send(&msg)).await {
+                                Ok(Ok(())) => pending_resend.push((Instant::now(), msg)),
+                                Ok(Err(err)) => {
+                                    log::warn!("failed to send WebRTC ICE candidate: {}", err);
+                                    if let Some(p) = full_puncher.as_ref() {
+                                        p.stop();
+                                    }
+                                    return;
+                                }
+                                Err(_) => {
+                                    log::warn!("WebRTC ICE candidate send timed out");
+                                    if let Some(p) = full_puncher.as_ref() {
+                                        p.stop();
+                                    }
+                                    return;
+                                }
+                            }
+                        }
+                        Err(TryRecvError::Empty) => break,
+                        Err(TryRecvError::Disconnected) => {
+                            local_ice_rx = None;
+                            break;
+                        }
+                    }
+                }
+            }
+
+            loop {
+                tokio::select! {
+                    biased;
+                    _ = &mut stop_rx => break,
+                    cand_opt = async {
+                        match local_ice_rx.as_mut() {
+                            Some(rx) => rx.recv().await,
+                            None => std::future::pending().await,
+                        }
+                    }, if local_ice_rx.is_some() => {
+                        match cand_opt {
+                            Some(candidate) => {
                                 let mut msg = RendezvousMessage::new();
                                 msg.set_ice_candidate(IceCandidate {
                                     id: peer.clone(),
@@ -803,98 +862,84 @@ impl Client {
                                     candidate,
                                     ..Default::default()
                                 });
-                                // Bound the send so a stalled rendezvous socket cannot block the
-                                // bridge past its stop signal.
+                                match timeout(3000, socket.send(&msg)).await {
+                                    Ok(Ok(())) => pending_resend.push((Instant::now(), msg)),
+                                    Ok(Err(err)) => {
+                                        log::warn!("failed to send WebRTC ICE candidate: {}", err);
+                                        break;
+                                    }
+                                    Err(_) => {
+                                        log::warn!("WebRTC ICE candidate send timed out");
+                                        break;
+                                    }
+                                }
+                            }
+                            None => {
+                                local_ice_rx = None;
+                            }
+                        }
+                    }
+                    incoming = socket.next() => {
+                        match incoming {
+                            None => break,
+                            Some(Ok(bytes)) => {
+                                if let Ok(msg_in) = RendezvousMessage::parse_from_bytes(&bytes) {
+                                    if let Some(rendezvous_message::Union::IceCandidate(ice)) =
+                                        msg_in.union
+                                    {
+                                        if Self::is_expected_webrtc_ice_candidate(&ice, &session_key)
+                                        {
+                                            if let Some(p) = full_puncher.as_ref() {
+                                                p.observe_remote_candidate(&ice.candidate);
+                                            }
+                                            if let Err(err) = webrtc
+                                                .add_remote_ice_candidate(&ice.candidate)
+                                                .await
+                                            {
+                                                if let Some(n) = REJECTED_ICE_LOG.due() {
+                                                    log::warn!(
+                                                        "failed to add {} WebRTC ICE candidate(s), last: {}",
+                                                        n,
+                                                        err
+                                                    );
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            Some(Err(err)) => {
+                                log::debug!("WebRTC ICE bridge socket read ended: {}", err);
+                                break;
+                            }
+                        }
+                    }
+                    _ = resend_tick.tick(), if !pending_resend.is_empty() => {
+                        let mut i = 0;
+                        while i < pending_resend.len() {
+                            if pending_resend[i].0.elapsed() >= Self::WEBRTC_ICE_RESEND_DELAY {
+                                let (_, msg) = pending_resend.swap_remove(i);
                                 match timeout(3000, socket.send(&msg)).await {
                                     Ok(Ok(())) => {}
                                     Ok(Err(err)) => {
-                                        log::warn!("failed to send WebRTC ICE candidate: {}", err);
+                                        log::warn!("failed to re-send WebRTC ICE candidate: {}", err);
                                         if let Some(p) = full_puncher.as_ref() {
                                             p.stop();
                                         }
                                         return;
                                     }
                                     Err(_) => {
-                                        log::warn!("WebRTC ICE candidate send timed out");
+                                        log::warn!("WebRTC ICE candidate re-send timed out");
                                         if let Some(p) = full_puncher.as_ref() {
                                             p.stop();
                                         }
                                         return;
                                     }
                                 }
-                                pending_resend.push((Instant::now(), msg));
-                            }
-                            Err(TryRecvError::Empty) => break,
-                            Err(TryRecvError::Disconnected) => {
-                                local_ice_rx = None;
-                                break;
+                            } else {
+                                i += 1;
                             }
                         }
-                    }
-                }
-
-                // Re-send each candidate once after a short delay: the rendezvous hop to the peer
-                // can be UDP, so the first copy may be lost; the remote ICE agent dedups repeats.
-                let mut i = 0;
-                while i < pending_resend.len() {
-                    if pending_resend[i].0.elapsed() >= Self::WEBRTC_ICE_RESEND_DELAY {
-                        let (_, msg) = pending_resend.swap_remove(i);
-                        match timeout(3000, socket.send(&msg)).await {
-                            Ok(Ok(())) => {}
-                            Ok(Err(err)) => {
-                                log::warn!("failed to re-send WebRTC ICE candidate: {}", err);
-                                if let Some(p) = full_puncher.as_ref() {
-                                    p.stop();
-                                }
-                                return;
-                            }
-                            Err(_) => {
-                                log::warn!("WebRTC ICE candidate re-send timed out");
-                                if let Some(p) = full_puncher.as_ref() {
-                                    p.stop();
-                                }
-                                return;
-                            }
-                        }
-                    } else {
-                        i += 1;
-                    }
-                }
-
-                // Read one incoming message, blocking up to the poll window. Distinguish a real
-                // timeout (keep looping to drain outbound candidates) from stream EOF/error: the
-                // rendezvous server closes the punch connection after the response, and an
-                // unrecognized-message server closes it on the first candidate we send. Without
-                // this, the collapsed None-on-EOF made the loop hot-spin a core until stop.
-                match timeout(100, socket.next()).await {
-                    Err(_) => {}
-                    Ok(None) => break,
-                    Ok(Some(Ok(bytes))) => {
-                        if let Ok(msg_in) = RendezvousMessage::parse_from_bytes(&bytes) {
-                            if let Some(rendezvous_message::Union::IceCandidate(ice)) = msg_in.union
-                            {
-                                if Self::is_expected_webrtc_ice_candidate(&ice, &session_key) {
-                                    if let Some(p) = full_puncher.as_ref() {
-                                        p.observe_remote_candidate(&ice.candidate);
-                                    }
-                                    if let Err(err) =
-                                        webrtc.add_remote_ice_candidate(&ice.candidate).await
-                                    {
-                                        if let Some(n) = REJECTED_ICE_LOG.due() {
-                                            log::warn!(
-                                                "failed to add {} WebRTC ICE candidate(s), last: {}",
-                                                n,
-                                                err
-                                            );
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    Ok(Some(Err(err))) => {
-                        log::debug!("WebRTC ICE bridge socket read ended: {}", err);
-                        break;
                     }
                 }
             }
@@ -915,6 +960,7 @@ impl Client {
         stop_udp_tx: Option<oneshot::Sender<()>>,
         mut ipv6: Option<(Arc<UdpSocket>, bytes::Bytes)>,
         webrtc_offerer: Option<WebRTCStream>,
+        webrtc_local_sockets: usize,
         mut rendezvous_server: String,
         servers: Vec<String>,
         contained: bool,
@@ -1232,6 +1278,7 @@ impl Client {
                                                     webrtc.clone(),
                                                     crate::nat_punch::cached_local_nat_profile(),
                                                     remote_nat,
+                                                    webrtc_local_sockets,
                                                 ),
                                             ));
                                         }
@@ -1508,6 +1555,7 @@ impl Client {
                                     webrtc.clone(),
                                     crate::nat_punch::cached_local_nat_profile(),
                                     remote_nat,
+                                    webrtc_local_sockets,
                                 ),
                             ));
                         }
