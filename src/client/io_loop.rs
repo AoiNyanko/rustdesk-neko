@@ -974,14 +974,14 @@ impl<T: InvokeUiSession> Remote<T> {
                                                 let remaining = ack_deadline
                                                     .saturating_duration_since(Instant::now());
                                                 if remaining.is_zero() {
-                                                    hbb_common::bail!("hot-switch ACK timed out (peer may not support live migration)");
+                                                    hbb_common::bail!("Peer did not ACK hot switch (older host may not support live switch; update host or reconnect with peer policy)");
                                                 }
                                                 let next = tokio::time::timeout(
                                                     remaining,
                                                     new_stream.next(),
                                                 )
                                                 .await
-                                                .map_err(|_| hbb_common::anyhow::anyhow!("hot-switch ACK timed out"))?;
+                                                .map_err(|_| hbb_common::anyhow::anyhow!("Peer did not ACK hot switch (older host may not support live switch; update host or reconnect with peer policy)"))?;
                                                 let Some(frame_res) = next else {
                                                     hbb_common::bail!("hot-switch channel closed before ACK");
                                                 };

@@ -1095,7 +1095,7 @@ impl Client {
             .map(|stream| stream.local_endpoint().to_owned())
             .unwrap_or_default();
         let policy = interface.transport_policy();
-        let allow_tcp_punch = tcp_punch_allowed()
+        let mut allow_tcp_punch = tcp_punch_allowed()
             && policy.allow_tcp_punch()
             && policy.allow_ipv4()
             && request_allows_tcp_punch(&webrtc_sdp_offer);
@@ -1200,6 +1200,13 @@ impl Client {
                             feedback = ph.feedback;
                             webrtc_sdp_answer = ph.webrtc_sdp_answer;
                             let s = udp.0.take();
+                            if ph.is_udp && !is_local {
+                                // Controlled host took `punch_udp_hole` and returned early without
+                                // listening on TCP. Dialing TCP to a UDP NAT port can never reach
+                                // the peer and under TUN proxies produces a fake SYN-ACK that
+                                // preempts KCP/QUIC and later resets during `secure_connection`.
+                                allow_tcp_punch = false;
+                            }
                             if udp_nat_port > 0 && ph.is_udp && s.is_some() {
                                 if let Some(s) = s {
                                     // Keep the IPv4 UDP punch socket unconnected until
@@ -1998,11 +2005,20 @@ impl Client {
         let res = Self::secure_connection(peer_id, signed_id_pk.clone(), key, &mut conn).await;
         let pk: Option<Vec<u8>> = match res {
             Ok(pk) => pk,
-            Err(e) if typ == TransportKind::WebRtc && !relay_server.is_empty() && policy.allow_relay_fallback() => {
-                // WebRTC won the race but identity/DTLS binding failed; fall back to a freshly
-                // coordinated relay instead of failing the whole attempt. The guard is dropped
-                // first so the bad pc is closed promptly.
-                log::warn!("WebRTC secure handshake failed ({}), falling back to relay", e);
+            Err(e)
+                if (typ == TransportKind::WebRtc
+                    || (direct && Self::is_retryable_direct_secure_error(&e)))
+                    && !relay_server.is_empty()
+                    && policy.allow_relay_fallback() =>
+            {
+                // Direct/WebRTC won the race but handshake failed (e.g. DTLS binding mismatch or
+                // TUN proxy false-positive TCP ACK that later RST/timed out); fall back to a
+                // freshly-coordinated relay instead of failing the whole attempt.
+                log::warn!(
+                    "{} secure handshake failed ({}), falling back to relay",
+                    typ.label(),
+                    e
+                );
                 drop(webrtc_guard.take());
                 match Self::request_relay(
                     peer_id,
@@ -2025,7 +2041,11 @@ impl Client {
                                 conn = relay_conn;
                                 kcp = relay_kcp;
                                 typ = relay_typ;
-                                family = IpFamily::V4;
+                                family = if policy.prefer_ipv4_for_relay(true) {
+                                    IpFamily::V4
+                                } else {
+                                    IpFamily::V6
+                                };
                                 direct = false;
                                 pk
                             }
@@ -2038,7 +2058,8 @@ impl Client {
                     Err(relay_e) => {
                         interface.update_direct(Some(direct));
                         bail!(
-                            "WebRTC secure failed ({}); relay fallback also failed: {}",
+                            "{} secure failed ({}); relay fallback also failed: {}",
+                            typ.label(),
                             e,
                             relay_e
                         );
@@ -2073,6 +2094,31 @@ impl Client {
         );
         log::debug!("{} punch secure_connection ok", punch_type);
         Ok((conn, direct, pk, kcp, typ, family))
+    }
+
+    /// Transport-level failures during direct `secure_connection` (for example a TUN proxy
+    /// locally ACK'ing TCP and later resetting/timing out) may safely fall back to relay when
+    /// relay fallback is permitted; cryptographic identity/key errors must never be masked.
+    fn is_retryable_direct_secure_error(err: &hbb_common::anyhow::Error) -> bool {
+        let msg = err.to_string().to_ascii_lowercase();
+        if msg.contains("invalid public key")
+            || msg.contains("key mismatch")
+            || msg.contains("fingerprint")
+            || msg.contains("not bound to peer identity")
+        {
+            return false;
+        }
+        msg.contains("reset by the peer")
+            || msg.contains("connection reset")
+            || msg.contains("connection aborted")
+            || msg.contains("broken pipe")
+            || msg.contains("deadline")
+            || msg.contains("timed out")
+            || msg.contains("timeout")
+            || msg.contains("10054")
+            || msg.contains("10053")
+            || msg.contains("eof")
+            || msg.contains("closed")
     }
 
     /// Establish secure connection with the server.
@@ -5812,6 +5858,7 @@ pub trait Interface: Send + Clone + 'static + Sized {
         } else if direct == Some(true)
             && ((cfg!(windows) && (errno == 10054 || err.contains("10054")))
                 || (!cfg!(windows) && (errno == 104 || err.contains("104")))
+                || err.contains("Reset by the peer")
                 || (!err.contains("Failed") && err.contains("deadline")))
         // deadline: https://github.com/rustdesk/rustdesk-server-pro/discussions/325, most likely comes from secure tcp timeout
         {
