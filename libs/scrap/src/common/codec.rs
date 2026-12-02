@@ -142,29 +142,50 @@ impl Encoder {
             }),
 
             #[cfg(feature = "hwcodec")]
-            EncoderCfg::HWRAM(_) => match HwRamEncoder::new(config, i444) {
-                Ok(hw) => Ok(Encoder {
-                    codec: Box::new(hw),
-                }),
-                Err(e) => {
-                    log::error!("new hw encoder failed: {e:?}, clear config");
-                    HwCodecConfig::clear(false, true);
-                    *ENCODE_CODEC_FORMAT.lock().unwrap() = CodecFormat::VP9;
-                    Err(e)
+            EncoderCfg::HWRAM(ref hw_cfg) => {
+                let backend = crate::gpu_affinity::hwram_name_to_backend(&hw_cfg.name);
+                let codec = if hw_cfg.name.contains("h264") {
+                    CodecFormat::H264
+                } else if hw_cfg.name.contains("hevc") {
+                    CodecFormat::H265
+                } else if hw_cfg.name.contains("av1") {
+                    CodecFormat::AV1
+                } else {
+                    CodecFormat::Unknown
+                };
+                match HwRamEncoder::new(config, i444) {
+                    Ok(hw) => Ok(Encoder {
+                        codec: Box::new(hw),
+                    }),
+                    Err(e) => {
+                        log::error!("new hw encoder failed ({backend}/{codec:?}): {e:?}, marking candidate cooldown");
+                        crate::gpu_affinity::mark_candidate_failed(0, backend, codec, false);
+                        Err(e)
+                    }
                 }
-            },
+            }
             #[cfg(feature = "vram")]
-            EncoderCfg::VRAM(_) => match VRamEncoder::new(config, i444) {
-                Ok(tex) => Ok(Encoder {
-                    codec: Box::new(tex),
-                }),
-                Err(e) => {
-                    log::error!("new vram encoder failed: {e:?}, clear config");
-                    HwCodecConfig::clear(true, true);
-                    *ENCODE_CODEC_FORMAT.lock().unwrap() = CodecFormat::VP9;
-                    Err(e)
+            EncoderCfg::VRAM(ref vram_cfg) => {
+                let luid = vram_cfg.feature.luid;
+                let backend =
+                    crate::gpu_affinity::driver_to_backend(vram_cfg.feature.vendor.clone());
+                let codec = match vram_cfg.feature.data_format {
+                    hwcodec::common::DataFormat::H264 => CodecFormat::H264,
+                    hwcodec::common::DataFormat::H265 => CodecFormat::H265,
+                    hwcodec::common::DataFormat::AV1 => CodecFormat::AV1,
+                    _ => CodecFormat::Unknown,
+                };
+                match VRamEncoder::new(config, i444) {
+                    Ok(tex) => Ok(Encoder {
+                        codec: Box::new(tex),
+                    }),
+                    Err(e) => {
+                        log::error!("new vram encoder failed (luid={luid}, {backend}/{codec:?}): {e:?}, marking candidate cooldown");
+                        crate::gpu_affinity::mark_candidate_failed(luid, backend, codec, true);
+                        Err(e)
+                    }
                 }
-            },
+            }
         }
     }
 
@@ -268,7 +289,7 @@ impl Encoder {
             .unwrap_or((PreferCodec::Auto.into(), 0));
         let preference = most_frequent.enum_value_or(PreferCodec::Auto);
 
-        // auto: h265 > h264 > av1/vp9/vp8
+        // auto: host preference order (if configured) > default (h265 > h264 > av1/vp9/vp8)
         let av1_test = Config::get_option(base::config::keys::OPTION_AV1_TEST) != "N";
         let mut auto_codec = if av1_useable && av1_test {
             CodecFormat::AV1
@@ -288,6 +309,16 @@ impl Encoder {
                 // 4 Gb
                 auto_codec = CodecFormat::VP8
             }
+        }
+        let host_affinity = crate::gpu_affinity::load_config();
+        if let Some(host_pick) = crate::gpu_affinity::select_host_auto_codec(
+            &host_affinity,
+            h265_useable,
+            h264_useable,
+            av1_useable && av1_test,
+            vp8_useable,
+        ) {
+            auto_codec = host_pick;
         }
 
         *format = match preference {

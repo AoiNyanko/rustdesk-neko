@@ -1470,6 +1470,96 @@ impl Display {
     }
 }
 
+/// Enumerate physical DXGI hardware adapters (skipping Microsoft Basic Render Driver)
+/// with stable `GpuKey` fingerprints, live LUIDs, and whether they currently drive an active output.
+pub fn enumerate_dxgi_adapters() -> Vec<crate::gpu_affinity::DxgiAdapterInfo> {
+    let mut result = Vec::new();
+    let mut seen_same_model: std::collections::HashMap<(u32, u32, u32), u32> =
+        std::collections::HashMap::new();
+    unsafe {
+        let mut factory_ptr: *mut IDXGIFactory1 = ptr::null_mut();
+        if CreateDXGIFactory1(
+            &IID_IDXGIFactory1,
+            &mut factory_ptr as *mut *mut IDXGIFactory1 as *mut *mut winapi::ctypes::c_void,
+        ) != S_OK
+            || factory_ptr.is_null()
+        {
+            return result;
+        }
+        let factory = ComPtr(factory_ptr);
+        let mut index: UINT = 0;
+        loop {
+            let mut adapter_ptr: *mut IDXGIAdapter1 = ptr::null_mut();
+            let hr = (*factory.0).EnumAdapters1(index, &mut adapter_ptr);
+            index += 1;
+            if hr == DXGI_ERROR_NOT_FOUND {
+                break;
+            }
+            if hr != S_OK || adapter_ptr.is_null() {
+                continue;
+            }
+            let adapter = ComPtr(adapter_ptr);
+            let mut desc: DXGI_ADAPTER_DESC1 = mem::zeroed();
+            if (*adapter.0).GetDesc1(&mut desc) != S_OK {
+                continue;
+            }
+            // Skip WARP / Microsoft Basic Render Driver
+            if (desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE) != 0 {
+                continue;
+            }
+            let name_len = desc
+                .Description
+                .iter()
+                .position(|&c| c == 0)
+                .unwrap_or(desc.Description.len());
+            let name = String::from_utf16_lossy(&desc.Description[..name_len])
+                .trim()
+                .to_owned();
+            let luid = ((desc.AdapterLuid.HighPart as i64) << 32)
+                | (desc.AdapterLuid.LowPart as u32 as i64);
+            let model_tuple = (desc.VendorId, desc.DeviceId, desc.SubSysId);
+            let instance_index = {
+                let entry = seen_same_model.entry(model_tuple).or_insert(0);
+                let cur = *entry;
+                *entry += 1;
+                cur
+            };
+
+            let mut has_active_output = false;
+            let mut out_idx: UINT = 0;
+            loop {
+                let mut output_ptr: *mut IDXGIOutput = ptr::null_mut();
+                let ohr = (*adapter.0).EnumOutputs(out_idx, &mut output_ptr);
+                out_idx += 1;
+                if ohr == DXGI_ERROR_NOT_FOUND {
+                    break;
+                }
+                if ohr == S_OK && !output_ptr.is_null() {
+                    let output = ComPtr(output_ptr);
+                    let mut odesc: DXGI_OUTPUT_DESC = mem::zeroed();
+                    if (*output.0).GetDesc(&mut odesc) == S_OK && odesc.AttachedToDesktop != 0 {
+                        has_active_output = true;
+                        break;
+                    }
+                }
+            }
+
+            result.push(crate::gpu_affinity::DxgiAdapterInfo {
+                key: crate::gpu_affinity::GpuKey {
+                    vendor_id: desc.VendorId,
+                    device_id: desc.DeviceId,
+                    subsys_id: desc.SubSysId,
+                    instance_index,
+                    name,
+                },
+                luid,
+                has_active_output,
+            });
+        }
+    }
+    result
+}
+
 fn wrap_hresult(x: HRESULT) -> io::Result<()> {
     use std::io::ErrorKind::*;
     Err((match x {

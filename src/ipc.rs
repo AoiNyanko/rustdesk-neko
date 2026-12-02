@@ -1097,6 +1097,13 @@ async fn handle(data: Data, stream: &mut Connection) {
                 }
                 #[cfg(windows)]
                 let reset_game_mouse = crate::platform::windows::game_mouse::should_reset_for_options(&value);
+                let prev_encoder_affinity =
+                    Config::get_option(base::config::keys::OPTION_ENCODER_AFFINITY);
+                let next_encoder_affinity = value
+                    .get(base::config::keys::OPTION_ENCODER_AFFINITY)
+                    .cloned()
+                    .unwrap_or_default();
+                let encoder_affinity_changed = prev_encoder_affinity != next_encoder_affinity;
                 if let Err(error) = crate::trusted_devices::config::update_options(value).await {
                     allow_err!(
                         stream
@@ -1104,6 +1111,10 @@ async fn handle(data: Data, stream: &mut Connection) {
                             .await
                     );
                     return;
+                }
+                if encoder_affinity_changed {
+                    scrap::gpu_affinity::notify_affinity_changed();
+                    scrap::codec::Encoder::update(scrap::codec::EncodingUpdate::Check);
                 }
                 #[cfg(windows)]
                 if reset_game_mouse {
@@ -1247,7 +1258,11 @@ async fn handle(data: Data, stream: &mut Connection) {
         #[cfg(feature = "hwcodec")]
         #[cfg(not(any(target_os = "android", target_os = "ios")))]
         Data::CheckHwcodec => {
-            scrap::hwcodec::start_check_process();
+            if scrap::hwcodec::HwCodecConfig::already_set() {
+                scrap::hwcodec::trigger_recheck_async();
+            } else {
+                scrap::hwcodec::start_check_process();
+            }
         }
         #[cfg(feature = "hwcodec")]
         #[cfg(not(any(target_os = "android", target_os = "ios")))]
@@ -2246,6 +2261,22 @@ pub async fn get_hwcodec_config_from_server() -> ResultType<()> {
         }
     }
     bail!("failed to get hwcodec config");
+}
+
+#[cfg(feature = "hwcodec")]
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+#[tokio::main(flavor = "current_thread")]
+pub async fn refresh_hwcodec_config_from_server() -> ResultType<()> {
+    if !scrap::codec::enable_hwcodec_option() {
+        return Ok(());
+    }
+    let mut c = connect(200, "").await?;
+    c.send(&Data::HwCodecConfig(None)).await?;
+    if let Some(Data::HwCodecConfig(Some(v))) = c.next_timeout(200).await? {
+        scrap::hwcodec::HwCodecConfig::set(v);
+        return Ok(());
+    }
+    bail!("failed to refresh hwcodec config");
 }
 
 #[cfg(feature = "hwcodec")]

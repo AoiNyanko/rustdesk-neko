@@ -208,28 +208,36 @@ impl EncoderApi for HwRamEncoder {
     }
 
     fn disable(&self) {
-        HwCodecConfig::clear(false, true);
+        let codec = match self.format {
+            DataFormat::H264 => CodecFormat::H264,
+            DataFormat::H265 => CodecFormat::H265,
+            DataFormat::AV1 => CodecFormat::AV1,
+            _ => CodecFormat::Unknown,
+        };
+        let backend = crate::gpu_affinity::hwram_name_to_backend(&self.config.name);
+        crate::gpu_affinity::mark_candidate_failed(0, backend, codec, false);
     }
 }
 
 impl HwRamEncoder {
+    pub fn available(format: CodecFormat) -> Vec<CodecInfo> {
+        let target = match format {
+            CodecFormat::H264 => DataFormat::H264,
+            CodecFormat::H265 => DataFormat::H265,
+            CodecFormat::AV1 => DataFormat::AV1,
+            _ => return Vec::new(),
+        };
+        let mut list: Vec<CodecInfo> = HwCodecConfig::get()
+            .ram_encode
+            .into_iter()
+            .filter(|c| c.format == target)
+            .collect();
+        list.sort_by_key(|c| c.priority);
+        list
+    }
+
     pub fn try_get(format: CodecFormat) -> Option<CodecInfo> {
-        let mut info = None;
-        let best = CodecInfo::prioritized(HwCodecConfig::get().ram_encode);
-        match format {
-            CodecFormat::H264 => {
-                if let Some(v) = best.h264 {
-                    info = Some(v);
-                }
-            }
-            CodecFormat::H265 => {
-                if let Some(v) = best.h265 {
-                    info = Some(v);
-                }
-            }
-            _ => {}
-        }
-        info
+        Self::available(format).into_iter().next()
     }
 
     pub fn encode(&mut self, yuv: &[u8], ms: i64) -> ResultType<Vec<EncodeFrame>> {
@@ -618,10 +626,11 @@ impl HwCodecConfig {
                         c
                     } else {
                         log::info!(
-                            "gpu signature changed, {} -> {}",
+                            "gpu signature changed, {} -> {}; triggering background hwcodec re-probe",
                             c.signature,
                             new_signature
                         );
+                        trigger_recheck_async();
                         HwCodecConfig::default()
                     }
                 }
@@ -718,49 +727,73 @@ pub fn check_available_hwcodec() -> String {
 }
 
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
+pub fn trigger_recheck_async() {
+    if !enable_hwcodec_option() {
+        return;
+    }
+    lazy_static::lazy_static! {
+        static ref LAST_RECHECK: std::sync::Mutex<Option<std::time::Instant>> =
+            std::sync::Mutex::new(None);
+    }
+    {
+        let mut guard = LAST_RECHECK.lock().unwrap();
+        if let Some(prev) = *guard {
+            if prev.elapsed() < std::time::Duration::from_secs(30) {
+                return;
+            }
+        }
+        *guard = Some(std::time::Instant::now());
+    }
+    crate::gpu_affinity::clear_cooldowns();
+    std::thread::spawn(spawn_check_hwcodec_child);
+}
+
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+fn spawn_check_hwcodec_child() {
+    use hbb_common::allow_err;
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(_) = exe.file_name().to_owned() {
+            let arg = "--check-hwcodec-config";
+            if let Ok(mut child) = std::process::Command::new(exe).arg(arg).spawn() {
+                #[cfg(windows)]
+                hwcodec::common::child_exit_when_parent_exit(child.id());
+                // wait up to 30 seconds, it maybe slow on windows startup for poorly performing machines
+                for _ in 0..30 {
+                    std::thread::sleep(std::time::Duration::from_secs(1));
+                    if let Ok(Some(_)) = child.try_wait() {
+                        break;
+                    }
+                }
+                allow_err!(child.kill());
+                std::thread::sleep(std::time::Duration::from_millis(30));
+                match child.try_wait() {
+                    Ok(Some(status)) => {
+                        log::info!("Check hwcodec config, exit with: {status}")
+                    }
+                    Ok(None) => {
+                        log::info!(
+                            "Check hwcodec config, status not ready yet, let's really wait"
+                        );
+                        let res = child.wait();
+                        log::info!("Check hwcodec config, wait result: {res:?}");
+                    }
+                    Err(e) => {
+                        log::error!("Check hwcodec config, error attempting to wait: {e}")
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 pub fn start_check_process() {
     if !enable_hwcodec_option() || HwCodecConfig::already_set() {
         return;
     }
-    use hbb_common::allow_err;
     use std::sync::Once;
-    let f = || {
-        if let Ok(exe) = std::env::current_exe() {
-            if let Some(_) = exe.file_name().to_owned() {
-                let arg = "--check-hwcodec-config";
-                if let Ok(mut child) = std::process::Command::new(exe).arg(arg).spawn() {
-                    #[cfg(windows)]
-                    hwcodec::common::child_exit_when_parent_exit(child.id());
-                    // wait up to 30 seconds, it maybe slow on windows startup for poorly performing machines
-                    for _ in 0..30 {
-                        std::thread::sleep(std::time::Duration::from_secs(1));
-                        if let Ok(Some(_)) = child.try_wait() {
-                            break;
-                        }
-                    }
-                    allow_err!(child.kill());
-                    std::thread::sleep(std::time::Duration::from_millis(30));
-                    match child.try_wait() {
-                        Ok(Some(status)) => {
-                            log::info!("Check hwcodec config, exit with: {status}")
-                        }
-                        Ok(None) => {
-                            log::info!(
-                                "Check hwcodec config, status not ready yet, let's really wait"
-                            );
-                            let res = child.wait();
-                            log::info!("Check hwcodec config, wait result: {res:?}");
-                        }
-                        Err(e) => {
-                            log::error!("Check hwcodec config, error attempting to wait: {e}")
-                        }
-                    }
-                }
-            }
-        };
-    };
     static ONCE: Once = Once::new();
     ONCE.call_once(|| {
-        std::thread::spawn(f);
+        std::thread::spawn(spawn_check_hwcodec_child);
     });
 }

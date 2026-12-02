@@ -305,5 +305,7 @@ pub static ref T: std::collections::HashMap<&'static str, &'static str> =
         ("game-mouse-ready-title", "Game Mouse Mode (Legacy GvInput VHID)"),
         ("game-mouse-ready-notice", "Legacy GameViewer gvinput VHID is active on the remote peer. Please note the current input routing:\n\n• VHID virtual hardware: relative mouse motion, 5 mouse buttons (left/right/middle/back/forward), vertical wheel, standard keyboard keys & modifiers (HID Usage 0x00..0x65, 6-key rollover).\n• Still uses traditional SendInput / OS injection (non-HID): Unicode/IME text input, F13–F24 extended keys, horizontal wheel (legacy gvinput lacks AC Pan), trackpad gestures/scrolling, touch/pen input, extra mouse buttons beyond 5, and system functions (Ctrl+Alt+Del / Lock Screen).\n• Not yet supported: gamepads/controllers (no protocol or ViGEmBus integration yet)."),
         ("game-mouse-enter-button", "Enter Game Mouse Mode"),
+        ("encoder-affinity-fallback-tip", "Offline GPU preferences are kept and restored automatically when reconnected; failures fall back to other hardware encoders first."),
+        ("encoder-affinity-override-empty-tip", "No exceptions configured. Manual per-codec rules (e.g. H264 -> Intel QSV) take priority over the default list."),
     ].iter().cloned().collect();
 }

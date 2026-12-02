@@ -195,18 +195,39 @@ impl EncoderApi for VRamEncoder {
     }
 
     fn disable(&self) {
-        HwCodecConfig::clear(true, true);
+        let codec = match self.format {
+            DataFormat::H264 => CodecFormat::H264,
+            DataFormat::H265 => CodecFormat::H265,
+            DataFormat::AV1 => CodecFormat::AV1,
+            _ => CodecFormat::Unknown,
+        };
+        let backend = crate::gpu_affinity::driver_to_backend(self.ctx.f.vendor.clone());
+        crate::gpu_affinity::mark_candidate_failed(self.ctx.f.luid, backend, codec, true);
     }
 }
 
 impl VRamEncoder {
     pub fn try_get(device: &AdapterDevice, format: CodecFormat) -> Option<FeatureContext> {
+        Self::try_get_matching(device.luid, format, None)
+    }
+
+    pub fn try_get_matching(
+        luid: i64,
+        format: CodecFormat,
+        backend: Option<&str>,
+    ) -> Option<FeatureContext> {
         let v: Vec<_> = Self::available(format)
             .drain(..)
-            .filter(|e| e.luid == device.luid)
+            .filter(|e| e.luid == luid)
+            .filter(|e| match backend {
+                Some(b) if b != crate::gpu_affinity::BACKEND_AUTO => {
+                    crate::gpu_affinity::driver_to_backend(e.vendor.clone())
+                        .eq_ignore_ascii_case(b)
+                }
+                _ => true,
+            })
             .collect();
-        if v.len() > 0 {
-            // prefer ffmpeg
+        if !v.is_empty() {
             if let Some(ctx) = v.iter().find(|c| c.driver == Driver::FFMPEG) {
                 return Some(ctx.clone());
             }
@@ -232,38 +253,14 @@ impl VRamEncoder {
             CodecFormat::H265 => DataFormat::H265,
             _ => return vec![],
         };
-        let v: Vec<_> = crate::hwcodec::HwCodecConfig::get()
+        // Evaluate VRAM eligibility per display (`try_get_matching` checks the display's own LUID)
+        // instead of disabling VRAM globally when another display sits on a different GPU.
+        crate::hwcodec::HwCodecConfig::get()
             .vram_encode
             .drain(..)
             .filter(|c| c.driver == Driver::FFMPEG)
             .filter(|c| c.data_format == data_format)
-            .collect();
-        if crate::hwcodec::HwRamEncoder::try_get(format).is_some() {
-            // has fallback, no need to require all adapters support
-            v
-        } else {
-            let Ok(displays) = crate::Display::all() else {
-                log::error!("failed to get displays");
-                return vec![];
-            };
-            if displays.is_empty() {
-                log::error!("no display found");
-                return vec![];
-            }
-            let luids = displays
-                .iter()
-                .map(|d| d.adapter_luid())
-                .collect::<Vec<_>>();
-            if luids
-                .iter()
-                .all(|luid| v.iter().any(|f| Some(f.luid) == *luid))
-            {
-                v
-            } else {
-                log::info!("not all adapters support {data_format:?}, luids = {luids:?}");
-                vec![]
-            }
-        }
+            .collect()
     }
 
     pub fn encode(

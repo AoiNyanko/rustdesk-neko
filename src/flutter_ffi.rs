@@ -1085,7 +1085,12 @@ pub fn main_set_option(key: String, value: String) -> hbb_common::anyhow::Result
         #[cfg(any(target_os = "android", target_os = "ios"))]
         crate::common::test_rendezvous_server();
     } else {
+        let is_encoder_affinity = key.eq(keys::OPTION_ENCODER_AFFINITY);
         set_option(key, value.clone());
+        if is_encoder_affinity {
+            scrap::gpu_affinity::notify_affinity_changed();
+            scrap::codec::Encoder::update(scrap::codec::EncodingUpdate::Check);
+        }
     }
     Ok(())
 }
@@ -2818,6 +2823,30 @@ pub fn main_get_common(key: String) -> String {
         return ui_interface::is_permanent_password_set().to_string();
     } else if key == "local-permanent-password-set" {
         return ui_interface::is_local_permanent_password_set().to_string();
+    } else if key == "hwcodec-affinity-info" {
+        #[cfg(all(
+            feature = "hwcodec",
+            not(any(target_os = "android", target_os = "ios"))
+        ))]
+        if crate::platform::is_installed() && !scrap::hwcodec::HwCodecConfig::already_set() {
+            crate::ipc::get_hwcodec_config_from_server().ok();
+        }
+        return serde_json::to_string(&scrap::gpu_affinity::build_affinity_snapshot())
+            .unwrap_or_default();
+    } else if key == "hwcodec-affinity-recheck" {
+        scrap::gpu_affinity::notify_affinity_changed();
+        #[cfg(all(
+            feature = "hwcodec",
+            not(any(target_os = "android", target_os = "ios"))
+        ))]
+        if crate::platform::is_installed() {
+            crate::ipc::notify_server_to_check_hwcodec().ok();
+            crate::ipc::refresh_hwcodec_config_from_server().ok();
+        } else {
+            scrap::hwcodec::trigger_recheck_async();
+        }
+        return serde_json::to_string(&scrap::gpu_affinity::build_affinity_snapshot())
+            .unwrap_or_default();
     } else {
         if key.starts_with("download-data-") {
             let id = key.replace("download-data-", "");

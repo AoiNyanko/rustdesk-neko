@@ -814,6 +814,7 @@ fn run(vs: VideoService) -> ResultType<()> {
     let client_record = video_qos.record();
     drop(video_qos);
     let encoder_template = EncoderTemplate::from_capturer(&c);
+    let affinity_gen = scrap::gpu_affinity::affinity_generation();
     let (mut encoder, encoder_cfg, codec_format, use_i444, recorder) = match setup_encoder(
         &c,
         sp.name(),
@@ -942,6 +943,10 @@ fn run(vs: VideoService) -> ResultType<()> {
                 codec_format,
                 Encoder::negotiated_codec()
             );
+            bail!("SWITCH");
+        }
+        if affinity_gen != scrap::gpu_affinity::affinity_generation() {
+            log::info!("switch due to encoder affinity changed");
             bail!("SWITCH");
         }
         #[cfg(windows)]
@@ -1101,7 +1106,7 @@ fn run(vs: VideoService) -> ResultType<()> {
                                     && !profiled.encoder.support_changing_quality())
                         });
                         if recreate {
-                            let config = get_profiled_encoder_config(
+                            let candidates = get_profiled_encoder_candidates(
                                 encoder_template,
                                 sp.name(),
                                 profile.quality,
@@ -1112,37 +1117,35 @@ fn run(vs: VideoService) -> ResultType<()> {
                                 target_height,
                                 force_ram,
                             );
-                            let mut profiled_codec = encoder_cfg_codec_format(&config);
-                            let mut profiled_i444 = Encoder::use_i444(&config);
-                            let mut used_ram = force_ram || !is_vram_encoder_cfg(&config);
-                            let created = match Encoder::new(config, profiled_i444) {
-                                Ok(encoder) => Ok(encoder),
-                                Err(err) if !used_ram => {
-                                    log::warn!(
-                                        "VRAM stream encoder init failed for {} display {}, falling back to RAM encoder: {err}",
-                                        key.conn_id,
-                                        key.display
-                                    );
-                                    let ram_cfg = get_profiled_encoder_config(
-                                        encoder_template,
-                                        sp.name(),
-                                        profile.quality,
-                                        client_record,
-                                        last_portable_service_running,
-                                        vs.source,
-                                        target_width,
-                                        target_height,
-                                        true,
-                                    );
-                                    profiled_codec = encoder_cfg_codec_format(&ram_cfg);
-                                    profiled_i444 = Encoder::use_i444(&ram_cfg);
-                                    used_ram = true;
-                                    Encoder::new(ram_cfg, profiled_i444)
+                            let mut created = None;
+                            let mut last_err = None;
+                            for candidate_cfg in candidates {
+                                let candidate_codec = encoder_cfg_codec_format(&candidate_cfg);
+                                let candidate_i444 = Encoder::use_i444(&candidate_cfg);
+                                let candidate_ram = force_ram || !is_vram_encoder_cfg(&candidate_cfg);
+                                match Encoder::new(candidate_cfg.clone(), candidate_i444) {
+                                    Ok(encoder) => {
+                                        created = Some((
+                                            encoder,
+                                            candidate_codec,
+                                            candidate_i444,
+                                            candidate_ram,
+                                        ));
+                                        break;
+                                    }
+                                    Err(err) => {
+                                        log::warn!(
+                                            "Stream encoder candidate {:?} failed for {} display {}, trying next fallback: {err}",
+                                            candidate_cfg,
+                                            key.conn_id,
+                                            key.display
+                                        );
+                                        last_err = Some(err);
+                                    }
                                 }
-                                Err(err) => Err(err),
-                            };
+                            }
                             match created {
-                                Ok(encoder) => {
+                                Some((encoder, profiled_codec, profiled_i444, used_ram)) => {
                                     profiled_encoders.insert(
                                         *key,
                                         ProfiledEncoder::new(
@@ -1157,8 +1160,14 @@ fn run(vs: VideoService) -> ResultType<()> {
                                         ),
                                     );
                                 }
-                                Err(err) => {
-                                    log::warn!("failed to create stream encoder for {} display {}: {err}", key.conn_id, key.display);
+                                None => {
+                                    if let Some(err) = last_err {
+                                        log::warn!(
+                                            "failed to create stream encoder for {} display {}: {err}",
+                                            key.conn_id,
+                                            key.display
+                                        );
+                                    }
                                     profiled_encoders.remove(key);
                                 }
                             }
@@ -1724,7 +1733,7 @@ fn setup_encoder(
     bool,
     Arc<Mutex<Option<Recorder>>>,
 )> {
-    let encoder_cfg = get_encoder_config(
+    let candidates = get_profiled_encoder_candidates(
         EncoderTemplate::from_capturer(c),
         name.to_string(),
         quality,
@@ -1733,13 +1742,29 @@ fn setup_encoder(
         source,
         width,
         height,
+        false,
     );
-    Encoder::set_fallback(&encoder_cfg);
-    let codec_format = Encoder::negotiated_codec();
     let recorder = get_recorder(record_incoming, display_idx, source == VideoSource::Camera);
-    let use_i444 = Encoder::use_i444(&encoder_cfg);
-    let encoder = Encoder::new(encoder_cfg.clone(), use_i444)?;
-    Ok((encoder, encoder_cfg, codec_format, use_i444, recorder))
+    let mut last_err = None;
+    for encoder_cfg in candidates {
+        let use_i444 = Encoder::use_i444(&encoder_cfg);
+        match Encoder::new(encoder_cfg.clone(), use_i444) {
+            Ok(encoder) => {
+                Encoder::set_fallback(&encoder_cfg);
+                let codec_format = Encoder::negotiated_codec();
+                return Ok((encoder, encoder_cfg, codec_format, use_i444, recorder));
+            }
+            Err(err) => {
+                log::warn!(
+                    "Encoder candidate {:?} failed on display {}, trying next fallback: {err}",
+                    encoder_cfg,
+                    display_idx
+                );
+                last_err = Some(err);
+            }
+        }
+    }
+    Err(last_err.unwrap_or_else(|| anyhow!("No encoder candidates available")))
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -1766,31 +1791,7 @@ impl EncoderTemplate {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn get_encoder_config(
-    template: EncoderTemplate,
-    name: String,
-    quality: f32,
-    record: bool,
-    portable_service: bool,
-    source: VideoSource,
-    width: usize,
-    height: usize,
-) -> EncoderCfg {
-    get_profiled_encoder_config(
-        template,
-        name,
-        quality,
-        record,
-        portable_service,
-        source,
-        width,
-        height,
-        false,
-    )
-}
-
-#[allow(clippy::too_many_arguments)]
-fn get_profiled_encoder_config(
+fn get_profiled_encoder_candidates(
     template: EncoderTemplate,
     name: String,
     quality: f32,
@@ -1800,8 +1801,8 @@ fn get_profiled_encoder_config(
     width: usize,
     height: usize,
     force_ram: bool,
-) -> EncoderCfg {
-    let mut config = build_encoder_config_with_vram(
+) -> Vec<EncoderCfg> {
+    let mut candidates = build_encoder_candidates(
         template,
         name,
         quality,
@@ -1810,30 +1811,13 @@ fn get_profiled_encoder_config(
         source,
         !force_ram,
     );
-    resize_encoder_config(&mut config, width as _, height as _);
-    config
+    for config in &mut candidates {
+        resize_encoder_config(config, width as _, height as _);
+    }
+    candidates
 }
 
-fn build_encoder_config(
-    template: EncoderTemplate,
-    name: String,
-    quality: f32,
-    record: bool,
-    portable_service: bool,
-    source: VideoSource,
-) -> EncoderCfg {
-    build_encoder_config_with_vram(
-        template,
-        name,
-        quality,
-        record,
-        portable_service,
-        source,
-        true,
-    )
-}
-
-fn build_encoder_config_with_vram(
+fn build_encoder_candidates(
     template: EncoderTemplate,
     _name: String,
     quality: f32,
@@ -1841,7 +1825,7 @@ fn build_encoder_config_with_vram(
     _portable_service: bool,
     _source: VideoSource,
     _allow_vram: bool,
-) -> EncoderCfg {
+) -> Vec<EncoderCfg> {
     #[cfg(all(windows, feature = "vram"))]
     if _portable_service || template.gdi || _source == VideoSource::Camera {
         log::info!("gdi:{}, portable:{}", template.gdi, _portable_service);
@@ -1851,61 +1835,170 @@ fn build_encoder_config_with_vram(
     Encoder::update(scrap::codec::EncodingUpdate::Check);
     let keyframe_interval = if record { Some(240) } else { None };
     let negotiated_codec = Encoder::negotiated_codec();
-    match negotiated_codec {
-        CodecFormat::H264 | CodecFormat::H265 => {
+    let usable = Encoder::usable_encoding();
+    let peer_supports = |codec: CodecFormat| -> bool {
+        if codec == negotiated_codec {
+            return true;
+        }
+        match &usable {
+            Some(u) => match codec {
+                CodecFormat::H264 => u.h264,
+                CodecFormat::H265 => u.h265,
+                CodecFormat::AV1 => u.av1,
+                CodecFormat::VP8 => u.vp8,
+                CodecFormat::VP9 => true,
+                CodecFormat::Unknown => false,
+            },
+            None => false,
+        }
+    };
+
+    let snapshot = scrap::gpu_affinity::build_affinity_snapshot();
+    #[cfg(feature = "vram")]
+    let capture_luid = template.device.luid;
+    #[cfg(not(feature = "vram"))]
+    let capture_luid: i64 = 0;
+
+    #[cfg(feature = "vram")]
+    let vram_enabled = _allow_vram && scrap::codec::enable_vram_option(true);
+    #[cfg(not(feature = "vram"))]
+    let vram_enabled = false;
+
+    #[cfg(feature = "vram")]
+    let vram_caps: Vec<scrap::gpu_affinity::VramCap> = if vram_enabled {
+        let mut caps = Vec::new();
+        for codec in [CodecFormat::H264, CodecFormat::H265] {
+            if !peer_supports(codec) {
+                continue;
+            }
+            for f in VRamEncoder::available(codec) {
+                caps.push(scrap::gpu_affinity::VramCap {
+                    luid: f.luid,
+                    backend: scrap::gpu_affinity::driver_to_backend(f.vendor.clone()).to_owned(),
+                    codec,
+                });
+            }
+        }
+        caps
+    } else {
+        Vec::new()
+    };
+    #[cfg(not(feature = "vram"))]
+    let vram_caps: Vec<scrap::gpu_affinity::VramCap> = Vec::new();
+
+    #[cfg(feature = "hwcodec")]
+    let hwram_caps: Vec<scrap::gpu_affinity::HwRamCap> = if scrap::codec::enable_hwcodec_option() {
+        let mut caps = Vec::new();
+        for codec in [CodecFormat::H264, CodecFormat::H265] {
+            if !peer_supports(codec) {
+                continue;
+            }
+            for r in HwRamEncoder::available(codec) {
+                let backend = scrap::gpu_affinity::hwram_name_to_backend(&r.name).to_owned();
+                caps.push(scrap::gpu_affinity::HwRamCap {
+                    name: r.name,
+                    backend,
+                    codec,
+                });
+            }
+        }
+        caps
+    } else {
+        Vec::new()
+    };
+    #[cfg(not(feature = "hwcodec"))]
+    let hwram_caps: Vec<scrap::gpu_affinity::HwRamCap> = Vec::new();
+
+    let planned = scrap::gpu_affinity::plan_encoder_candidates(
+        capture_luid,
+        negotiated_codec,
+        vram_enabled,
+        &snapshot.config,
+        &snapshot.gpus,
+        &vram_caps,
+        &hwram_caps,
+        scrap::gpu_affinity::is_candidate_cooled_down,
+    );
+
+    let mut configs = Vec::with_capacity(planned.len().max(1));
+    for item in planned {
+        match item {
             #[cfg(feature = "vram")]
-            if _allow_vram {
-                if let Some(feature) = VRamEncoder::try_get(&template.device, negotiated_codec) {
-                    return EncoderCfg::VRAM(VRamEncoderConfig {
-                        device: template.device,
+            scrap::gpu_affinity::PlannedEncoder::Vram {
+                luid,
+                backend,
+                codec,
+            } => {
+                if vram_enabled && luid == template.device.luid {
+                    if let Some(feature) =
+                        VRamEncoder::try_get_matching(luid, codec, Some(backend.as_str()))
+                    {
+                        configs.push(EncoderCfg::VRAM(VRamEncoderConfig {
+                            device: template.device,
+                            width: template.width,
+                            height: template.height,
+                            quality,
+                            feature,
+                            keyframe_interval,
+                        }));
+                    }
+                }
+            }
+            #[cfg(not(feature = "vram"))]
+            scrap::gpu_affinity::PlannedEncoder::Vram { .. } => {}
+            #[cfg(feature = "hwcodec")]
+            scrap::gpu_affinity::PlannedEncoder::HwRam { name, codec, .. } => {
+                if let Some(hw) = HwRamEncoder::available(codec)
+                    .into_iter()
+                    .find(|c| c.name == name)
+                {
+                    configs.push(EncoderCfg::HWRAM(HwRamEncoderConfig {
+                        name: hw.name,
+                        mc_name: hw.mc_name,
                         width: template.width,
                         height: template.height,
                         quality,
-                        feature,
                         keyframe_interval,
-                    });
+                    }));
                 }
             }
-            #[cfg(feature = "hwcodec")]
-            if let Some(hw) = HwRamEncoder::try_get(negotiated_codec) {
-                return EncoderCfg::HWRAM(HwRamEncoderConfig {
-                    name: hw.name,
-                    mc_name: hw.mc_name,
-                    width: template.width,
-                    height: template.height,
+            #[cfg(not(feature = "hwcodec"))]
+            scrap::gpu_affinity::PlannedEncoder::HwRam { .. } => {}
+            scrap::gpu_affinity::PlannedEncoder::Software { codec } => match codec {
+                CodecFormat::AV1 => configs.push(EncoderCfg::AOM(AomEncoderConfig {
+                    width: template.width as _,
+                    height: template.height as _,
                     quality,
                     keyframe_interval,
-                });
-            }
-            EncoderCfg::VPX(VpxEncoderConfig {
-                width: template.width as _,
-                height: template.height as _,
-                quality,
-                codec: VpxVideoCodecId::VP9,
-                keyframe_interval,
-            })
+                })),
+                CodecFormat::VP8 => configs.push(EncoderCfg::VPX(VpxEncoderConfig {
+                    width: template.width as _,
+                    height: template.height as _,
+                    quality,
+                    codec: VpxVideoCodecId::VP8,
+                    keyframe_interval,
+                })),
+                _ => configs.push(EncoderCfg::VPX(VpxEncoderConfig {
+                    width: template.width as _,
+                    height: template.height as _,
+                    quality,
+                    codec: VpxVideoCodecId::VP9,
+                    keyframe_interval,
+                })),
+            },
         }
-        format @ (CodecFormat::VP8 | CodecFormat::VP9) => EncoderCfg::VPX(VpxEncoderConfig {
-            width: template.width as _,
-            height: template.height as _,
-            quality,
-            codec: if format == CodecFormat::VP8 { VpxVideoCodecId::VP8 } else { VpxVideoCodecId::VP9 },
-            keyframe_interval,
-        }),
-        CodecFormat::AV1 => EncoderCfg::AOM(AomEncoderConfig {
-            width: template.width as _,
-            height: template.height as _,
-            quality,
-            keyframe_interval,
-        }),
-        _ => EncoderCfg::VPX(VpxEncoderConfig {
+    }
+
+    if configs.is_empty() {
+        configs.push(EncoderCfg::VPX(VpxEncoderConfig {
             width: template.width as _,
             height: template.height as _,
             quality,
             codec: VpxVideoCodecId::VP9,
             keyframe_interval,
-        }),
+        }));
     }
+    configs
 }
 
 fn resize_encoder_config(config: &mut EncoderCfg, width: u32, height: u32) {

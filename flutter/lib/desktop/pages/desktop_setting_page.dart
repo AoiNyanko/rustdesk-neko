@@ -15,6 +15,7 @@ import 'package:flutter_hbb/desktop/pages/desktop_keyboard_shortcuts_page.dart';
 import 'package:flutter_hbb/desktop/pages/desktop_tab_page.dart';
 import 'package:flutter_hbb/desktop/widgets/remote_toolbar.dart';
 import 'package:flutter_hbb/desktop/widgets/gameviewer_vhid_setting.dart';
+import 'package:flutter_hbb/desktop/widgets/hwcodec_affinity_setting.dart';
 import 'package:flutter_hbb/mobile/widgets/dialog.dart';
 import 'package:flutter_hbb/models/platform_model.dart';
 import 'package:flutter_hbb/models/printer_model.dart';
@@ -761,6 +762,10 @@ class _GeneralState extends State<_General> {
   Widget hwcodec() {
     final hwcodec = bind.mainHasHwcodec();
     final vram = bind.mainHasVram();
+    final enabled = option2bool(
+      kOptionEnableHwcodec,
+      bind.mainGetOptionSync(key: kOptionEnableHwcodec),
+    );
     return Offstage(
       offstage: !(hwcodec || vram),
       child: _Card(title: 'Hardware Codec', children: [
@@ -772,8 +777,11 @@ class _GeneralState extends State<_General> {
             if (v) {
               bind.mainCheckHwcodec();
             }
+            setState(() {});
           },
-        )
+        ),
+        if (enabled && !bind.isOutgoingOnly())
+          const HwCodecAffinitySection(horizontalMargin: _kContentHMargin),
       ]),
     );
   }

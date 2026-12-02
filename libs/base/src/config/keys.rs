@@ -86,6 +86,7 @@ pub const OPTION_PRESET_DEVICE_USERNAME: &str = "preset-device-username";
 pub const OPTION_PRESET_DEVICE_NAME: &str = "preset-device-name";
 pub const OPTION_PRESET_NOTE: &str = "preset-note";
 pub const OPTION_ENABLE_DIRECTX_CAPTURE: &str = "enable-directx-capture";
+pub const OPTION_ENCODER_AFFINITY: &str = "encoder-affinity";
 pub const OPTION_ENABLE_ANDROID_SOFTWARE_ENCODING_HALF_SCALE: &str =
     "enable-android-software-encoding-half-scale";
 pub const OPTION_ENABLE_TRUSTED_DEVICES: &str = "enable-trusted-devices";
@@ -305,6 +306,7 @@ pub const KEYS_SETTINGS: &[&str] = &[
     OPTION_ALLOW_REMOVE_WALLPAPER,
     OPTION_ALLOW_ALWAYS_SOFTWARE_RENDER,
     OPTION_ENABLE_HWCODEC,
+    OPTION_ENCODER_AFFINITY,
     OPTION_APPROVE_MODE,
     OPTION_VERIFICATION_METHOD,
     OPTION_TEMPORARY_PASSWORD_LENGTH,

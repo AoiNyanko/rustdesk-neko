@@ -40,6 +40,7 @@ cfg_if! {
 
 pub mod codec;
 pub mod convert;
+pub mod gpu_affinity;
 #[cfg(feature = "hwcodec")]
 pub mod hwcodec;
 #[cfg(feature = "mediacodec")]
@@ -304,7 +305,7 @@ pub enum CodecName {
     H265VRAM,
 }
 
-#[derive(PartialEq, Debug, Clone, Copy)]
+#[derive(PartialEq, Eq, Debug, Clone, Copy)]
 pub enum CodecFormat {
     VP8,
     VP9,
