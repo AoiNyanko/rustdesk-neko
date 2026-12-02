@@ -59,20 +59,15 @@ class _DesktopHomePageState extends State<DesktopHomePage>
   Widget build(BuildContext context) {
     super.build(context);
     final isIncomingOnly = bind.isIncomingOnly();
-    // Only protect local host ID/password/service controls (left pane) when remote config
-    // modification is disabled. Leave the outgoing connection list (right pane) clickable so
-    // chained A -> B -> C remote sessions work even without remote config modification enabled.
-    return Row(
+    return _buildBlock(
+        child: Row(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
-        SizedBox(
-          width: isIncomingOnly ? 280.0 : 200.0,
-          child: _buildBlock(child: buildLeftPane(context)),
-        ),
+        buildLeftPane(context),
         if (!isIncomingOnly) const VerticalDivider(width: 1),
         if (!isIncomingOnly) Expanded(child: buildRightPane(context)),
       ],
-    );
+    ));
   }
 
   Widget _buildBlock({required Widget child}) {
