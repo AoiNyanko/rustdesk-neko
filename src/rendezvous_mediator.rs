@@ -61,6 +61,7 @@ const REPORTED_RELAY_TTL: Duration = Duration::from_secs(600);
 
 fn remember_reported_relay(relay_server: &str, now: Instant) {
     let relay_server = check_port(relay_server, config::RELAY_PORT);
+    crate::nat_punch::remember_relay_server(&relay_server);
     let mut relays = REPORTED_RELAYS.lock().unwrap();
     relays.retain(|(r, at)| {
         *r != relay_server && now.saturating_duration_since(*at) < REPORTED_RELAY_TTL
@@ -976,6 +977,17 @@ impl RendezvousMediator {
             );
             return Ok(String::new());
         };
+        let local_nat = if !relay_only_ice {
+            let extra_relays: Vec<String> = if ph.relay_server.is_empty() {
+                Vec::new()
+            } else {
+                vec![ph.relay_server.clone()]
+            };
+            crate::nat_punch::ensure_self_hosted_stun_and_nat(&self.host, &extra_relays, 350).await
+        } else {
+            crate::nat_punch::cached_local_nat_profile()
+        };
+        let remote_nat = WebRTCStream::endpoint_nat_profile(&ph.webrtc_sdp_offer);
         let mut stream =
             WebRTCStream::new(&ph.webrtc_sdp_offer, relay_only_ice, CONNECT_TIMEOUT).await?;
         let answer = stream.local_endpoint().to_owned();
@@ -992,6 +1004,14 @@ impl RendezvousMediator {
             return Ok(answer);
         };
 
+        let full_puncher = (!relay_only_ice).then(|| {
+            Arc::new(crate::nat_punch::WebRtcFullPuncher::new(
+                stream.clone(),
+                local_nat,
+                remote_nat,
+            ))
+        });
+
         // Bounded: how many candidates arrive is the sender's choice, while draining one costs a
         // JSON parse and the ICE agent's lock, so an unbounded queue lets whoever can reach this
         // session's route grow it without limit inside a long-lived service process. A full queue
@@ -1005,8 +1025,12 @@ impl RendezvousMediator {
             .insert(session_key.clone(), IceRoute::new(remote_ice_tx));
 
         let stream_for_remote_ice = stream.clone();
+        let puncher_for_remote = full_puncher.clone();
         tokio::spawn(async move {
             while let Some(candidate) = remote_ice_rx.recv().await {
+                if let Some(p) = puncher_for_remote.as_ref() {
+                    p.observe_remote_candidate(&candidate);
+                }
                 if let Err(err) = stream_for_remote_ice.add_remote_ice_candidate(&candidate).await
                 {
                     if let Some(n) = REJECTED_REMOTE_ICE_LOG.due() {
@@ -1088,8 +1112,12 @@ impl RendezvousMediator {
         }
 
         let session_key_for_cleanup = session_key.clone();
+        let puncher_for_cleanup = full_puncher;
         tokio::spawn(async move {
             let result = stream.wait_connected(CONNECT_TIMEOUT).await;
+            if let Some(p) = puncher_for_cleanup {
+                p.stop();
+            }
             // Only evict our own route. The key is the offer's DTLS fingerprint, identical across
             // the controller's punch retries, so a retry that built a fresh answerer has already
             // replaced this entry — removing it blindly would delete the live session's sender and
@@ -1599,11 +1627,12 @@ async fn udp_nat_listen(
     let socket_cloned = socket.clone();
     let func = async {
         let accept_deadline = Instant::now() + Duration::from_millis(CONNECT_TIMEOUT as _);
-        let (actual_peer, mut init_packet) = crate::punch_udp_multiport(
+        let (socket, actual_peer, mut init_packet) = crate::punch_udp_gameviewer(
             socket.clone(),
             peer_addr,
             true,
             peer_addr.is_ipv4(),
+            hbb_common::webrtc::WebRtcNatProfile::default(),
         )
         .await?;
         // Direct QUIC shares the punched socket with KCP: a new controller sends a hello after

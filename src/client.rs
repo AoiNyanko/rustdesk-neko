@@ -550,6 +550,16 @@ impl Client {
         // When this request carries an offer, `_start_inner` keeps its rendezvous socket solely
         // for trickle signaling; a separate offer-less request owns any TCP punch attempt.
         let webrtc_offerer = if Self::should_create_webrtc_offerer(&interface) {
+            if !interface.is_policy_relay() {
+                // Ensure self-hosted hbbs/hbbr STUN servers are registered and local GameViewer
+                // NAT profile (Cone / Linear / Random) is ready before building the offerer.
+                let _ = crate::nat_punch::ensure_self_hosted_stun_and_nat(
+                    &rendezvous_server,
+                    &[],
+                    450,
+                )
+                .await;
+            }
             // ICE policy follows relay-by-POLICY, not force_relay: under WebSocket the
             // latter is set for the classic paths, but ICE opens its own sockets and may
             // still go direct - that is the only P2P path ws deployments have.
@@ -691,6 +701,10 @@ impl Client {
     /// user lowering that knob does not also abort WebRTC setup early.
     const WEBRTC_CONNECT_FLOOR_MS: u64 = 2500;
 
+    /// When WebRTC answered on a relay-raced path (e.g. symmetric NAT), give public IPv4 STUN +
+    /// ICE + GameViewer port prediction + DTLS a fair window before committing a fast TCP relay.
+    const WEBRTC_AUTO_PREFERENCE_MS: u64 = 1500;
+
     /// When the user explicitly selects WebRTC as the target transport, hold relay fallback long
     /// enough for STUN timeouts + ICE connectivity checks + DTLS handshake to complete instead of
     /// letting a 600ms TCP relay preempt WebRTC.
@@ -767,6 +781,7 @@ impl Client {
         webrtc: WebRTCStream,
         peer: String,
         session_key: String,
+        full_puncher: Option<Arc<crate::nat_punch::WebRtcFullPuncher>>,
     ) -> oneshot::Sender<()> {
         let (stop_tx, mut stop_rx) = oneshot::channel::<()>();
         tokio::spawn(async move {
@@ -794,10 +809,16 @@ impl Client {
                                     Ok(Ok(())) => {}
                                     Ok(Err(err)) => {
                                         log::warn!("failed to send WebRTC ICE candidate: {}", err);
+                                        if let Some(p) = full_puncher.as_ref() {
+                                            p.stop();
+                                        }
                                         return;
                                     }
                                     Err(_) => {
                                         log::warn!("WebRTC ICE candidate send timed out");
+                                        if let Some(p) = full_puncher.as_ref() {
+                                            p.stop();
+                                        }
                                         return;
                                     }
                                 }
@@ -822,10 +843,16 @@ impl Client {
                             Ok(Ok(())) => {}
                             Ok(Err(err)) => {
                                 log::warn!("failed to re-send WebRTC ICE candidate: {}", err);
+                                if let Some(p) = full_puncher.as_ref() {
+                                    p.stop();
+                                }
                                 return;
                             }
                             Err(_) => {
                                 log::warn!("WebRTC ICE candidate re-send timed out");
+                                if let Some(p) = full_puncher.as_ref() {
+                                    p.stop();
+                                }
                                 return;
                             }
                         }
@@ -847,6 +874,9 @@ impl Client {
                             if let Some(rendezvous_message::Union::IceCandidate(ice)) = msg_in.union
                             {
                                 if Self::is_expected_webrtc_ice_candidate(&ice, &session_key) {
+                                    if let Some(p) = full_puncher.as_ref() {
+                                        p.observe_remote_candidate(&ice.candidate);
+                                    }
                                     if let Err(err) =
                                         webrtc.add_remote_ice_candidate(&ice.candidate).await
                                     {
@@ -867,6 +897,9 @@ impl Client {
                         break;
                     }
                 }
+            }
+            if let Some(p) = full_puncher.as_ref() {
+                p.stop();
             }
         });
         stop_tx
@@ -1109,6 +1142,7 @@ impl Client {
                             is_local = ph.is_local();
                             signed_id_pk = ph.pk.into();
                             relay_server = ph.relay_server;
+                            crate::nat_punch::remember_relay_server(&relay_server);
                             peer_addr = AddrMangle::decode(&ph.socket_addr);
                             feedback = ph.feedback;
                             webrtc_sdp_answer = ph.webrtc_sdp_answer;
@@ -1155,6 +1189,7 @@ impl Client {
                             start.elapsed(),
                             rr.relay_server
                         );
+                        crate::nat_punch::remember_relay_server(&rr.relay_server);
                         start = Instant::now();
                         let mut connect_futures = Vec::new();
                         if let Some(s) = ipv6.0 {
@@ -1178,6 +1213,9 @@ impl Client {
                         let mut webrtc_for_connect = None;
                         if !rr.webrtc_sdp_answer.is_empty() {
                             if let Some(guard) = webrtc_offerer.take() {
+                                let remote_nat =
+                                    WebRTCStream::endpoint_nat_profile(&rr.webrtc_sdp_answer);
+                                let mut full_puncher = None;
                                 // Run the awaited setup on the guard's borrowed stream so a
                                 // cancellation during these awaits still closes the pc via the
                                 // guard's drop; take ownership only at the synchronous handoff.
@@ -1188,7 +1226,19 @@ impl Client {
                                         log::warn!("failed to set WebRTC relay answer: {}", err);
                                         false
                                     } else {
+                                        if !interface.is_policy_relay() {
+                                            full_puncher = Some(Arc::new(
+                                                crate::nat_punch::WebRtcFullPuncher::new(
+                                                    webrtc.clone(),
+                                                    crate::nat_punch::cached_local_nat_profile(),
+                                                    remote_nat,
+                                                ),
+                                            ));
+                                        }
                                         for candidate in pending_webrtc_ice.drain(..) {
+                                            if let Some(p) = full_puncher.as_ref() {
+                                                p.observe_remote_candidate(&candidate);
+                                            }
                                             if let Err(err) =
                                                 webrtc.add_remote_ice_candidate(&candidate).await
                                             {
@@ -1213,6 +1263,7 @@ impl Client {
                                         webrtc.clone(),
                                         peer.clone(),
                                         session_key,
+                                        full_puncher,
                                     ));
                                     webrtc_for_connect = Some(webrtc);
                                 }
@@ -1296,6 +1347,7 @@ impl Client {
                                         .max(Self::WEBRTC_EXPLICIT_PREFERENCE_MS)
                                 } else {
                                     Self::relay_fallback_delay_ms()
+                                        .max(Self::WEBRTC_AUTO_PREFERENCE_MS)
                                 };
                                 race_transports_prefer_webrtc(
                                     webrtc_fut,
@@ -1440,6 +1492,8 @@ impl Client {
         let mut webrtc_for_connect = None;
         if !webrtc_sdp_answer.is_empty() {
             if let Some(guard) = webrtc_offerer.take() {
+                let remote_nat = WebRTCStream::endpoint_nat_profile(&webrtc_sdp_answer);
+                let mut full_puncher = None;
                 // Run the awaited setup on the guard's borrowed stream so a cancellation during
                 // these awaits still closes the pc via the guard's drop; take ownership only at
                 // the synchronous handoff below.
@@ -1448,7 +1502,19 @@ impl Client {
                         log::warn!("failed to set WebRTC answer: {}", err);
                         false
                     } else {
+                        if !interface.is_policy_relay() {
+                            full_puncher = Some(Arc::new(
+                                crate::nat_punch::WebRtcFullPuncher::new(
+                                    webrtc.clone(),
+                                    crate::nat_punch::cached_local_nat_profile(),
+                                    remote_nat,
+                                ),
+                            ));
+                        }
                         for candidate in pending_webrtc_ice.drain(..) {
+                            if let Some(p) = full_puncher.as_ref() {
+                                p.observe_remote_candidate(&candidate);
+                            }
                             if let Err(err) = webrtc.add_remote_ice_candidate(&candidate).await {
                                 log::warn!("failed to add buffered WebRTC ICE candidate: {}", err);
                             }
@@ -1467,6 +1533,7 @@ impl Client {
                         webrtc.clone(),
                         peer.clone(),
                         session_key,
+                        full_puncher,
                     ));
                     webrtc_for_connect = Some(webrtc);
                 } else {
@@ -6154,19 +6221,26 @@ async fn test_udp_uat(
 
 #[inline]
 async fn udp_nat_connect(
-    socket: Arc<UdpSocket>,
+    mut socket: Arc<UdpSocket>,
     peer_addr: Option<SocketAddr>,
     ms_timeout: u64,
     family: IpFamily,
     policy: crate::stream_transport::TransportPolicy,
 ) -> ResultType<(Stream, Option<KcpStream>, TransportKind, IpFamily)> {
     if let Some(peer_addr) = peer_addr {
-        crate::punch_udp_multiport(socket.clone(), peer_addr, false, family == IpFamily::V4)
-            .await
-            .map_err(|err| {
-                log::debug!("{err}");
-                anyhow!(err)
-            })?;
+        let (winning_socket, _, _) = crate::punch_udp_gameviewer(
+            socket.clone(),
+            peer_addr,
+            false,
+            family == IpFamily::V4,
+            hbb_common::webrtc::WebRtcNatProfile::default(),
+        )
+        .await
+        .map_err(|err| {
+            log::debug!("{err}");
+            anyhow!(err)
+        })?;
+        socket = winning_socket;
     } else {
         crate::punch_udp(socket.clone(), false)
             .await

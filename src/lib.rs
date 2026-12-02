@@ -78,6 +78,7 @@ pub mod privacy_mode;
 pub mod virtual_display_manager;
 
 mod kcp_stream;
+pub mod nat_punch;
 mod quic_stream;
 mod stream_fec;
 mod stream_transport;

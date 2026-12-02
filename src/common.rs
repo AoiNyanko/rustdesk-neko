@@ -798,6 +798,9 @@ async fn test_nat_type_() -> ResultType<bool> {
         Config::set_nat_type(t as _);
         log::info!("Tested nat type: {:?} in {:?}", t, start.elapsed());
     }
+    // Warm up self-hosted hbbs/hbbr STUN verification and GameViewer NAT classification
+    // (Cone / Linear(stride, last_port) / Random) in the background of startup NAT probing.
+    let _ = crate::nat_punch::ensure_self_hosted_stun_and_nat(&server1, &[], 1500).await;
     Ok(ok)
 }
 
@@ -2877,7 +2880,7 @@ pub async fn test_ipv6() -> Option<tokio::task::JoinHandle<()>> {
 
     Some(tokio::spawn(async {
         use hbb_common::futures::future::{select_ok, FutureExt};
-        let tests = hbb_common::webrtc::WebRTCStream::default_stun_servers()
+        let tests = hbb_common::webrtc::WebRTCStream::active_stun_servers()
             .into_iter()
             .map(|stun| stun_ipv6_test(stun).boxed())
             .collect::<Vec<_>>();
@@ -3020,55 +3023,177 @@ pub fn parse_quic_offer(packet: &[u8]) -> Option<(u64, &str)> {
 /// enabled (IPv4 NAT) and the primary mapping stays silent, probes a bounded neighbor port
 /// window on the same peer IP. Locks the socket via `connect(actual_peer)` as soon as a valid
 /// probe/ack/data packet arrives from `primary_peer.ip()`.
-pub async fn punch_udp_multiport(
+/// GameViewer-style directional UDP hole-punch combining primary probing, 10 ms round-robin
+/// paced probing across predicted/birthday target ports, and an optional temporary local UDP
+/// socket pool (`Random→Cone`, `BothLinear`, `BothRandom`) with immediate stop-on-hit cleanup.
+pub async fn punch_udp_gameviewer(
     socket: Arc<UdpSocket>,
     primary_peer: SocketAddr,
     listen: bool,
     allow_port_scan: bool,
-) -> ResultType<(SocketAddr, Option<bytes::BytesMut>)> {
+    remote_nat: hbb_common::webrtc::WebRtcNatProfile,
+) -> ResultType<(Arc<UdpSocket>, SocketAddr, Option<bytes::BytesMut>)> {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
     let tid = ((hbb_common::time_based_rand() as u64) << 32) | hbb_common::time_based_rand() as u64;
     let probe = punch_packet(&PUNCH_PROBE, tid);
     let mut data = [0u8; 1500];
     while socket.try_recv_from(&mut data).is_ok() {}
 
-    let neighbor_addrs: Vec<SocketAddr> = if allow_port_scan {
-        udp_punch_neighbor_ports(primary_peer.port())
-            .into_iter()
-            .map(|p| SocketAddr::new(primary_peer.ip(), p))
-            .collect()
+    let local_nat = crate::nat_punch::cached_local_nat_profile();
+    let (combo, target_ports, extra_socket_count) = if allow_port_scan {
+        crate::nat_punch::native_udp_target_ports(primary_peer.port(), local_nat, remote_nat)
     } else {
-        Vec::new()
+        (crate::nat_punch::PunchCombo::ConeToCone, Vec::new(), 0)
     };
+    let target_addrs: Vec<SocketAddr> = target_ports
+        .into_iter()
+        .map(|p| SocketAddr::new(primary_peer.ip(), p))
+        .collect();
+
+    const MAX_TIME: Duration = Duration::from_secs(3);
+    const MAX_INTERVAL: Duration = Duration::from_millis(200);
+    let tm = Instant::now();
+    let deadline = tm + MAX_TIME;
+
+    let stop_flag = Arc::new(AtomicBool::new(false));
+    let (win_tx, mut win_rx) =
+        tokio::sync::mpsc::channel::<(Arc<UdpSocket>, SocketAddr, Option<bytes::BytesMut>)>(4);
+    let mut extra_tasks = Vec::new();
+
+    if allow_port_scan && extra_socket_count > 0 && primary_peer.is_ipv4() {
+        let pool_cap = extra_socket_count.min(64);
+        let mut pool_sockets = Vec::with_capacity(pool_cap);
+        for _ in 0..pool_cap {
+            match UdpSocket::bind("0.0.0.0:0").await {
+                Ok(s) => pool_sockets.push(Arc::new(s)),
+                Err(_) => break,
+            }
+        }
+        if !pool_sockets.is_empty() {
+            log::debug!(
+                "UDP GameViewer punch spawned {} extra local socket(s) for {} (combo={:?})",
+                pool_sockets.len(),
+                primary_peer,
+                combo
+            );
+            let pool_target = if matches!(combo, crate::nat_punch::PunchCombo::BothLinear { .. }) {
+                target_addrs.first().copied().unwrap_or(primary_peer)
+            } else {
+                primary_peer
+            };
+            for (idx, sock) in pool_sockets.iter().cloned().enumerate() {
+                let stop_rx = stop_flag.clone();
+                let tx = win_tx.clone();
+                let peer_ip = primary_peer.ip();
+                let peer_target = pool_target;
+                let probe_copy = probe;
+                extra_tasks.push(tokio::spawn(async move {
+                    let delay_ms = ((idx / 4) as u64) * 10;
+                    if delay_ms > 0 {
+                        tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+                    }
+                    if stop_rx.load(Ordering::Acquire) {
+                        return;
+                    }
+                    let _ = sock.send_to(&probe_copy, peer_target).await;
+                    if peer_target != primary_peer {
+                        let _ = sock.send_to(&probe_copy, primary_peer).await;
+                    }
+                    let mut buf = [0u8; 1500];
+                    let mut next_retry = tokio::time::interval(Duration::from_millis(250));
+                    next_retry.tick().await;
+                    loop {
+                        if stop_rx.load(Ordering::Acquire) {
+                            return;
+                        }
+                        tokio::select! {
+                            _ = next_retry.tick() => {
+                                if stop_rx.load(Ordering::Acquire) {
+                                    return;
+                                }
+                                let _ = sock.send_to(&probe_copy, peer_target).await;
+                            }
+                            res = sock.recv_from(&mut buf) => {
+                                let Ok((n, from)) = res else {
+                                    tokio::time::sleep(Duration::from_millis(10)).await;
+                                    continue;
+                                };
+                                if from.ip() != peer_ip {
+                                    continue;
+                                }
+                                let ack = punch_tid(&buf[..n], &PUNCH_ACK);
+                                if ack == Some(tid) {
+                                    if !listen {
+                                        if sock.connect(from).await.is_ok() {
+                                            stop_rx.store(true, Ordering::Release);
+                                            let _ = tx.try_send((sock, from, None));
+                                        }
+                                        return;
+                                    }
+                                } else if let Some(peer_tid) = punch_tid(&buf[..n], &PUNCH_PROBE) {
+                                    let _ = sock.send_to(&punch_packet(&PUNCH_ACK, peer_tid), from).await;
+                                } else if ack.is_none() && n > 0 {
+                                    if sock.connect(from).await.is_ok() {
+                                        stop_rx.store(true, Ordering::Release);
+                                        let _ = tx.try_send((sock, from, Some(bytes::BytesMut::from(&buf[..n]))));
+                                    }
+                                    return;
+                                }
+                            }
+                        }
+                    }
+                }));
+            }
+        }
+    }
 
     let mut retry_interval = Duration::from_millis(20);
-    const MAX_INTERVAL: Duration = Duration::from_millis(200);
-    const MAX_TIME: Duration = Duration::from_secs(3);
     let mut probes_sent = 0u32;
     let mut probes_seen = 0u32;
     let mut acked = false;
     let mut active_peer = primary_peer;
     let mut recv_errors = 0u32;
+    let mut target_cursor = 0usize;
+
     let _ = socket.send_to(&probe, active_peer).await;
     probes_sent += 1;
-    let tm = Instant::now();
-    let deadline = tm + MAX_TIME;
     let mut next_probe = tm + retry_interval;
+    let mut pace_tick = tokio::time::interval(Duration::from_millis(10));
+    pace_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
 
-    loop {
+    let result = loop {
         tokio::select! {
             _ = tokio::time::sleep_until(deadline) => {
-                bail!("UDP multiport punch is timed out, {probes_sent} probes sent, {probes_seen} probes received, acked: {acked}, {recv_errors} recv errors absorbed");
+                break Err(hbb_common::anyhow::anyhow!(
+                    "UDP multiport punch is timed out (combo={:?}), {probes_sent} probes sent, {probes_seen} probes received, acked: {acked}, {recv_errors} recv errors absorbed",
+                    combo
+                ));
+            }
+            Some((win_sock, win_peer, win_init)) = win_rx.recv() => {
+                log::debug!(
+                    "UDP GameViewer multi-socket punch confirmed to {win_peer} in {:?} (combo={:?})",
+                    tm.elapsed(),
+                    combo
+                );
+                break Ok((win_sock, win_peer, win_init));
             }
             _ = tokio::time::sleep_until(next_probe) => {
                 let _ = socket.send_to(&probe, active_peer).await;
                 probes_sent += 1;
-                if !acked && probes_sent >= 2 && !neighbor_addrs.is_empty() {
-                    for &addr in &neighbor_addrs {
-                        let _ = socket.send_to(&probe, addr).await;
-                    }
-                }
                 retry_interval = std::cmp::min(retry_interval.mul_f64(1.5), MAX_INTERVAL);
                 next_probe = Instant::now() + retry_interval;
+            }
+            _ = pace_tick.tick(), if !acked && probes_sent >= 2 && !target_addrs.is_empty() => {
+                for _ in 0..4 {
+                    let addr = target_addrs[target_cursor % target_addrs.len()];
+                    target_cursor = target_cursor.wrapping_add(1);
+                    let _ = socket.send_to(&probe, addr).await;
+                    probes_sent += 1;
+                    if target_cursor >= target_addrs.len() && target_addrs.len() <= 16 {
+                        break;
+                    }
+                }
             }
             res = socket.recv_from(&mut data) => match res {
                 Err(e) => {
@@ -3088,10 +3213,11 @@ pub async fn punch_udp_multiport(
                         if !listen {
                             socket.connect(from).await?;
                             log::debug!(
-                                "UDP multiport punch confirmed to {from} in {:?}, {probes_sent} probes sent, {probes_seen} received",
-                                tm.elapsed()
+                                "UDP multiport punch confirmed to {from} in {:?} (combo={:?}), {probes_sent} probes sent, {probes_seen} received",
+                                tm.elapsed(),
+                                combo
                             );
-                            return Ok((from, None));
+                            break Ok((socket, from, None));
                         }
                         acked = true;
                     } else if let Some(peer_tid) = punch_tid(&data[..n], &PUNCH_PROBE) {
@@ -3101,15 +3227,39 @@ pub async fn punch_udp_multiport(
                     } else if ack.is_none() && n > 0 {
                         socket.connect(from).await?;
                         log::debug!(
-                            "UDP multiport punch confirmed to {from} by {n} bytes of peer data in {:?}, {probes_sent} probes sent",
-                            tm.elapsed()
+                            "UDP multiport punch confirmed to {from} by {n} bytes of peer data in {:?} (combo={:?}), {probes_sent} probes sent",
+                            tm.elapsed(),
+                            combo
                         );
-                        return Ok((from, Some(bytes::BytesMut::from(&data[..n]))));
+                        break Ok((socket, from, Some(bytes::BytesMut::from(&data[..n]))));
                     }
                 }
             }
         }
+    };
+
+    stop_flag.store(true, Ordering::Release);
+    for task in extra_tasks {
+        task.abort();
     }
+    result
+}
+
+pub async fn punch_udp_multiport(
+    socket: Arc<UdpSocket>,
+    primary_peer: SocketAddr,
+    listen: bool,
+    allow_port_scan: bool,
+) -> ResultType<(SocketAddr, Option<bytes::BytesMut>)> {
+    let (_, actual_peer, init_pkt) = punch_udp_gameviewer(
+        socket,
+        primary_peer,
+        listen,
+        allow_port_scan,
+        hbb_common::webrtc::WebRtcNatProfile::default(),
+    )
+    .await?;
+    Ok((actual_peer, init_pkt))
 }
 
 pub async fn punch_udp(
