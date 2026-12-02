@@ -1,0 +1,59 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: RustDesk Local <local@rustdesk>
+Date: Tue, 2 Dec 2026 23:55:00 +0800
+Subject: [PATCH] avcodec/amfenc: add query_timeout for av1 and VBR/AV1 bitrate reconfig
+
+---
+ libavcodec/amfenc.c     | 11 +++++++++++
+ libavcodec/amfenc_av1.c |  4 ++++
+ 2 files changed, 15 insertions(+)
+
+diff --git a/libavcodec/amfenc.c b/libavcodec/amfenc.c
+index a53a05b16b..7d812e9401 100644
+--- a/libavcodec/amfenc.c
++++ b/libavcodec/amfenc.c
+@@ -648,8 +648,19 @@ static int reconfig_encoder(AVCodecContext *avctx)
+         ctx->av_bitrate = avctx->bit_rate;
+         if (avctx->codec->id == AV_CODEC_ID_H264) {
+             AMF_ASSIGN_PROPERTY_INT64(res, ctx->encoder, AMF_VIDEO_ENCODER_TARGET_BITRATE, avctx->bit_rate);
++            if (avctx->rc_max_rate > 0) {
++                AMF_ASSIGN_PROPERTY_INT64(res, ctx->encoder, AMF_VIDEO_ENCODER_PEAK_BITRATE, avctx->rc_max_rate);
++            }
+         } else if (avctx->codec->id == AV_CODEC_ID_HEVC) {
+             AMF_ASSIGN_PROPERTY_INT64(res, ctx->encoder, AMF_VIDEO_ENCODER_HEVC_TARGET_BITRATE, avctx->bit_rate);
++            if (avctx->rc_max_rate > 0) {
++                AMF_ASSIGN_PROPERTY_INT64(res, ctx->encoder, AMF_VIDEO_ENCODER_HEVC_PEAK_BITRATE, avctx->rc_max_rate);
++            }
++        } else if (avctx->codec->id == AV_CODEC_ID_AV1) {
++            AMF_ASSIGN_PROPERTY_INT64(res, ctx->encoder, AMF_VIDEO_ENCODER_AV1_TARGET_BITRATE, avctx->bit_rate);
++            if (avctx->rc_max_rate > 0) {
++                AMF_ASSIGN_PROPERTY_INT64(res, ctx->encoder, AMF_VIDEO_ENCODER_AV1_PEAK_BITRATE, avctx->rc_max_rate);
++            }
+         }
+     }
+     return 0;
+diff --git a/libavcodec/amfenc_av1.c b/libavcodec/amfenc_av1.c
+index 1111111111..2222222222 100644
+--- a/libavcodec/amfenc_av1.c
++++ b/libavcodec/amfenc_av1.c
+@@ -122,7 +122,8 @@ static const AVOption options[] = {
+     { "1080p",                  "", 0, AV_OPT_TYPE_CONST, {.i64 = AMF_VIDEO_ENCODER_AV1_ALIGNMENT_MODE_64X16_1080P_CODED_1082   }, 0, 0, VE, .unit = "align" },
+     { "none",                   "", 0, AV_OPT_TYPE_CONST, {.i64 = AMF_VIDEO_ENCODER_AV1_ALIGNMENT_MODE_NO_RESTRICTIONS          }, 0, 0, VE, .unit = "align" },
+ 
+     { "log_to_dbg",     "Enable AMF logging to debug output",   OFFSET(log_to_dbg), AV_OPT_TYPE_BOOL,{.i64 = 0 }, 0, 1, VE },
++    { "query_timeout", "Timeout for QueryOutput call in ms", OFFSET(query_timeout), AV_OPT_TYPE_INT64, { .i64 = -1 }, -1, 1000, VE },
+ 
+     //Pre Analysis options
+     { "preanalysis",                            "Enable preanalysis",                                           OFFSET(preanalysis),                            AV_OPT_TYPE_BOOL,   {.i64 = -1 }, -1, 1, VE },
+@@ -219,6 +220,9 @@ static av_cold int amf_encode_init_av1(AVCodecContext *avctx)
+     AMF_ASSIGN_PROPERTY_SIZE(res, ctx->encoder, AMF_VIDEO_ENCODER_AV1_FRAMESIZE, framesize);
+ 
+     AMF_ASSIGN_PROPERTY_RATE(res, ctx->encoder, AMF_VIDEO_ENCODER_AV1_FRAMERATE, framerate);
++
++    if (ctx->query_timeout >= 0)
++        AMF_ASSIGN_PROPERTY_INT64(res, ctx->encoder, AMF_VIDEO_ENCODER_AV1_QUERY_TIMEOUT, ctx->query_timeout);
+ 
+     switch (avctx->profile) {
+     case AV_PROFILE_AV1_MAIN:
+-- 
+2.43.0.windows.1

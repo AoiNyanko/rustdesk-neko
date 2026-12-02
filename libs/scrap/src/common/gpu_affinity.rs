@@ -153,6 +153,8 @@ pub struct DxgiAdapterInfo {
     pub key: GpuKey,
     pub luid: i64,
     pub has_active_output: bool,
+    #[serde(default)]
+    pub source: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -164,6 +166,8 @@ pub struct DetectedGpu {
     pub backends: Vec<String>,
     pub codecs_vram: Vec<String>,
     pub codecs_hwram: Vec<String>,
+    #[serde(default)]
+    pub source: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -575,9 +579,14 @@ pub fn plan_encoder_candidates(
         }
     }
 
-    // For hardware-capable codecs (H264/H265; and future AV1 hw), fill hardware fallback chain
+    // For hardware-capable codecs (H264/H265/AV1/VP9), fill hardware fallback chain
     // unless the user explicitly forced software for this codec.
-    if !explicit_software && matches!(negotiated_codec, CodecFormat::H264 | CodecFormat::H265) {
+    if !explicit_software
+        && matches!(
+            negotiated_codec,
+            CodecFormat::H264 | CodecFormat::H265 | CodecFormat::AV1 | CodecFormat::VP9
+        )
+    {
         // 2. Global preferred GPU (when configured and online)
         if config.mode == MODE_PREFER_GPU {
             if let Some(pref_gpu) = config.preferred_gpu.as_ref() {
@@ -591,14 +600,17 @@ pub fn plan_encoder_candidates(
         // 4. All other online hardware encoders for the negotiated codec (HWRAM)
         push_hwram(&mut plans, negotiated_codec, None);
 
-        // 5. Fallback to the other hardware codec format (H265 <-> H264) before giving up on HW
-        let alt_hw = if negotiated_codec == CodecFormat::H265 {
-            CodecFormat::H264
-        } else {
-            CodecFormat::H265
-        };
-        push_vram(&mut plans, alt_hw, None);
-        push_hwram(&mut plans, alt_hw, None);
+        // 5. For H264/H265, fallback to the other HW codec format (H265 <-> H264) before giving up on HW.
+        // For AV1/VP9, keep the negotiated codec and fall through to its software encoder (AOM / VPX).
+        if matches!(negotiated_codec, CodecFormat::H264 | CodecFormat::H265) {
+            let alt_hw = if negotiated_codec == CodecFormat::H265 {
+                CodecFormat::H264
+            } else {
+                CodecFormat::H265
+            };
+            push_vram(&mut plans, alt_hw, None);
+            push_hwram(&mut plans, alt_hw, None);
+        }
     }
 
     // 6. Final software safety net
@@ -657,6 +669,7 @@ pub fn build_affinity_snapshot() -> AffinitySnapshot {
                     hwcodec::common::DataFormat::H264 => Some("h264"),
                     hwcodec::common::DataFormat::H265 => Some("h265"),
                     hwcodec::common::DataFormat::AV1 => Some("av1"),
+                    hwcodec::common::DataFormat::VP9 => Some("vp9"),
                     _ => None,
                 };
                 if let Some(c) = cname {
@@ -675,6 +688,7 @@ pub fn build_affinity_snapshot() -> AffinitySnapshot {
                     hwcodec::common::DataFormat::H264 => Some("h264"),
                     hwcodec::common::DataFormat::H265 => Some("h265"),
                     hwcodec::common::DataFormat::AV1 => Some("av1"),
+                    hwcodec::common::DataFormat::VP9 => Some("vp9"),
                     _ => None,
                 };
                 if let Some(c) = cname {
@@ -693,6 +707,7 @@ pub fn build_affinity_snapshot() -> AffinitySnapshot {
             backends,
             codecs_vram,
             codecs_hwram,
+            source: adapter.source.clone(),
         });
     }
 
@@ -715,6 +730,7 @@ pub fn build_affinity_snapshot() -> AffinitySnapshot {
                 backends,
                 codecs_vram: Vec::new(),
                 codecs_hwram: Vec::new(),
+                source: format!("Saved offline · {}", saved.id_string()),
             });
         }
     }
@@ -723,12 +739,13 @@ pub fn build_affinity_snapshot() -> AffinitySnapshot {
     for codec in ["h264", "h265", "av1", "vp9", "vp8"] {
         let mut list = vec![BACKEND_AUTO.to_owned()];
         #[cfg(feature = "hwcodec")]
-        if matches!(codec, "h264" | "h265") {
-            let fmt = if codec == "h264" {
-                hwcodec::common::DataFormat::H264
-            } else {
-                hwcodec::common::DataFormat::H265
-            };
+        if let Some(fmt) = match codec {
+            "h264" => Some(hwcodec::common::DataFormat::H264),
+            "h265" => Some(hwcodec::common::DataFormat::H265),
+            "av1" => Some(hwcodec::common::DataFormat::AV1),
+            "vp9" => Some(hwcodec::common::DataFormat::VP9),
+            _ => None,
+        } {
             #[cfg(feature = "vram")]
             for f in &hw_cfg.vram_encode {
                 if f.data_format == fmt && f.driver == hwcodec::common::Driver::FFMPEG {
@@ -780,6 +797,7 @@ mod tests {
             backends: vec![BACKEND_NVENC.to_owned()],
             codecs_vram: vec!["h264".to_owned(), "h265".to_owned()],
             codecs_hwram: vec!["h264".to_owned(), "h265".to_owned()],
+            source: "PCI · NVIDIA · 24.0 GB".to_owned(),
         };
         let intel = DetectedGpu {
             key: GpuKey {
@@ -795,6 +813,7 @@ mod tests {
             backends: vec![BACKEND_QSV.to_owned()],
             codecs_vram: vec!["h264".to_owned(), "h265".to_owned()],
             codecs_hwram: vec!["h264".to_owned(), "h265".to_owned()],
+            source: "PCI · Intel".to_owned(),
         };
         let offline_amd = GpuKey {
             vendor_id: 0x1002,
@@ -986,5 +1005,97 @@ mod tests {
             select_host_auto_codec(&cfg, true, true, true, true),
             Some(CodecFormat::AV1)
         );
+    }
+
+    #[test]
+    fn av1_and_vp9_prefer_hw_then_fallback_to_software() {
+        let (nv, intel, _) = sample_gpus();
+        let gpus = vec![nv, intel];
+        let vram = vec![VramCap {
+            luid: 1001,
+            backend: BACKEND_NVENC.to_owned(),
+            codec: CodecFormat::AV1,
+        }];
+        let hwram = vec![
+            HwRamCap {
+                name: "av1_nvenc".to_owned(),
+                backend: BACKEND_NVENC.to_owned(),
+                codec: CodecFormat::AV1,
+            },
+            HwRamCap {
+                name: "vp9_qsv".to_owned(),
+                backend: BACKEND_QSV.to_owned(),
+                codec: CodecFormat::VP9,
+            },
+        ];
+        let cfg = EncoderAffinityConfig::default();
+
+        let av1_plan = plan_encoder_candidates(
+            1001,
+            CodecFormat::AV1,
+            true,
+            &cfg,
+            &gpus,
+            &vram,
+            &hwram,
+            |_, _, _, _| false,
+        );
+        assert_eq!(
+            av1_plan[0],
+            PlannedEncoder::Vram {
+                luid: 1001,
+                backend: BACKEND_NVENC.to_owned(),
+                codec: CodecFormat::AV1,
+            }
+        );
+        assert_eq!(
+            av1_plan[1],
+            PlannedEncoder::HwRam {
+                name: "av1_nvenc".to_owned(),
+                backend: BACKEND_NVENC.to_owned(),
+                codec: CodecFormat::AV1,
+            }
+        );
+        assert_eq!(
+            av1_plan[2],
+            PlannedEncoder::Software {
+                codec: CodecFormat::AV1,
+            }
+        );
+
+        let vp9_plan = plan_encoder_candidates(
+            1001,
+            CodecFormat::VP9,
+            true,
+            &cfg,
+            &gpus,
+            &vram,
+            &hwram,
+            |_, _, _, _| false,
+        );
+        assert_eq!(
+            vp9_plan[0],
+            PlannedEncoder::HwRam {
+                name: "vp9_qsv".to_owned(),
+                backend: BACKEND_QSV.to_owned(),
+                codec: CodecFormat::VP9,
+            }
+        );
+        assert_eq!(
+            vp9_plan[1],
+            PlannedEncoder::Software {
+                codec: CodecFormat::VP9,
+            }
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn dxgi_adapter_source_is_non_empty() {
+        let adapters = crate::dxgi::enumerate_dxgi_adapters();
+        for a in &adapters {
+            println!("ADAPTER: {} | LUID=0x{:X} | source={}", a.key.name, a.luid, a.source);
+            assert!(!a.source.is_empty());
+        }
     }
 }

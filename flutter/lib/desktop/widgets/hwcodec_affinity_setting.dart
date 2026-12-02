@@ -50,6 +50,7 @@ class _DetectedGpu {
   final List<String> backends;
   final List<String> codecsVram;
   final List<String> codecsHwram;
+  final String source;
 
   const _DetectedGpu({
     required this.key,
@@ -59,6 +60,7 @@ class _DetectedGpu {
     required this.backends,
     required this.codecsVram,
     required this.codecsHwram,
+    required this.source,
   });
 
   factory _DetectedGpu.fromJson(Map<String, dynamic> json) => _DetectedGpu(
@@ -76,6 +78,7 @@ class _DetectedGpu {
         codecsHwram: ((json['codecs_hwram'] as List?) ?? const [])
             .map((e) => e.toString())
             .toList(),
+        source: (json['source'] as String?) ?? '',
       );
 }
 
@@ -244,6 +247,50 @@ String _gpuLabel(_DetectedGpu gpu) {
     tags.add(gpu.backends.map((b) => b.toUpperCase()).join('/'));
   }
   return tags.isEmpty ? base : '$base [${tags.join(' · ')}]';
+}
+
+Widget _buildGpuMenuItem(_DetectedGpu gpu, ThemeData theme) {
+  final title = _gpuLabel(gpu);
+  final src = gpu.source.trim();
+  if (src.isEmpty) {
+    return Text(title, overflow: TextOverflow.ellipsis);
+  }
+  return Padding(
+    padding: const EdgeInsets.symmetric(vertical: 4),
+    child: Column(
+      mainAxisSize: MainAxisSize.min,
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        Text(
+          title,
+          overflow: TextOverflow.ellipsis,
+          maxLines: 1,
+          style: const TextStyle(fontSize: 13.5),
+        ),
+        const SizedBox(height: 2),
+        Container(
+          padding: const EdgeInsets.only(left: 6),
+          decoration: BoxDecoration(
+            border: Border(
+              left: BorderSide(
+                color: theme.dividerColor.withOpacity(0.85),
+                width: 2,
+              ),
+            ),
+          ),
+          child: Text(
+            '> $src',
+            overflow: TextOverflow.ellipsis,
+            maxLines: 1,
+            style: theme.textTheme.bodySmall?.copyWith(
+              fontSize: 11.5,
+              color: theme.textTheme.bodySmall?.color?.withOpacity(0.65),
+            ),
+          ),
+        ),
+      ],
+    ),
+  );
 }
 
 class HwCodecAffinitySection extends StatefulWidget {
@@ -540,6 +587,23 @@ class _HwCodecAffinitySectionState extends State<HwCodecAffinitySection> {
                     DropdownButtonFormField<String>(
                       value: gpuId,
                       isExpanded: true,
+                      itemHeight: null,
+                      selectedItemBuilder: (ctx) => [
+                        Align(
+                          alignment: Alignment.centerLeft,
+                          child: Text(
+                            translate('Follow active display / Any compatible GPU'),
+                            overflow: TextOverflow.ellipsis,
+                          ),
+                        ),
+                        ...gpuOptions.map((g) => Align(
+                              alignment: Alignment.centerLeft,
+                              child: Text(
+                                _gpuLabel(g),
+                                overflow: TextOverflow.ellipsis,
+                              ),
+                            )),
+                      ],
                       items: [
                         DropdownMenuItem(
                           value: '',
@@ -550,10 +614,7 @@ class _HwCodecAffinitySectionState extends State<HwCodecAffinitySection> {
                         ),
                         ...gpuOptions.map((g) => DropdownMenuItem(
                               value: g.key.id,
-                              child: Text(
-                                _gpuLabel(g),
-                                overflow: TextOverflow.ellipsis,
-                              ),
+                              child: _buildGpuMenuItem(g, Theme.of(ctx)),
                             )),
                       ],
                       onChanged: (v) {
@@ -697,12 +758,29 @@ class _HwCodecAffinitySectionState extends State<HwCodecAffinitySection> {
           DropdownButtonFormField<String>(
             value: currentGpuValue,
             isExpanded: true,
+            itemHeight: null,
             decoration: const InputDecoration(
               isDense: true,
               contentPadding:
                   EdgeInsets.symmetric(horizontal: 10, vertical: 8),
               border: OutlineInputBorder(),
             ),
+            selectedItemBuilder: (ctx) => [
+              Align(
+                alignment: Alignment.centerLeft,
+                child: Text(
+                  translate('Follow active display GPU (Default)'),
+                  overflow: TextOverflow.ellipsis,
+                ),
+              ),
+              ...snap.gpus.map((g) => Align(
+                    alignment: Alignment.centerLeft,
+                    child: Text(
+                      _gpuLabel(g),
+                      overflow: TextOverflow.ellipsis,
+                    ),
+                  )),
+            ],
             items: [
               DropdownMenuItem(
                 value: 'follow_active_display',
@@ -713,10 +791,7 @@ class _HwCodecAffinitySectionState extends State<HwCodecAffinitySection> {
               ),
               ...snap.gpus.map((g) => DropdownMenuItem(
                     value: g.key.id,
-                    child: Text(
-                      _gpuLabel(g),
-                      overflow: TextOverflow.ellipsis,
-                    ),
+                    child: _buildGpuMenuItem(g, theme),
                   )),
             ],
             onChanged: (v) {

@@ -45,6 +45,7 @@ pub struct VRamEncoderConfig {
     pub quality: f32,
     pub feature: FeatureContext,
     pub keyframe_interval: Option<usize>,
+    pub fps: u32,
 }
 
 pub struct VRamEncoder {
@@ -68,6 +69,11 @@ impl EncoderApi for VRamEncoder {
                     config.quality,
                 );
                 let gop = config.keyframe_interval.unwrap_or(MAX_GOP as _) as i32;
+                let framerate = if config.fps > 0 {
+                    config.fps.clamp(1, 240) as i32
+                } else {
+                    30
+                };
                 let ctx = EncodeContext {
                     f: config.feature.clone(),
                     d: DynamicContext {
@@ -75,7 +81,7 @@ impl EncoderApi for VRamEncoder {
                         width: config.width as _,
                         height: config.height as _,
                         kbitrate: bitrate as _,
-                        framerate: 30,
+                        framerate,
                         gop,
                     },
                 };
@@ -138,6 +144,8 @@ impl EncoderApi for VRamEncoder {
             match self.format {
                 DataFormat::H264 => vf.set_h264s(frames),
                 DataFormat::H265 => vf.set_h265s(frames),
+                DataFormat::AV1 => vf.set_av1s(frames),
+                DataFormat::VP9 => vf.set_vp9s(frames),
                 _ => bail!("{:?} not supported", self.format),
             }
             Ok(vf)
@@ -176,6 +184,15 @@ impl EncoderApi for VRamEncoder {
             }
         }
         Ok(())
+    }
+
+    fn set_fps(&mut self, fps: u32) {
+        let clamped = fps.clamp(1, 240) as i32;
+        if clamped != self.ctx.d.framerate {
+            if self.encoder.set_framerate(clamped).is_ok() {
+                self.ctx.d.framerate = clamped;
+            }
+        }
     }
 
     fn bitrate(&self) -> u32 {
@@ -251,6 +268,8 @@ impl VRamEncoder {
         let data_format = match format {
             CodecFormat::H264 => DataFormat::H264,
             CodecFormat::H265 => DataFormat::H265,
+            CodecFormat::AV1 => DataFormat::AV1,
+            CodecFormat::VP9 => DataFormat::VP9,
             _ => return vec![],
         };
         // Evaluate VRAM eligibility per display (`try_get_matching` checks the display's own LUID)
@@ -331,6 +350,8 @@ impl VRamDecoder {
         let data_format = match format {
             CodecFormat::H264 => DataFormat::H264,
             CodecFormat::H265 => DataFormat::H265,
+            CodecFormat::AV1 => DataFormat::AV1,
+            CodecFormat::VP9 => DataFormat::VP9,
             _ => return vec![],
         };
         crate::hwcodec::HwCodecConfig::get()

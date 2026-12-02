@@ -49,6 +49,7 @@ pub struct HwRamEncoderConfig {
     pub width: usize,
     pub height: usize,
     pub quality: f32,
+    pub fps: u32,
     pub keyframe_interval: Option<usize>,
 }
 
@@ -66,12 +67,18 @@ impl EncoderApi for HwRamEncoder {
         Self: Sized,
     {
         match cfg {
-            EncoderCfg::HWRAM(config) => {
+            EncoderCfg::HWRAM(mut config) => {
                 let rc = Self::rate_control(&config);
                 let mut bitrate =
                     Self::bitrate(&config.name, config.width, config.height, config.quality);
                 bitrate = Self::check_bitrate_range(&config, bitrate);
                 let gop = config.keyframe_interval.unwrap_or(DEFAULT_GOP as _) as i32;
+                let fps = if config.fps > 0 {
+                    config.fps.clamp(1, 240) as i32
+                } else {
+                    DEFAULT_FPS
+                };
+                config.fps = fps as u32;
                 let ctx = EncodeContext {
                     name: config.name.clone(),
                     mc_name: config.mc_name.clone(),
@@ -80,7 +87,7 @@ impl EncoderApi for HwRamEncoder {
                     pixfmt: DEFAULT_PIXFMT,
                     align: HW_STRIDE_ALIGN as _,
                     kbs: bitrate as i32,
-                    fps: DEFAULT_FPS,
+                    fps,
                     gop,
                     quality: DEFAULT_HW_QUALITY,
                     rc,
@@ -133,6 +140,8 @@ impl EncoderApi for HwRamEncoder {
             match self.format {
                 DataFormat::H264 => vf.set_h264s(frames),
                 DataFormat::H265 => vf.set_h265s(frames),
+                DataFormat::AV1 => vf.set_av1s(frames),
+                DataFormat::VP9 => vf.set_vp9s(frames),
                 _ => bail!("unsupported format: {:?}", self.format),
             }
             Ok(vf)
@@ -189,6 +198,14 @@ impl EncoderApi for HwRamEncoder {
         Ok(())
     }
 
+    fn set_fps(&mut self, fps: u32) {
+        let clamped = fps.clamp(1, 240);
+        if self.config.fps != clamped {
+            self.encoder.set_framerate(clamped as i32).ok();
+            self.config.fps = clamped;
+        }
+    }
+
     fn bitrate(&self) -> u32 {
         self.bitrate
     }
@@ -212,6 +229,7 @@ impl EncoderApi for HwRamEncoder {
             DataFormat::H264 => CodecFormat::H264,
             DataFormat::H265 => CodecFormat::H265,
             DataFormat::AV1 => CodecFormat::AV1,
+            DataFormat::VP9 => CodecFormat::VP9,
             _ => CodecFormat::Unknown,
         };
         let backend = crate::gpu_affinity::hwram_name_to_backend(&self.config.name);
@@ -225,6 +243,7 @@ impl HwRamEncoder {
             CodecFormat::H264 => DataFormat::H264,
             CodecFormat::H265 => DataFormat::H265,
             CodecFormat::AV1 => DataFormat::AV1,
+            CodecFormat::VP9 => DataFormat::VP9,
             _ => return Vec::new(),
         };
         let mut list: Vec<CodecInfo> = HwCodecConfig::get()
@@ -252,11 +271,7 @@ impl HwRamEncoder {
     }
 
     fn rate_control(_config: &HwRamEncoderConfig) -> RateControl {
-        #[cfg(target_os = "android")]
-        if _config.name.contains("mediacodec") {
-            return RC_VBR;
-        }
-        RC_CBR
+        RC_VBR
     }
 
     pub fn bitrate(name: &str, width: usize, height: usize, ratio: f32) -> u32 {
@@ -498,10 +513,14 @@ fn get_mime_type(codec: DataFormat) -> &'static str {
     }
 }
 
+pub const HWCODEC_PROBE_VERSION: u32 = 2;
+
 #[derive(Debug, Default, Serialize, Deserialize, Clone)]
 pub struct HwCodecConfig {
     #[serde(default)]
     pub signature: u64,
+    #[serde(default)]
+    pub probe_version: u32,
     #[serde(default)]
     pub ram_encode: Vec<CodecInfo>,
     #[serde(default)]
@@ -620,15 +639,17 @@ impl HwCodecConfig {
                     let c = hbb_common::config::common_load::<HwCodecConfig2>("_hwcodec");
                     let c: HwCodecConfig = serde_json::from_str(&c.config).unwrap_or_default();
                     let new_signature = hwcodec::common::get_gpu_signature();
-                    if c.signature == new_signature {
+                    if c.signature == new_signature && c.probe_version == HWCODEC_PROBE_VERSION {
                         log::debug!("load cached hwcodec config: {c:?}");
                         *CONFIG.lock().unwrap() = Some(c.clone());
                         c
                     } else {
                         log::info!(
-                            "gpu signature changed, {} -> {}; triggering background hwcodec re-probe",
+                            "hwcodec cache stale (sig {} -> {}, ver {} -> {}); triggering background re-probe",
                             c.signature,
-                            new_signature
+                            new_signature,
+                            c.probe_version,
+                            HWCODEC_PROBE_VERSION
                         );
                         trigger_recheck_async();
                         HwCodecConfig::default()
@@ -703,7 +724,7 @@ pub fn check_available_hwcodec() -> String {
         fps: DEFAULT_FPS,
         gop: DEFAULT_GOP,
         quality: DEFAULT_HW_QUALITY,
-        rc: RC_CBR,
+        rc: RC_VBR,
         q: -1,
         thread_count: 4,
     };
@@ -721,6 +742,7 @@ pub fn check_available_hwcodec() -> String {
         #[cfg(feature = "vram")]
         vram_decode: vram.1,
         signature: hwcodec::common::get_gpu_signature(),
+        probe_version: HWCODEC_PROBE_VERSION,
     };
     log::debug!("{c:?}");
     serde_json::to_string(&c).unwrap_or_default()

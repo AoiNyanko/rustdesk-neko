@@ -9,7 +9,7 @@ use winapi::{
         dxgi::*,
         dxgi1_2::*,
         dxgi1_6::*,
-        dxgiformat::{DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_R16G16B16A16_FLOAT},
+        dxgiformat::{DXGI_FORMAT, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_R16G16B16A16_FLOAT},
         dxgitype::*,
         minwindef::{DWORD, FALSE, TRUE, UINT},
         ntdef::LONG,
@@ -58,6 +58,8 @@ pub struct Capturer {
     fastlane: bool,
     surface: ComPtr<IDXGISurface>,
     texture: ComPtr<ID3D11Texture2D>,
+    staging_texture: ComPtr<ID3D11Texture2D>,
+    staging_desc: (UINT, UINT, DXGI_FORMAT),
     width: usize,
     height: usize,
     rotated: Vec<u8>,
@@ -176,6 +178,8 @@ impl Capturer {
                 && desc.ModeDesc.Format != DXGI_FORMAT_R16G16B16A16_FLOAT,
             surface: ComPtr(ptr::null_mut()),
             texture: ComPtr(ptr::null_mut()),
+            staging_texture: ComPtr(ptr::null_mut()),
+            staging_desc: (0, 0, 0),
             width: display.width() as usize,
             height: display.height() as usize,
             display,
@@ -503,27 +507,31 @@ impl Capturer {
             (*source).GetDesc(&mut texture_desc);
         }
 
-        texture_desc.Usage = D3D11_USAGE_STAGING;
-        texture_desc.BindFlags = 0;
-        texture_desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
-        texture_desc.MiscFlags = 0;
+        let need_desc = (texture_desc.Width, texture_desc.Height, texture_desc.Format);
+        if self.staging_texture.is_null() || self.staging_desc != need_desc {
+            texture_desc.Usage = D3D11_USAGE_STAGING;
+            texture_desc.BindFlags = 0;
+            texture_desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+            texture_desc.MiscFlags = 0;
 
-        let mut readable = ptr::null_mut();
-        wrap_hresult((*self.device.0).CreateTexture2D(
-            &mut texture_desc,
-            ptr::null(),
-            &mut readable,
-        ))?;
-        (*readable).SetEvictionPriority(DXGI_RESOURCE_PRIORITY_MAXIMUM);
-        let readable = ComPtr(readable);
+            let mut readable = ptr::null_mut();
+            wrap_hresult((*self.device.0).CreateTexture2D(
+                &mut texture_desc,
+                ptr::null(),
+                &mut readable,
+            ))?;
+            (*readable).SetEvictionPriority(DXGI_RESOURCE_PRIORITY_MAXIMUM);
+            self.staging_texture = ComPtr(readable);
+            self.staging_desc = need_desc;
+        }
 
         let mut surface = ptr::null_mut();
-        (*readable.0).QueryInterface(
+        (*self.staging_texture.0).QueryInterface(
             &IID_IDXGISurface,
             &mut surface as *mut *mut _ as *mut *mut _,
         );
 
-        (*self.context.0).CopyResource(readable.0 as *mut _, source as *mut _);
+        (*self.context.0).CopyResource(self.staging_texture.0 as *mut _, source as *mut _);
 
         Ok(surface)
     }
@@ -1470,8 +1478,224 @@ impl Display {
     }
 }
 
+fn query_adapter_device_path(luid: winapi::shared::ntdef::LUID) -> Option<String> {
+    #[repr(C)]
+    struct DisplayConfigAdapterName {
+        header: DISPLAYCONFIG_DEVICE_INFO_HEADER,
+        adapter_device_path: [u16; 128],
+    }
+    #[link(name = "user32")]
+    extern "system" {
+        fn DisplayConfigGetDeviceInfo(
+            requestPacket: *mut DISPLAYCONFIG_DEVICE_INFO_HEADER,
+        ) -> LONG;
+    }
+
+    let mut info = DisplayConfigAdapterName {
+        header: DISPLAYCONFIG_DEVICE_INFO_HEADER {
+            _type: DISPLAYCONFIG_DEVICE_INFO_GET_ADAPTER_NAME,
+            size: mem::size_of::<DisplayConfigAdapterName>() as u32,
+            adapterId: luid,
+            id: 0,
+        },
+        adapter_device_path: [0u16; 128],
+    };
+    let status = unsafe { DisplayConfigGetDeviceInfo(&mut info.header) };
+    if status != 0 {
+        return None;
+    }
+    let len = info
+        .adapter_device_path
+        .iter()
+        .position(|&c| c == 0)
+        .unwrap_or(info.adapter_device_path.len());
+    let path = String::from_utf16_lossy(&info.adapter_device_path[..len])
+        .trim()
+        .to_owned();
+    if path.is_empty() {
+        None
+    } else {
+        Some(path)
+    }
+}
+
+fn read_hklm_enum_string(subkey: &str, value_name: &str) -> Option<String> {
+    use winapi::shared::minwindef::{DWORD, HKEY, LPBYTE};
+    #[link(name = "advapi32")]
+    extern "system" {
+        fn RegOpenKeyExW(
+            hkey: HKEY,
+            sub_key: *const u16,
+            ul_options: DWORD,
+            sam_desired: DWORD,
+            phk_result: *mut HKEY,
+        ) -> i32;
+        fn RegQueryValueExW(
+            hkey: HKEY,
+            value_name: *const u16,
+            reserved: *mut DWORD,
+            value_type: *mut DWORD,
+            data: LPBYTE,
+            data_len: *mut DWORD,
+        ) -> i32;
+        fn RegCloseKey(hkey: HKEY) -> i32;
+    }
+
+    const HKEY_LOCAL_MACHINE: HKEY = 0x8000_0002usize as HKEY;
+    const KEY_READ: DWORD = 0x20019;
+    const REG_SZ: DWORD = 1;
+    const REG_EXPAND_SZ: DWORD = 2;
+
+    let subkey_w: Vec<u16> = subkey.encode_utf16().chain(std::iter::once(0)).collect();
+    let val_w: Vec<u16> = value_name
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+    let mut handle: HKEY = ptr::null_mut();
+    let open_rc = unsafe {
+        RegOpenKeyExW(
+            HKEY_LOCAL_MACHINE,
+            subkey_w.as_ptr(),
+            0,
+            KEY_READ,
+            &mut handle,
+        )
+    };
+    if open_rc != 0 || handle.is_null() {
+        return None;
+    }
+
+    let mut reg_type: DWORD = 0;
+    let mut buf_bytes: DWORD = 0;
+    let query_len_rc = unsafe {
+        RegQueryValueExW(
+            handle,
+            val_w.as_ptr(),
+            ptr::null_mut(),
+            &mut reg_type,
+            ptr::null_mut(),
+            &mut buf_bytes,
+        )
+    };
+    let result = if query_len_rc == 0
+        && (reg_type == REG_SZ || reg_type == REG_EXPAND_SZ)
+        && buf_bytes >= 2
+        && buf_bytes <= 4096
+    {
+        let mut buf: Vec<u16> = vec![0u16; (buf_bytes as usize + 1) / 2];
+        let mut out_len = buf_bytes;
+        let rc = unsafe {
+            RegQueryValueExW(
+                handle,
+                val_w.as_ptr(),
+                ptr::null_mut(),
+                &mut reg_type,
+                buf.as_mut_ptr() as LPBYTE,
+                &mut out_len,
+            )
+        };
+        if rc == 0 {
+            let end = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+            let raw = String::from_utf16_lossy(&buf[..end]).trim().to_owned();
+            // Registry DeviceDesc / Mfg may be "@oem47.inf,%dev%;Friendly Name"
+            let cleaned = raw.rsplit(';').next().unwrap_or(&raw).trim().to_owned();
+            if cleaned.is_empty() {
+                None
+            } else {
+                Some(cleaned)
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    unsafe {
+        RegCloseKey(handle);
+    }
+    result
+}
+
+fn format_vram_bytes(bytes: usize) -> String {
+    if bytes >= 1024 * 1024 * 1024 {
+        format!("{:.1} GB", bytes as f64 / (1024.0 * 1024.0 * 1024.0))
+    } else if bytes >= 1024 * 1024 {
+        format!("{} MB", bytes / (1024 * 1024))
+    } else {
+        "0 MB".to_owned()
+    }
+}
+
+fn describe_adapter_source(
+    desc: &DXGI_ADAPTER_DESC1,
+    luid: i64,
+    output_names: &[String],
+) -> String {
+    let luid_hex = format!("LUID 0x{:X}", luid as u64);
+    let vram = format_vram_bytes(desc.DedicatedVideoMemory);
+    let out_tag = if output_names.is_empty() {
+        None
+    } else {
+        Some(output_names.join(", "))
+    };
+
+    if let Some(path) = query_adapter_device_path(desc.AdapterLuid) {
+        let trimmed = path
+            .trim_start_matches("\\\\?\\")
+            .trim_start_matches("\\\\.\\");
+        let segs: Vec<&str> = trimmed.split('#').collect();
+        if segs.len() >= 3 {
+            let bus = segs[0].to_ascii_uppercase();
+            let reg_subkey = format!(
+                "SYSTEM\\CurrentControlSet\\Enum\\{}\\{}\\{}",
+                segs[0], segs[1], segs[2]
+            );
+            let dev_name = read_hklm_enum_string(&reg_subkey, "FriendlyName")
+                .or_else(|| read_hklm_enum_string(&reg_subkey, "DeviceDesc"));
+            let mfg = read_hklm_enum_string(&reg_subkey, "Mfg");
+
+            let mut parts = Vec::new();
+            if bus == "PCI" {
+                parts.push("PCI".to_owned());
+                if let Some(m) = mfg {
+                    parts.push(m);
+                }
+                if desc.DedicatedVideoMemory > 0 {
+                    parts.push(vram);
+                }
+            } else {
+                // Virtual display / Indirect Display Driver (ROOT\DISPLAY, SWD, UMB, etc.)
+                parts.push(format!("VDD ({})", bus));
+                if let Some(name) = dev_name {
+                    parts.push(name);
+                } else if let Some(m) = mfg {
+                    parts.push(m);
+                }
+            }
+            if let Some(outs) = out_tag {
+                parts.push(outs);
+            }
+            parts.push(luid_hex);
+            return parts.join(" · ");
+        }
+    }
+
+    let mut fallback = vec!["DXGI".to_owned()];
+    if desc.DedicatedVideoMemory > 0 {
+        fallback.push(vram);
+    } else {
+        fallback.push("Shared / Virtual".to_owned());
+    }
+    if let Some(outs) = out_tag {
+        fallback.push(outs);
+    }
+    fallback.push(luid_hex);
+    fallback.join(" · ")
+}
+
 /// Enumerate physical DXGI hardware adapters (skipping Microsoft Basic Render Driver)
-/// with stable `GpuKey` fingerprints, live LUIDs, and whether they currently drive an active output.
+/// with stable `GpuKey` fingerprints, live LUIDs, active output status, and creation source metadata.
 pub fn enumerate_dxgi_adapters() -> Vec<crate::gpu_affinity::DxgiAdapterInfo> {
     let mut result = Vec::new();
     let mut seen_same_model: std::collections::HashMap<(u32, u32, u32), u32> =
@@ -1526,6 +1750,7 @@ pub fn enumerate_dxgi_adapters() -> Vec<crate::gpu_affinity::DxgiAdapterInfo> {
             };
 
             let mut has_active_output = false;
+            let mut output_names: Vec<String> = Vec::new();
             let mut out_idx: UINT = 0;
             loop {
                 let mut output_ptr: *mut IDXGIOutput = ptr::null_mut();
@@ -1539,10 +1764,23 @@ pub fn enumerate_dxgi_adapters() -> Vec<crate::gpu_affinity::DxgiAdapterInfo> {
                     let mut odesc: DXGI_OUTPUT_DESC = mem::zeroed();
                     if (*output.0).GetDesc(&mut odesc) == S_OK && odesc.AttachedToDesktop != 0 {
                         has_active_output = true;
-                        break;
+                        let olen = odesc
+                            .DeviceName
+                            .iter()
+                            .position(|&c| c == 0)
+                            .unwrap_or(odesc.DeviceName.len());
+                        let oname = String::from_utf16_lossy(&odesc.DeviceName[..olen])
+                            .trim_start_matches("\\\\.\\")
+                            .trim()
+                            .to_owned();
+                        if !oname.is_empty() {
+                            output_names.push(oname);
+                        }
                     }
                 }
             }
+
+            let source = describe_adapter_source(&desc, luid, &output_names);
 
             result.push(crate::gpu_affinity::DxgiAdapterInfo {
                 key: crate::gpu_affinity::GpuKey {
@@ -1554,6 +1792,7 @@ pub fn enumerate_dxgi_adapters() -> Vec<crate::gpu_affinity::DxgiAdapterInfo> {
                 },
                 luid,
                 has_active_output,
+                source,
             });
         }
     }

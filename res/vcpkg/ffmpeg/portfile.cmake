@@ -33,6 +33,7 @@ vcpkg_from_github(
     patch/0013-fix-qsv-encode-timeouts.patch
     patch/0014-fix-qsv-encode-buffer.patch
     patch/0015-fix-hybrid-mp4-finalization.patch
+    patch/0016-avcodec-amfenc-av1-query-timeout-and-vbr-reconfig.patch
 )
 
 if(SOURCE_PATH MATCHES " ")
@@ -78,8 +79,12 @@ set(OPTIONS "\
 --disable-postproc \
 --enable-decoder=h264 \
 --enable-decoder=hevc \
+--enable-decoder=av1 \
+--enable-decoder=vp9 \
 --enable-parser=h264 \
 --enable-parser=hevc \
+--enable-parser=av1 \
+--enable-parser=vp9 \
 --enable-bsf=h264_mp4toannexb \
 --enable-bsf=hevc_mp4toannexb  \
 --enable-bsf=h264_metadata \
@@ -131,8 +136,12 @@ elseif(VCPKG_TARGET_IS_WINDOWS)
 --enable-d3d11va \
 --enable-hwaccel=h264_d3d11va \
 --enable-hwaccel=hevc_d3d11va \
+--enable-hwaccel=av1_d3d11va \
+--enable-hwaccel=vp9_d3d11va \
 --enable-hwaccel=h264_d3d11va2 \
 --enable-hwaccel=hevc_d3d11va2 \
+--enable-hwaccel=av1_d3d11va2 \
+--enable-hwaccel=vp9_d3d11va2 \
 ")
 
     if(VCPKG_TARGET_ARCHITECTURE STREQUAL "x86" OR VCPKG_TARGET_ARCHITECTURE STREQUAL "x64")
@@ -141,14 +150,20 @@ elseif(VCPKG_TARGET_IS_WINDOWS)
 --enable-ffnvcodec \
 --enable-hwaccel=h264_nvdec \
 --enable-hwaccel=hevc_nvdec \
+--enable-hwaccel=av1_nvdec \
+--enable-hwaccel=vp9_nvdec \
 --enable-amf \
 --enable-encoder=h264_amf \
 --enable-encoder=hevc_amf \
+--enable-encoder=av1_amf \
 --enable-encoder=h264_nvenc \
 --enable-encoder=hevc_nvenc \
---enable-libmfx \
+--enable-encoder=av1_nvenc \
+--enable-libvpl \
 --enable-encoder=h264_qsv \
 --enable-encoder=hevc_qsv \
+--enable-encoder=av1_qsv \
+--enable-encoder=vp9_qsv \
 ")
     endif()
 

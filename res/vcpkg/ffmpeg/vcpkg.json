@@ -36,7 +36,7 @@
     "qsv": {
       "description": "Intel QSV Codec",
       "dependencies": [
-        "mfx-dispatch"
+        "libvpl"
       ]
     }
   }

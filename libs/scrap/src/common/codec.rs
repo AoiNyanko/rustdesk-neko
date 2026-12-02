@@ -57,6 +57,43 @@ pub enum EncoderCfg {
     VRAM(VRamEncoderConfig),
 }
 
+impl EncoderCfg {
+    pub fn codec_format(&self) -> CodecFormat {
+        match self {
+            EncoderCfg::VPX(vpx) => match vpx.codec {
+                VpxVideoCodecId::VP8 => CodecFormat::VP8,
+                VpxVideoCodecId::VP9 => CodecFormat::VP9,
+            },
+            EncoderCfg::AOM(_) => CodecFormat::AV1,
+            #[cfg(feature = "hwcodec")]
+            EncoderCfg::HWRAM(hw) => {
+                let name = hw.name.to_ascii_lowercase();
+                if name.contains("vp8") {
+                    CodecFormat::VP8
+                } else if name.contains("vp9") {
+                    CodecFormat::VP9
+                } else if name.contains("av1") {
+                    CodecFormat::AV1
+                } else if name.contains("h264") {
+                    CodecFormat::H264
+                } else if name.contains("hevc") || name.contains("h265") {
+                    CodecFormat::H265
+                } else {
+                    CodecFormat::Unknown
+                }
+            }
+            #[cfg(feature = "vram")]
+            EncoderCfg::VRAM(vram) => match vram.feature.data_format {
+                hwcodec::common::DataFormat::H264 => CodecFormat::H264,
+                hwcodec::common::DataFormat::H265 => CodecFormat::H265,
+                hwcodec::common::DataFormat::AV1 => CodecFormat::AV1,
+                hwcodec::common::DataFormat::VP9 => CodecFormat::VP9,
+                _ => CodecFormat::Unknown,
+            },
+        }
+    }
+}
+
 pub trait EncoderApi {
     fn new(cfg: EncoderCfg, i444: bool) -> ResultType<Self>
     where
@@ -70,6 +107,8 @@ pub trait EncoderApi {
     fn input_texture(&self) -> bool;
 
     fn set_quality(&mut self, ratio: f32) -> ResultType<()>;
+
+    fn set_fps(&mut self, _fps: u32) {}
 
     fn bitrate(&self) -> u32;
 
@@ -415,6 +454,8 @@ impl Encoder {
             EncoderCfg::VRAM(vram) => match vram.feature.data_format {
                 hwcodec::common::DataFormat::H264 => CodecFormat::H264,
                 hwcodec::common::DataFormat::H265 => CodecFormat::H265,
+                hwcodec::common::DataFormat::AV1 => CodecFormat::AV1,
+                hwcodec::common::DataFormat::VP9 => CodecFormat::VP9,
                 _ => {
                     log::error!(
                         "should not reach here, vram not support {:?}",
@@ -429,6 +470,14 @@ impl Encoder {
             log::info!("codec fallback: {:?} -> {:?}", current, format);
             *ENCODE_CODEC_FORMAT.lock().unwrap() = format;
         }
+    }
+
+    pub fn prefer_i444() -> bool {
+        let decodings = PEER_DECODINGS.lock().unwrap();
+        !decodings.is_empty()
+            && decodings
+                .iter()
+                .all(|d| d.1.prefer_chroma == Chroma::I444.into())
     }
 
     pub fn use_i444(config: &EncoderCfg) -> bool {

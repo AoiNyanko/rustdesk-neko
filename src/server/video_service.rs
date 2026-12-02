@@ -363,6 +363,7 @@ struct ProfiledEncoder {
     width: usize,
     height: usize,
     quality: f32,
+    fps: u32,
     next_frame_at: Option<Instant>,
     sampler: StreamRateSampler,
     produced_frame: bool,
@@ -381,6 +382,7 @@ impl ProfiledEncoder {
         width: usize,
         height: usize,
         quality: f32,
+        fps: u32,
         force_ram: bool,
     ) -> Self {
         Self {
@@ -391,6 +393,7 @@ impl ProfiledEncoder {
             width,
             height,
             quality,
+            fps,
             next_frame_at: None,
             sampler: StreamRateSampler::new(),
             produced_frame: false,
@@ -411,16 +414,11 @@ fn is_vram_encoder_cfg(config: &EncoderCfg) -> bool {
 }
 
 fn encoder_cfg_codec_format(config: &EncoderCfg) -> CodecFormat {
-    match config {
-        EncoderCfg::VPX(vpx) => match vpx.codec {
-            VpxVideoCodecId::VP8 => CodecFormat::VP8,
-            VpxVideoCodecId::VP9 => CodecFormat::VP9,
-        },
-        EncoderCfg::AOM(_) => CodecFormat::AV1,
-        #[cfg(feature = "hwcodec")]
-        EncoderCfg::HWRAM(_) => Encoder::negotiated_codec(),
-        #[cfg(feature = "vram")]
-        EncoderCfg::VRAM(_) => Encoder::negotiated_codec(),
+    let format = config.codec_format();
+    if format == CodecFormat::Unknown {
+        Encoder::negotiated_codec()
+    } else {
+        format
     }
 }
 
@@ -807,6 +805,7 @@ fn run(vs: VideoService) -> ResultType<()> {
     let mut video_qos = VIDEO_QOS.lock().unwrap();
     let mut spf = video_qos.spf();
     let mut quality = video_qos.ratio();
+    let mut target_fps = video_qos.fps();
     let record_incoming = config::option2bool(
         "allow-auto-record-incoming",
         &Config::get_option("allow-auto-record-incoming"),
@@ -815,10 +814,12 @@ fn run(vs: VideoService) -> ResultType<()> {
     drop(video_qos);
     let encoder_template = EncoderTemplate::from_capturer(&c);
     let affinity_gen = scrap::gpu_affinity::affinity_generation();
+    let prefer_i444 = Encoder::prefer_i444();
     let (mut encoder, encoder_cfg, codec_format, use_i444, recorder) = match setup_encoder(
         &c,
         sp.name(),
         quality,
+        target_fps,
         client_record,
         record_incoming,
         last_portable_service_running,
@@ -841,6 +842,7 @@ fn run(vs: VideoService) -> ResultType<()> {
                 &c,
                 sp.name(),
                 quality,
+                target_fps,
                 client_record,
                 record_incoming,
                 last_portable_service_running,
@@ -919,6 +921,7 @@ fn run(vs: VideoService) -> ResultType<()> {
         check_qos(
             &mut encoder,
             &mut quality,
+            &mut target_fps,
             &mut spf,
             client_record,
             &mut send_counter,
@@ -954,7 +957,10 @@ fn run(vs: VideoService) -> ResultType<()> {
             log::info!("switch due to portable service running changed");
             bail!("SWITCH");
         }
-        if Encoder::use_i444(&encoder_cfg) != use_i444 {
+        if Encoder::use_i444(&encoder_cfg) != use_i444
+            || ((codec_format == CodecFormat::AV1 || codec_format == CodecFormat::VP9)
+                && Encoder::prefer_i444() != prefer_i444)
+        {
             log::info!("switch due to i444 changed");
             bail!("SWITCH");
         }
@@ -1110,6 +1116,7 @@ fn run(vs: VideoService) -> ResultType<()> {
                                 encoder_template,
                                 sp.name(),
                                 profile.quality,
+                                profile.fps,
                                 client_record,
                                 last_portable_service_running,
                                 vs.source,
@@ -1156,6 +1163,7 @@ fn run(vs: VideoService) -> ResultType<()> {
                                             target_width,
                                             target_height,
                                             profile.quality,
+                                            profile.fps,
                                             used_ram,
                                         ),
                                     );
@@ -1204,6 +1212,10 @@ fn run(vs: VideoService) -> ResultType<()> {
                         if (profiled.quality - effective_quality).abs() >= 0.03 {
                             allow_err!(profiled.encoder.set_quality(effective_quality));
                             profiled.quality = effective_quality;
+                        }
+                        if profiled.fps != profile.fps {
+                            profiled.encoder.set_fps(profile.fps);
+                            profiled.fps = profile.fps;
                         }
                         if profiled
                             .next_frame_at
@@ -1715,10 +1727,12 @@ impl Drop for Raii {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn setup_encoder(
     c: &CapturerInfo,
     name: String,
     quality: f32,
+    target_fps: u32,
     client_record: bool,
     record_incoming: bool,
     last_portable_service_running: bool,
@@ -1737,6 +1751,7 @@ fn setup_encoder(
         EncoderTemplate::from_capturer(c),
         name.to_string(),
         quality,
+        target_fps,
         client_record || record_incoming,
         last_portable_service_running,
         source,
@@ -1795,6 +1810,7 @@ fn get_profiled_encoder_candidates(
     template: EncoderTemplate,
     name: String,
     quality: f32,
+    target_fps: u32,
     record: bool,
     portable_service: bool,
     source: VideoSource,
@@ -1806,6 +1822,7 @@ fn get_profiled_encoder_candidates(
         template,
         name,
         quality,
+        target_fps,
         record,
         portable_service,
         source,
@@ -1817,10 +1834,12 @@ fn get_profiled_encoder_candidates(
     candidates
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_encoder_candidates(
     template: EncoderTemplate,
     _name: String,
     quality: f32,
+    target_fps: u32,
     record: bool,
     _portable_service: bool,
     _source: VideoSource,
@@ -1836,6 +1855,7 @@ fn build_encoder_candidates(
     let keyframe_interval = if record { Some(240) } else { None };
     let negotiated_codec = Encoder::negotiated_codec();
     let usable = Encoder::usable_encoding();
+    let prefer_i444 = Encoder::prefer_i444();
     let peer_supports = |codec: CodecFormat| -> bool {
         if codec == negotiated_codec {
             return true;
@@ -1867,8 +1887,16 @@ fn build_encoder_candidates(
     #[cfg(feature = "vram")]
     let vram_caps: Vec<scrap::gpu_affinity::VramCap> = if vram_enabled {
         let mut caps = Vec::new();
-        for codec in [CodecFormat::H264, CodecFormat::H265] {
+        for codec in [
+            CodecFormat::H264,
+            CodecFormat::H265,
+            CodecFormat::AV1,
+            CodecFormat::VP9,
+        ] {
             if !peer_supports(codec) {
+                continue;
+            }
+            if prefer_i444 && matches!(codec, CodecFormat::AV1 | CodecFormat::VP9) {
                 continue;
             }
             for f in VRamEncoder::available(codec) {
@@ -1889,8 +1917,16 @@ fn build_encoder_candidates(
     #[cfg(feature = "hwcodec")]
     let hwram_caps: Vec<scrap::gpu_affinity::HwRamCap> = if scrap::codec::enable_hwcodec_option() {
         let mut caps = Vec::new();
-        for codec in [CodecFormat::H264, CodecFormat::H265] {
+        for codec in [
+            CodecFormat::H264,
+            CodecFormat::H265,
+            CodecFormat::AV1,
+            CodecFormat::VP9,
+        ] {
             if !peer_supports(codec) {
+                continue;
+            }
+            if prefer_i444 && matches!(codec, CodecFormat::AV1 | CodecFormat::VP9) {
                 continue;
             }
             for r in HwRamEncoder::available(codec) {
@@ -1938,6 +1974,7 @@ fn build_encoder_candidates(
                             width: template.width,
                             height: template.height,
                             quality,
+                            fps: target_fps,
                             feature,
                             keyframe_interval,
                         }));
@@ -1958,6 +1995,7 @@ fn build_encoder_candidates(
                         width: template.width,
                         height: template.height,
                         quality,
+                        fps: target_fps,
                         keyframe_interval,
                     }));
                 }
@@ -2593,9 +2631,11 @@ pub fn make_display_changed_msg(
     Some(msg_out)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn check_qos(
     encoder: &mut Encoder,
     ratio: &mut f32,
+    target_fps: &mut u32,
     spf: &mut Duration,
     client_record: bool,
     send_counter: &mut usize,
@@ -2604,6 +2644,11 @@ fn check_qos(
 ) -> ResultType<()> {
     let mut video_qos = VIDEO_QOS.lock().unwrap();
     *spf = video_qos.spf();
+    let latest_fps = video_qos.fps();
+    if *target_fps != latest_fps {
+        *target_fps = latest_fps;
+        encoder.set_fps(latest_fps);
+    }
     if *ratio != video_qos.ratio() {
         *ratio = video_qos.ratio();
         if encoder.support_changing_quality() {

@@ -783,6 +783,7 @@ mod tests {
                 width: 1920,
                 height: 1080,
                 quality: BR_BALANCED,
+                fps: 30,
                 keyframe_interval: None,
             });
             let codec_format = if name.starts_with("hevc_") {
@@ -823,6 +824,7 @@ mod tests {
                 width: 1920,
                 height: 1080,
                 quality: BR_BALANCED,
+                fps: 30,
                 keyframe_interval: None,
                 feature: serde_json::from_value(serde_json::json!({
                     "driver": "FFMPEG",
