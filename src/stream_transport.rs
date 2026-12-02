@@ -3,7 +3,7 @@ use hbb_common::{
     bytes::Bytes,
 };
 use std::{
-    collections::{HashMap, HashSet, VecDeque},
+    collections::{BTreeMap, HashMap, HashSet, VecDeque},
     time::{Duration, Instant},
 };
 
@@ -19,6 +19,9 @@ pub const MEDIA_FLAG_FEC_PARITY: u16 = 1 << 2;
 /// Marks a parity packet encoded with GF(2^8) Cauchy Reed-Solomon (`fec_parity_index`,
 /// `fec_parity_count` carried in header bytes 38..40). When unset, legacy single-parity XOR applies.
 pub const MEDIA_FLAG_FEC_RS: u16 = 1 << 3;
+/// Marks a sender that strictly increments `generation` and resets per-display `frame_id` to `1`
+/// on every reliable keyframe, allowing immediate rejection of late previous-GOP datagrams.
+pub const MEDIA_FLAG_GOP_GEN: u16 = 1 << 4;
 pub const MEDIA_FEC_DEFAULT_GROUP: usize = 8;
 const MEDIA_COMPLETED_CACHE_MAX: usize = 256;
 
@@ -1033,7 +1036,7 @@ pub struct MediaReassembler {
 
 impl Default for MediaReassembler {
     fn default() -> Self {
-        Self::new(Duration::from_millis(120), 32 << 20, 64)
+        Self::new(Duration::from_millis(180), 32 << 20, 64)
     }
 }
 
@@ -1048,6 +1051,26 @@ impl MediaReassembler {
             completed_order: VecDeque::new(),
             stats: MediaReassemblyStats::default(),
         }
+    }
+
+    pub fn set_timeout(&mut self, timeout: Duration) {
+        self.timeout = timeout.clamp(Duration::from_millis(80), Duration::from_millis(400));
+    }
+
+    pub fn expire_now(&mut self, now: Instant) -> Vec<u16> {
+        let timeout = self.timeout;
+        let mut expired_streams = Vec::new();
+        self.frames.retain(|(stream_id, _, _), assembly| {
+            let keep = now.saturating_duration_since(assembly.updated) <= timeout;
+            if !keep {
+                self.stats.expired_frames = self.stats.expired_frames.saturating_add(1);
+                if !expired_streams.contains(stream_id) {
+                    expired_streams.push(*stream_id);
+                }
+            }
+            keep
+        });
+        expired_streams
     }
 
     pub fn stats(&self) -> MediaReassemblyStats {
@@ -1376,6 +1399,323 @@ fn assemble_frame(assembly: &FrameAssembly) -> Option<(u16, Vec<u8>)> {
         return None;
     }
     Some((assembly.flags, frame))
+}
+
+/// Result of pushing a reassembled unreliable video datagram into [`MediaVideoOrderingGate`].
+#[derive(Debug, Default)]
+pub struct MediaOrderingDecision {
+    /// Frames ready to be fed to the decoder in strict ascending `frame_id` order.
+    pub deliver: Vec<Vec<u8>>,
+    /// True when an unrecoverable gap was detected and a keyframe refresh (PLI) must be requested.
+    pub need_keyframe: bool,
+    /// When set, older generations below this value can be evicted from `MediaReassembler`.
+    pub drop_generation_below: Option<i64>,
+}
+
+struct DisplayOrderingState<S: Copy + PartialEq> {
+    codec_state: Option<S>,
+    accepted_generation: i64,
+    /// True once we observe the server bumping `generation` on a keyframe without a codec change,
+    /// allowing immediate rejection of late previous-GOP frames as soon as a new keyframe lands.
+    server_bumps_gen_on_keyframe: bool,
+    /// Minimum generation allowed after the latest reliable keyframe when
+    /// `server_bumps_gen_on_keyframe` is known true.
+    min_unlocked_generation: i64,
+    /// Set to `true` when a reliable keyframe arrives, unlocking either a bumped generation
+    /// (new server: starts at `frame_id == 1`) or the same generation (legacy server).
+    keyframe_unlocked: bool,
+    /// When `true`, all P-frame datagrams are dropped until a fresh reliable keyframe arrives,
+    /// preventing VP9/H.264/H.265 reference-buffer corruption and stale-frame oscillation.
+    awaiting_keyframe: bool,
+    /// Next contiguous `frame_id` expected in `accepted_generation` (`None` right after a
+    /// reliable keyframe on a legacy server whose `frame_id` does not reset to `1`).
+    expected_frame_id: Option<u64>,
+    last_delivered_frame_id: u64,
+    reorder_buf: BTreeMap<u64, (Instant, Vec<u8>)>,
+    /// Bounded staging buffer for datagrams of a newer generation that raced ahead of their
+    /// reliable keyframe on a congested/high-latency QUIC stream.
+    future_gen: Option<(i64, S, BTreeMap<u64, (Instant, Vec<u8>)>)>,
+}
+
+impl<S: Copy + PartialEq> Default for DisplayOrderingState<S> {
+    fn default() -> Self {
+        Self {
+            codec_state: None,
+            accepted_generation: 0,
+            server_bumps_gen_on_keyframe: false,
+            min_unlocked_generation: 0,
+            keyframe_unlocked: false,
+            awaiting_keyframe: true,
+            expected_frame_id: None,
+            last_delivered_frame_id: 0,
+            reorder_buf: BTreeMap::new(),
+            future_gen: None,
+        }
+    }
+}
+
+/// Strict per-display ordering, jitter reorder, and gap/loss recovery gate for unreliable
+/// QUIC video datagrams paired with reliable keyframes.
+///
+/// Guarantees:
+/// 1. Older frames (`generation < accepted` or `frame_id <= last_delivered`) can NEVER overwrite
+///    newer frames.
+/// 2. Briefly reordered frames (e.g. FEC recovery finishing 20ms after the next small P-frame)
+///    are drained in strict monotonic `frame_id` order.
+/// 3. Any missing P-frame — including 100% burst loss never seen by `MediaReassembler` — halts
+///    P-frame decoding (`awaiting_keyframe = true`) and immediately triggers keyframe recovery
+///    instead of corrupting VP9/H.264/H.265 reference buffers for 30+ seconds.
+pub struct MediaVideoOrderingGate<S: Copy + PartialEq> {
+    displays: HashMap<i32, DisplayOrderingState<S>>,
+    reorder_timeout: Duration,
+    max_reorder_frames: usize,
+}
+
+impl<S: Copy + PartialEq> Default for MediaVideoOrderingGate<S> {
+    fn default() -> Self {
+        Self {
+            displays: HashMap::new(),
+            reorder_timeout: Duration::from_millis(80),
+            max_reorder_frames: 6,
+        }
+    }
+}
+
+impl<S: Copy + PartialEq> MediaVideoOrderingGate<S> {
+    pub fn set_rtt_ms(&mut self, rtt_ms: u32) {
+        let wait_ms = (rtt_ms / 2).clamp(50, 150) as u64;
+        self.reorder_timeout = Duration::from_millis(wait_ms);
+    }
+
+    pub fn clear(&mut self) {
+        self.displays.clear();
+    }
+
+    pub fn has_buffered_reorder(&self) -> bool {
+        self.displays.values().any(|d| !d.reorder_buf.is_empty())
+    }
+
+    /// Processes a video frame received on the reliable stream.
+    ///
+    /// Returns `(accept_reliable_frame, ready_buffered_datagrams, clear_reassembler_stream)`.
+    /// Reliable keyframes always reset the decoder state cleanly and unlock the next GOP.
+    pub fn on_reliable_video_frame(
+        &mut self,
+        display: i32,
+        codec_state: S,
+        is_keyframe: bool,
+        now: Instant,
+    ) -> (bool, Vec<Vec<u8>>, bool) {
+        let entry = self.displays.entry(display).or_default();
+        let codec_changed = entry.codec_state != Some(codec_state);
+        if codec_changed {
+            entry.codec_state = Some(codec_state);
+        }
+        if !is_keyframe && !codec_changed {
+            // Never let a stale reliable non-keyframe (e.g. from a legacy server fallback)
+            // corrupt the decoder while waiting for a keyframe or after newer datagrams arrived.
+            if entry.awaiting_keyframe || entry.last_delivered_frame_id > 0 {
+                return (false, Vec::new(), false);
+            }
+            return (true, Vec::new(), false);
+        }
+
+        // Keyframe (or codec/size transition): clear stale reorder state and unlock the GOP.
+        entry.awaiting_keyframe = false;
+        entry.keyframe_unlocked = true;
+        entry.expected_frame_id = None;
+        entry.reorder_buf.clear();
+        if entry.server_bumps_gen_on_keyframe && entry.accepted_generation > 0 {
+            entry.min_unlocked_generation = entry.accepted_generation.saturating_add(1);
+        }
+
+        // If datagrams of the exact next generation raced ahead of this reliable keyframe and
+        // still contain frame_id == 1 fresh within 400ms, drain the contiguous prefix right
+        // after the keyframe instead of forcing a redundant keyframe retry.
+        let mut ready = Vec::new();
+        if let Some((fg_gen, fg_codec, mut fg_map)) = entry.future_gen.take() {
+            if fg_codec == codec_state && fg_gen > entry.accepted_generation {
+                let fresh = fg_map
+                    .get(&1)
+                    .map(|(ts, _)| now.saturating_duration_since(*ts) <= Duration::from_millis(400))
+                    .unwrap_or(false);
+                if fresh {
+                    entry.accepted_generation = fg_gen;
+                    entry.keyframe_unlocked = false;
+                    entry.last_delivered_frame_id = 0;
+                    let mut next_id = 1u64;
+                    while let Some((_, bytes)) = fg_map.remove(&next_id) {
+                        entry.last_delivered_frame_id = next_id;
+                        ready.push(bytes);
+                        next_id = next_id.saturating_add(1);
+                    }
+                    entry.expected_frame_id = Some(next_id);
+                    // Preserve any remaining future frames in `reorder_buf`.
+                    entry.reorder_buf = fg_map;
+                }
+            }
+        }
+
+        (true, ready, true)
+    }
+
+    /// Marks an explicit frame loss (e.g. `MediaReassembler` expiration) for `display`.
+    /// Returns `true` when the caller should send a keyframe refresh request.
+    pub fn on_frame_loss(&mut self, display: i32) -> bool {
+        let entry = self.displays.entry(display).or_default();
+        if entry.codec_state.is_none() {
+            return false;
+        }
+        entry.awaiting_keyframe = true;
+        entry.keyframe_unlocked = false;
+        entry.expected_frame_id = None;
+        entry.reorder_buf.clear();
+        true
+    }
+
+    /// Expires stalled reorder buffers when a missing `frame_id` (e.g. 100% burst loss never
+    /// observed by `MediaReassembler`) fails to arrive within `reorder_timeout`.
+    /// Returns displays that transitioned to `awaiting_keyframe` and need a keyframe request.
+    pub fn poll_timeouts(&mut self, now: Instant) -> Vec<i32> {
+        let timeout = self.reorder_timeout;
+        let mut need_keyframe_displays = Vec::new();
+        for (&display, entry) in self.displays.iter_mut() {
+            let Some((_, (first_ts, _))) = entry.reorder_buf.iter().next() else {
+                continue;
+            };
+            if now.saturating_duration_since(*first_ts) > timeout {
+                entry.awaiting_keyframe = true;
+                entry.keyframe_unlocked = false;
+                entry.expected_frame_id = None;
+                entry.reorder_buf.clear();
+                need_keyframe_displays.push(display);
+            }
+        }
+        need_keyframe_displays
+    }
+
+    /// Processes a reassembled unreliable video datagram.
+    pub fn on_datagram_video_frame(
+        &mut self,
+        display: i32,
+        codec_state: S,
+        generation: i64,
+        frame_id: u64,
+        flags: u16,
+        frame_bytes: Vec<u8>,
+        now: Instant,
+    ) -> MediaOrderingDecision {
+        let mut decision = MediaOrderingDecision::default();
+        let entry = self.displays.entry(display).or_default();
+        if (flags & MEDIA_FLAG_GOP_GEN) != 0 {
+            entry.server_bumps_gen_on_keyframe = true;
+        }
+
+        // Reject frames from an older generation unconditionally.
+        if generation < entry.accepted_generation || generation < entry.min_unlocked_generation {
+            return decision;
+        }
+
+        // If the reliable keyframe for a newer generation hasn't arrived yet, NEVER decode
+        // future-GOP P-frames against the old GOP's reference buffer. Stage only a small fresh
+        // prefix (`frame_id <= max_reorder_frames`) so it can drain cleanly once the keyframe lands.
+        if entry.codec_state != Some(codec_state)
+            || (generation > entry.accepted_generation && !entry.keyframe_unlocked)
+        {
+            if frame_id >= 1 && frame_id <= self.max_reorder_frames as u64 {
+                let replace = match &entry.future_gen {
+                    Some((fg, fc, _)) => generation > *fg || *fc != codec_state,
+                    None => true,
+                };
+                if replace {
+                    entry.future_gen = Some((generation, codec_state, BTreeMap::new()));
+                }
+                if let Some((fg, _, map)) = entry.future_gen.as_mut() {
+                    if *fg == generation && map.len() < self.max_reorder_frames {
+                        map.entry(frame_id).or_insert((now, frame_bytes));
+                    }
+                }
+            }
+            return decision;
+        }
+
+        // If we are waiting for a clean keyframe after prior loss, drop all P-frames.
+        if entry.awaiting_keyframe {
+            return decision;
+        }
+
+        // Unlocking a fresh generation right after a reliable keyframe arrived.
+        if generation > entry.accepted_generation {
+            if entry.accepted_generation > 0 {
+                entry.server_bumps_gen_on_keyframe = true;
+            }
+            entry.accepted_generation = generation;
+            entry.min_unlocked_generation = generation;
+            entry.keyframe_unlocked = false;
+            entry.last_delivered_frame_id = 0;
+            entry.expected_frame_id = Some(1);
+            entry.reorder_buf.clear();
+            decision.drop_generation_below = Some(generation);
+        } else if entry.keyframe_unlocked {
+            // Same generation after reliable keyframe (legacy server that doesn't bump gen on
+            // keyframes). Keep `keyframe_unlocked` true if a newer generation arrives right after
+            // so a late old-GOP datagram can never lock out the bumped generation.
+            if frame_id <= entry.last_delivered_frame_id {
+                return decision;
+            }
+            entry.last_delivered_frame_id = frame_id;
+            entry.expected_frame_id = Some(frame_id.saturating_add(1));
+            decision.deliver.push(frame_bytes);
+            return decision;
+        }
+
+        let expected = entry
+            .expected_frame_id
+            .unwrap_or_else(|| entry.last_delivered_frame_id.saturating_add(1));
+
+        if frame_id < expected || frame_id <= entry.last_delivered_frame_id {
+            // Stale / duplicate / late out-of-order frame: NEVER overwrite a newer frame.
+            return decision;
+        }
+
+        if frame_id == expected {
+            entry.last_delivered_frame_id = frame_id;
+            decision.deliver.push(frame_bytes);
+            let mut next_id = frame_id.saturating_add(1);
+            while let Some((_, bytes)) = entry.reorder_buf.remove(&next_id) {
+                entry.last_delivered_frame_id = next_id;
+                decision.deliver.push(bytes);
+                next_id = next_id.saturating_add(1);
+            }
+            entry.expected_frame_id = Some(next_id);
+            return decision;
+        }
+
+        // `frame_id > expected`: buffer briefly in case `expected` is merely reordered or
+        // finishing FEC recovery; if the gap exceeds our window, freeze & request keyframe.
+        let gap = frame_id.saturating_sub(expected) as usize;
+        if gap > self.max_reorder_frames || entry.reorder_buf.len() >= self.max_reorder_frames {
+            entry.awaiting_keyframe = true;
+            entry.keyframe_unlocked = false;
+            entry.expected_frame_id = None;
+            entry.reorder_buf.clear();
+            decision.need_keyframe = true;
+            return decision;
+        }
+        entry.reorder_buf.entry(frame_id).or_insert((now, frame_bytes));
+
+        // Also check if the earliest buffered frame has already waited past `reorder_timeout`.
+        if let Some((_, (first_ts, _))) = entry.reorder_buf.iter().next() {
+            if now.saturating_duration_since(*first_ts) > self.reorder_timeout {
+                entry.awaiting_keyframe = true;
+                entry.keyframe_unlocked = false;
+                entry.expected_frame_id = None;
+                entry.reorder_buf.clear();
+                decision.need_keyframe = true;
+            }
+        }
+        decision
+    }
 }
 
 #[cfg(test)]
@@ -1750,5 +2090,113 @@ mod tests {
         assert!(forced_over_p2p.is_relay_forced());
         let forced_over_lan = TransportPolicy::from_peer_and_global("lan", "auto", "auto", true);
         assert_eq!(forced_over_lan.path, PathMode::ForceRelay);
+    }
+
+    #[test]
+    fn media_ordering_gate_reorders_blocks_stale_and_recovers_missing_pframes() {
+        let mut gate = MediaVideoOrderingGate::<(u8, i32, i32)>::default();
+        let vp9 = (1u8, 1440, 900);
+        let t0 = Instant::now();
+
+        // Datagram arriving before initial keyframe is held, never delivered early.
+        let early = gate.on_datagram_video_frame(0, vp9, 1, 1, MEDIA_FLAG_GOP_GEN, b"p1".to_vec(), t0);
+        assert!(early.deliver.is_empty());
+        assert!(!early.need_keyframe);
+
+        // Reliable keyframe unlocks gen=1 and drains staged contiguous p1.
+        let (accept_kf, drained, clear_stream) =
+            gate.on_reliable_video_frame(0, vp9, true, t0 + Duration::from_millis(20));
+        assert!(accept_kf);
+        assert!(clear_stream);
+        assert_eq!(drained, vec![b"p1".to_vec()]);
+
+        // Out-of-order p3 arrives before p2 -> buffered, NOT delivered before p2!
+        let d3 = gate.on_datagram_video_frame(
+            0,
+            vp9,
+            1,
+            3,
+            MEDIA_FLAG_GOP_GEN,
+            b"p3".to_vec(),
+            t0 + Duration::from_millis(30),
+        );
+        assert!(d3.deliver.is_empty());
+        assert!(!d3.need_keyframe);
+
+        // p2 arrives -> delivers [p2, p3] in strict monotonic order!
+        let d2 = gate.on_datagram_video_frame(
+            0,
+            vp9,
+            1,
+            2,
+            MEDIA_FLAG_GOP_GEN,
+            b"p2".to_vec(),
+            t0 + Duration::from_millis(40),
+        );
+        assert_eq!(d2.deliver, vec![b"p2".to_vec(), b"p3".to_vec()]);
+
+        // Late/duplicate old frame p1 MUST be dropped (never overwrites p3).
+        let stale = gate.on_datagram_video_frame(
+            0,
+            vp9,
+            1,
+            1,
+            MEDIA_FLAG_GOP_GEN,
+            b"stale-p1".to_vec(),
+            t0 + Duration::from_millis(50),
+        );
+        assert!(stale.deliver.is_empty());
+
+        // p4 is 100% lost; p5 arrives and waits past reorder timeout -> triggers keyframe & freezes.
+        let d5 = gate.on_datagram_video_frame(
+            0,
+            vp9,
+            1,
+            5,
+            MEDIA_FLAG_GOP_GEN,
+            b"p5".to_vec(),
+            t0 + Duration::from_millis(60),
+        );
+        assert!(d5.deliver.is_empty());
+        let timed_out = gate.poll_timeouts(t0 + Duration::from_millis(200));
+        assert_eq!(timed_out, vec![0]);
+
+        // Subsequent broken P-frames while awaiting keyframe MUST be dropped.
+        let d6 = gate.on_datagram_video_frame(
+            0,
+            vp9,
+            1,
+            6,
+            MEDIA_FLAG_GOP_GEN,
+            b"p6".to_vec(),
+            t0 + Duration::from_millis(210),
+        );
+        assert!(d6.deliver.is_empty());
+
+        // New reliable keyframe (gen 2) recovers cleanly; old gen 1 P-frames are rejected.
+        let (accept_kf2, _, _) =
+            gate.on_reliable_video_frame(0, vp9, true, t0 + Duration::from_millis(250));
+        assert!(accept_kf2);
+        let old_gen = gate.on_datagram_video_frame(
+            0,
+            vp9,
+            1,
+            7,
+            MEDIA_FLAG_GOP_GEN,
+            b"old-gen".to_vec(),
+            t0 + Duration::from_millis(260),
+        );
+        assert!(old_gen.deliver.is_empty());
+        let new_p1 = gate.on_datagram_video_frame(
+            0,
+            vp9,
+            2,
+            1,
+            MEDIA_FLAG_GOP_GEN,
+            b"g2-p1".to_vec(),
+            t0 + Duration::from_millis(270),
+        );
+        assert_eq!(new_p1.deliver, vec![b"g2-p1".to_vec()]);
+        assert_eq!(new_p1.drop_generation_below, Some(2));
     }
 }

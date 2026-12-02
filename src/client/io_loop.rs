@@ -376,9 +376,13 @@ impl<T: InvokeUiSession> Remote<T> {
                     media_datagrams = None;
                 }
                 let mut media_reassembler = crate::stream_transport::MediaReassembler::default();
-                let mut reliable_video_codec: HashMap<i32, (CodecFormat, i32, i32)> = HashMap::new();
-                let mut media_video_generation: HashMap<i32, i64> = HashMap::new();
-                let mut last_expired_frames = 0u64;
+                let mut media_video_gate: crate::stream_transport::MediaVideoOrderingGate<(
+                    CodecFormat,
+                    i32,
+                    i32,
+                )> = crate::stream_transport::MediaVideoOrderingGate::default();
+                let mut media_reorder_timer =
+                    crate::rustdesk_interval(time::interval(Duration::from_millis(40)));
                 let mut last_keyframe_req: Option<Instant> = None;
                 let mut media_transport_sampler = media_stats_handle.map(|stats| {
                     crate::stream_transport::TransportStatsSampler::new(
@@ -468,9 +472,7 @@ impl<T: InvokeUiSession> Remote<T> {
                                     family = outcome.family;
                                     media_datagrams = new_media;
                                     media_reassembler.clear();
-                                    reliable_video_codec.clear();
-                                    media_video_generation.clear();
-                                    last_expired_frames = 0;
+                                    media_video_gate.clear();
                                     self.last_test_delay_ms = None;
                                     self.test_delay_jitter_ms = 0.0;
                                     media_transport_sampler = new_stats.map(|stats| {
@@ -582,9 +584,7 @@ impl<T: InvokeUiSession> Remote<T> {
                                                 family = outcome.family;
                                                 media_datagrams = new_media;
                                                 media_reassembler.clear();
-                                                reliable_video_codec.clear();
-                                                media_video_generation.clear();
-                                                last_expired_frames = 0;
+                                                media_video_gate.clear();
                                                 self.last_test_delay_ms = None;
                                                 self.test_delay_jitter_ms = 0.0;
                                                 media_transport_sampler = new_stats.map(|stats| {
@@ -635,16 +635,34 @@ impl<T: InvokeUiSession> Remote<T> {
                                             received = true;
                                             self.handler.update_received(true);
                                         }
+                                        let mut follow_up_frames = Vec::new();
                                         if media_datagrams.is_some() {
-                                            note_reliable_video_frame(
-                                                &mut reliable_video_codec,
+                                            let (accept, drained) = note_reliable_video_frame(
+                                                &mut media_video_gate,
                                                 &mut media_reassembler,
                                                 bytes,
+                                                std::time::Instant::now(),
                                             );
+                                            if !accept {
+                                                continue;
+                                            }
+                                            follow_up_frames = drained;
                                         }
                                         self.data_count.fetch_add(bytes.len(), Ordering::Relaxed);
                                         if !self.handle_msg_from_peer(bytes, &mut peer).await {
-                                            break
+                                            break;
+                                        }
+                                        let mut closed = false;
+                                        for ready_frame in follow_up_frames {
+                                            self.data_count
+                                                .fetch_add(ready_frame.len(), Ordering::Relaxed);
+                                            if !self.handle_msg_from_peer(&ready_frame, &mut peer).await {
+                                                closed = true;
+                                                break;
+                                            }
+                                        }
+                                        if closed {
+                                            break;
                                         }
                                     }
                                 }
@@ -689,9 +707,7 @@ impl<T: InvokeUiSession> Remote<T> {
                                         family = outcome.family;
                                         media_datagrams = new_media;
                                         media_reassembler.clear();
-                                        reliable_video_codec.clear();
-                                        media_video_generation.clear();
-                                        last_expired_frames = 0;
+                                        media_video_gate.clear();
                                         self.last_test_delay_ms = None;
                                         self.test_delay_jitter_ms = 0.0;
                                         media_transport_sampler = new_stats.map(|stats| {
@@ -743,6 +759,39 @@ impl<T: InvokeUiSession> Remote<T> {
                                 break;
                             }
                         }
+                        _ = media_reorder_timer.tick(), if media_datagrams.is_some()
+                            && (media_reassembler.buffered_frames() > 0
+                                || media_video_gate.has_buffered_reorder()) =>
+                        {
+                            let now = std::time::Instant::now();
+                            let mut refresh_displays = Vec::new();
+                            for stream_id in media_reassembler.expire_now(now) {
+                                let d = stream_id as i32;
+                                if media_video_gate.on_frame_loss(d) && !refresh_displays.contains(&d) {
+                                    refresh_displays.push(d);
+                                }
+                            }
+                            for d in media_video_gate.poll_timeouts(now) {
+                                if !refresh_displays.contains(&d) {
+                                    refresh_displays.push(d);
+                                }
+                            }
+                            if !refresh_displays.is_empty() {
+                                let due = last_keyframe_req
+                                    .map(|t| t.elapsed() >= Duration::from_millis(350))
+                                    .unwrap_or(true);
+                                if due {
+                                    last_keyframe_req = Some(Instant::now());
+                                    for d in refresh_displays {
+                                        let mut misc = Misc::new();
+                                        misc.set_refresh_video_display(d);
+                                        let mut msg = Message::new();
+                                        msg.set_misc(misc);
+                                        allow_err!(peer.send(&msg).await);
+                                    }
+                                }
+                            }
+                        }
                         datagram = async {
                             match media_datagrams.as_mut() {
                                 Some(media) => media.recv().await,
@@ -757,44 +806,54 @@ impl<T: InvokeUiSession> Remote<T> {
                             if let Ok(packet) =
                                 crate::stream_transport::MediaPacket::decode(&datagram)
                             {
-                                let stream_id = packet.stream_id as i32;
-                                let assembled =
-                                    media_reassembler.push(packet, std::time::Instant::now());
-                                let expired = media_reassembler.stats().expired_frames;
-                                if expired > last_expired_frames {
-                                    last_expired_frames = expired;
+                                let now = std::time::Instant::now();
+                                let mut need_refresh_display: Option<i32> = None;
+                                for expired_stream in media_reassembler.expire_now(now) {
+                                    let d = expired_stream as i32;
+                                    if media_video_gate.on_frame_loss(d) {
+                                        need_refresh_display = Some(d);
+                                    }
+                                }
+                                let assembled = media_reassembler.push(packet, now);
+                                if let Some(frame) = assembled {
+                                    let decision = filter_media_datagram_frame(
+                                        &mut media_video_gate,
+                                        &mut media_reassembler,
+                                        frame,
+                                        now,
+                                    );
+                                    if decision.need_keyframe {
+                                        need_refresh_display = Some(decision.display);
+                                    }
+                                    let mut closed = false;
+                                    for ready_frame in decision.deliver {
+                                        last_recv_time = Instant::now();
+                                        if !received {
+                                            received = true;
+                                            self.handler.update_received(true);
+                                        }
+                                        self.data_count
+                                            .fetch_add(ready_frame.len(), Ordering::Relaxed);
+                                        if !self.handle_msg_from_peer(&ready_frame, &mut peer).await {
+                                            closed = true;
+                                            break;
+                                        }
+                                    }
+                                    if closed {
+                                        break;
+                                    }
+                                }
+                                if let Some(refresh_display) = need_refresh_display {
                                     let due = last_keyframe_req
-                                        .map(|t| t.elapsed() >= Duration::from_millis(500))
+                                        .map(|t| t.elapsed() >= Duration::from_millis(350))
                                         .unwrap_or(true);
                                     if due {
                                         last_keyframe_req = Some(Instant::now());
                                         let mut misc = Misc::new();
-                                        misc.set_refresh_video_display(stream_id);
+                                        misc.set_refresh_video_display(refresh_display);
                                         let mut msg = Message::new();
                                         msg.set_misc(misc);
                                         allow_err!(peer.send(&msg).await);
-                                    }
-                                }
-                                if let Some(frame) = assembled {
-                                    if !should_accept_media_datagram_frame(
-                                        &reliable_video_codec,
-                                        &mut media_video_generation,
-                                        &mut media_reassembler,
-                                        frame.stream_id,
-                                        frame.generation,
-                                        &frame.frame,
-                                    ) {
-                                        continue;
-                                    }
-                                    last_recv_time = Instant::now();
-                                    if !received {
-                                        received = true;
-                                        self.handler.update_received(true);
-                                    }
-                                    self.data_count
-                                        .fetch_add(frame.frame.len(), Ordering::Relaxed);
-                                    if !self.handle_msg_from_peer(&frame.frame, &mut peer).await {
-                                        break;
                                     }
                                 }
                             }
@@ -872,7 +931,7 @@ impl<T: InvokeUiSession> Remote<T> {
                                                 (mut new_stream, new_direct, _pk, new_kcp, new_type, mut new_family),
                                                 _,
                                             ) = tokio::time::timeout(
-                                                Duration::from_secs(12),
+                                                Duration::from_secs(15),
                                                 Client::start(
                                                     &peer_id,
                                                     &dial_key,
@@ -907,7 +966,7 @@ impl<T: InvokeUiSession> Remote<T> {
                                             adopt_msg.set_misc(adopt_misc);
                                             new_stream.send(&adopt_msg).await?;
 
-                                            let ack_deadline = Instant::now() + Duration::from_secs(5);
+                                            let ack_deadline = Instant::now() + Duration::from_secs(10);
                                             loop {
                                                 let remaining = ack_deadline
                                                     .saturating_duration_since(Instant::now());
@@ -1082,6 +1141,12 @@ impl<T: InvokeUiSession> Remote<T> {
                                 .map(|s| s.rtt_ms)
                                 .filter(|&v| v > 0)
                                 .or(fallback_rtt);
+                            if let Some(rtt) = effective_rtt.filter(|&v| v > 0) {
+                                media_reassembler.set_timeout(Duration::from_millis(
+                                    (rtt / 2 + 120).clamp(150, 400) as u64,
+                                ));
+                                media_video_gate.set_rtt_ms(rtt);
+                            }
                             let effective_jitter = transport_sample
                                 .and_then(|s| (s.rtt_ms > 0 || s.jitter_ms > 0).then_some(s.jitter_ms))
                                 .or(fallback_jitter);
@@ -4164,53 +4229,96 @@ mod tests {
     }
 }
 
-fn note_reliable_video_frame(
-    reliable_video_codec: &mut HashMap<i32, (CodecFormat, i32, i32)>,
-    media_reassembler: &mut crate::stream_transport::MediaReassembler,
-    bytes: &[u8],
-) {
-    if let Ok(msg) = Message::parse_from_bytes(bytes) {
-        if let Some(message::Union::VideoFrame(vf)) = &msg.union {
-            let state = (CodecFormat::from(vf), vf.encoded_width, vf.encoded_height);
-            let prev = reliable_video_codec.insert(vf.display, state);
-            if prev != Some(state) {
-                media_reassembler.clear_stream(vf.display.max(0) as u16);
-            }
-        }
+fn video_frame_has_keyframe(vf: &VideoFrame) -> bool {
+    match &vf.union {
+        Some(
+            video_frame::Union::Vp8s(frames)
+            | video_frame::Union::Vp9s(frames)
+            | video_frame::Union::Av1s(frames)
+            | video_frame::Union::H264s(frames)
+            | video_frame::Union::H265s(frames),
+        ) => frames.frames.iter().any(|frame| frame.key),
+        _ => false,
     }
 }
 
-fn should_accept_media_datagram_frame(
-    reliable_video_codec: &HashMap<i32, (CodecFormat, i32, i32)>,
-    media_video_generation: &mut HashMap<i32, i64>,
+fn note_reliable_video_frame(
+    media_video_gate: &mut crate::stream_transport::MediaVideoOrderingGate<(
+        CodecFormat,
+        i32,
+        i32,
+    )>,
     media_reassembler: &mut crate::stream_transport::MediaReassembler,
-    stream_id: u16,
-    generation: i64,
-    frame_bytes: &[u8],
-) -> bool {
-    if let Ok(msg) = Message::parse_from_bytes(frame_bytes) {
+    bytes: &[u8],
+    now: std::time::Instant,
+) -> (bool, Vec<Vec<u8>>) {
+    if let Ok(msg) = Message::parse_from_bytes(bytes) {
         if let Some(message::Union::VideoFrame(vf)) = &msg.union {
             let state = (CodecFormat::from(vf), vf.encoded_width, vf.encoded_height);
-            let expected = reliable_video_codec.get(&vf.display).copied();
-            let min_gen = media_video_generation.get(&vf.display).copied().unwrap_or(0);
-            if expected != Some(state) || generation < min_gen {
-                log::debug!(
-                    "drop out-of-order media datagram display={} state={:?} expected={:?} gen={} min_gen={}",
-                    vf.display,
-                    state,
-                    expected,
-                    generation,
-                    min_gen
-                );
-                return false;
+            let is_keyframe = video_frame_has_keyframe(vf);
+            let (accept, drained, clear_stream) =
+                media_video_gate.on_reliable_video_frame(vf.display, state, is_keyframe, now);
+            if clear_stream {
+                media_reassembler.clear_stream(vf.display.max(0) as u16);
             }
-            if generation > min_gen {
-                media_video_generation.insert(vf.display, generation);
-                media_reassembler.drop_generation_below(stream_id, generation);
-            }
+            return (accept, drained);
         }
     }
-    true
+    (true, Vec::new())
+}
+
+struct FilteredMediaDatagram {
+    display: i32,
+    deliver: Vec<Vec<u8>>,
+    need_keyframe: bool,
+}
+
+fn filter_media_datagram_frame(
+    media_video_gate: &mut crate::stream_transport::MediaVideoOrderingGate<(
+        CodecFormat,
+        i32,
+        i32,
+    )>,
+    media_reassembler: &mut crate::stream_transport::MediaReassembler,
+    frame: crate::stream_transport::ReassembledMedia,
+    now: std::time::Instant,
+) -> FilteredMediaDatagram {
+    if let Ok(msg) = Message::parse_from_bytes(&frame.frame) {
+        if let Some(message::Union::VideoFrame(vf)) = &msg.union {
+            let state = (CodecFormat::from(vf), vf.encoded_width, vf.encoded_height);
+            let decision = media_video_gate.on_datagram_video_frame(
+                vf.display,
+                state,
+                frame.generation,
+                frame.frame_id,
+                frame.flags,
+                frame.frame,
+                now,
+            );
+            if let Some(gen) = decision.drop_generation_below {
+                media_reassembler.drop_generation_below(frame.stream_id, gen);
+            }
+            if decision.deliver.is_empty() && !decision.need_keyframe {
+                log::debug!(
+                    "hold/drop out-of-order media datagram display={} state={:?} gen={} frame_id={}",
+                    vf.display,
+                    state,
+                    frame.generation,
+                    frame.frame_id,
+                );
+            }
+            return FilteredMediaDatagram {
+                display: vf.display,
+                deliver: decision.deliver,
+                need_keyframe: decision.need_keyframe,
+            };
+        }
+    }
+    FilteredMediaDatagram {
+        display: frame.stream_id as i32,
+        deliver: vec![frame.frame],
+        need_keyframe: false,
+    }
 }
 
 #[cfg(test)]
@@ -4237,92 +4345,104 @@ mod media_datagram_codec_tests {
         msg.write_to_bytes().unwrap()
     }
 
+    fn datagram(
+        stream_id: u16,
+        generation: i64,
+        frame_id: u64,
+        frame: Vec<u8>,
+    ) -> crate::stream_transport::ReassembledMedia {
+        crate::stream_transport::ReassembledMedia {
+            stream_id,
+            frame_id,
+            generation,
+            flags: crate::stream_transport::MEDIA_FLAG_GOP_GEN,
+            frame,
+        }
+    }
+
     #[test]
     fn drops_datagram_before_reliable_codec_and_stale_codec_after_switch() {
-        let mut reliable_codec = HashMap::new();
-        let mut generations = HashMap::new();
+        let mut gate = crate::stream_transport::MediaVideoOrderingGate::default();
         let mut reassembler = crate::stream_transport::MediaReassembler::default();
+        let now = std::time::Instant::now();
 
         let h264_p = encoded_video_msg(0, CodecFormat::H264, false);
         let h264_k = encoded_video_msg(0, CodecFormat::H264, true);
         let h265_p = encoded_video_msg(0, CodecFormat::H265, false);
         let h265_k = encoded_video_msg(0, CodecFormat::H265, true);
 
-        // Before any reliable keyframe arrives, datagram P-frames must be dropped.
-        assert!(!should_accept_media_datagram_frame(
-            &reliable_codec,
-            &mut generations,
+        // Before any reliable keyframe arrives, datagram P-frames must not be delivered early.
+        let r0 = filter_media_datagram_frame(
+            &mut gate,
             &mut reassembler,
-            0,
-            1,
-            &h264_p,
-        ));
+            datagram(0, 1, 2, h264_p.clone()),
+            now,
+        );
+        assert!(r0.deliver.is_empty());
 
-        // Reliable H264 keyframe arrives -> H264 datagrams at generation 1 are accepted.
-        note_reliable_video_frame(&mut reliable_codec, &mut reassembler, &h264_k);
-        assert!(should_accept_media_datagram_frame(
-            &reliable_codec,
-            &mut generations,
+        // Reliable H264 keyframe arrives -> H264 datagrams at generation 1 frame 1 are accepted.
+        let (accept, _) = note_reliable_video_frame(&mut gate, &mut reassembler, &h264_k, now);
+        assert!(accept);
+        let r1 = filter_media_datagram_frame(
+            &mut gate,
             &mut reassembler,
-            0,
-            1,
-            &h264_p,
-        ));
+            datagram(0, 1, 1, h264_p.clone()),
+            now,
+        );
+        assert_eq!(r1.deliver.len(), 1);
 
-        // New-codec H265 datagram overtakes H265 reliable keyframe -> must be dropped.
-        assert!(!should_accept_media_datagram_frame(
-            &reliable_codec,
-            &mut generations,
+        // New-codec H265 datagram overtakes H265 reliable keyframe -> must not be delivered.
+        let r2 = filter_media_datagram_frame(
+            &mut gate,
             &mut reassembler,
-            0,
-            2,
-            &h265_p,
-        ));
+            datagram(0, 2, 1, h265_p.clone()),
+            now,
+        );
+        assert!(r2.deliver.is_empty());
 
-        // Reliable H265 keyframe arrives -> stale H264 datagram is dropped, H265 gen 2 accepted.
-        note_reliable_video_frame(&mut reliable_codec, &mut reassembler, &h265_k);
-        assert!(!should_accept_media_datagram_frame(
-            &reliable_codec,
-            &mut generations,
+        // Reliable H265 keyframe arrives -> drains staged H265 gen-2 frame 1, rejects old H264 gen-1.
+        let (accept, drained) = note_reliable_video_frame(&mut gate, &mut reassembler, &h265_k, now);
+        assert!(accept);
+        assert_eq!(drained.len(), 1);
+        let r3 = filter_media_datagram_frame(
+            &mut gate,
             &mut reassembler,
-            0,
-            1,
-            &h264_p,
-        ));
-        assert!(should_accept_media_datagram_frame(
-            &reliable_codec,
-            &mut generations,
+            datagram(0, 1, 2, h264_p.clone()),
+            now,
+        );
+        assert!(r3.deliver.is_empty());
+        let r4 = filter_media_datagram_frame(
+            &mut gate,
             &mut reassembler,
-            0,
-            2,
-            &h265_p,
-        ));
+            datagram(0, 2, 2, h265_p.clone()),
+            now,
+        );
+        assert_eq!(r4.deliver.len(), 1);
 
         // Switching back to H264 (gen 3): stale gen-1 H264 datagram must still be rejected.
-        note_reliable_video_frame(&mut reliable_codec, &mut reassembler, &h264_k);
-        assert!(!should_accept_media_datagram_frame(
-            &reliable_codec,
-            &mut generations,
+        let (accept, _) = note_reliable_video_frame(&mut gate, &mut reassembler, &h264_k, now);
+        assert!(accept);
+        let r5 = filter_media_datagram_frame(
+            &mut gate,
             &mut reassembler,
-            0,
-            1,
-            &h264_p,
-        ));
-        assert!(should_accept_media_datagram_frame(
-            &reliable_codec,
-            &mut generations,
+            datagram(0, 1, 3, h264_p.clone()),
+            now,
+        );
+        assert!(r5.deliver.is_empty());
+        let r6 = filter_media_datagram_frame(
+            &mut gate,
             &mut reassembler,
-            0,
-            3,
-            &h264_p,
-        ));
+            datagram(0, 3, 1, h264_p.clone()),
+            now,
+        );
+        assert_eq!(r6.deliver.len(), 1);
     }
 
     #[test]
     fn drops_datagram_on_same_codec_resolution_change() {
-        let mut reliable_codec = HashMap::new();
-        let mut generations = HashMap::new();
+        let mut gate = crate::stream_transport::MediaVideoOrderingGate::default();
         let mut reassembler = crate::stream_transport::MediaReassembler::default();
+        let now = std::time::Instant::now();
 
         let make = |w: i32, h: i32, key: bool| {
             let mut frame = EncodedVideoFrame::new();
@@ -4345,44 +4465,58 @@ mod media_datagram_codec_tests {
         let k_1080p = make(1920, 1080, true);
         let p_1080p = make(1920, 1080, false);
 
-        note_reliable_video_frame(&mut reliable_codec, &mut reassembler, &k_1600p);
-        assert!(should_accept_media_datagram_frame(
-            &reliable_codec,
-            &mut generations,
-            &mut reassembler,
-            0,
-            1,
-            &p_1600p,
-        ));
+        let (accept, _) = note_reliable_video_frame(&mut gate, &mut reassembler, &k_1600p, now);
+        assert!(accept);
+        assert_eq!(
+            filter_media_datagram_frame(
+                &mut gate,
+                &mut reassembler,
+                datagram(0, 1, 1, p_1600p.clone()),
+                now,
+            )
+            .deliver
+            .len(),
+            1
+        );
 
-        // 1080p datagram overtakes 1080p reliable keyframe -> must be dropped.
-        assert!(!should_accept_media_datagram_frame(
-            &reliable_codec,
-            &mut generations,
-            &mut reassembler,
-            0,
-            2,
-            &p_1080p,
-        ));
+        // 1080p datagram overtakes 1080p reliable keyframe -> must not be delivered yet.
+        assert!(
+            filter_media_datagram_frame(
+                &mut gate,
+                &mut reassembler,
+                datagram(0, 2, 1, p_1080p.clone()),
+                now,
+            )
+            .deliver
+            .is_empty()
+        );
 
-        // 1080p reliable keyframe arrives -> old 1600p datagram dropped, 1080p accepted.
-        note_reliable_video_frame(&mut reliable_codec, &mut reassembler, &k_1080p);
-        assert!(!should_accept_media_datagram_frame(
-            &reliable_codec,
-            &mut generations,
-            &mut reassembler,
-            0,
-            1,
-            &p_1600p,
-        ));
-        assert!(should_accept_media_datagram_frame(
-            &reliable_codec,
-            &mut generations,
-            &mut reassembler,
-            0,
-            2,
-            &p_1080p,
-        ));
+        // 1080p reliable keyframe arrives -> drains staged 1080p gen-2 frame 1, rejects old 1600p.
+        let (accept, drained) =
+            note_reliable_video_frame(&mut gate, &mut reassembler, &k_1080p, now);
+        assert!(accept);
+        assert_eq!(drained.len(), 1);
+        assert!(
+            filter_media_datagram_frame(
+                &mut gate,
+                &mut reassembler,
+                datagram(0, 1, 2, p_1600p.clone()),
+                now,
+            )
+            .deliver
+            .is_empty()
+        );
+        assert_eq!(
+            filter_media_datagram_frame(
+                &mut gate,
+                &mut reassembler,
+                datagram(0, 2, 2, p_1080p.clone()),
+                now,
+            )
+            .deliver
+            .len(),
+            1
+        );
     }
 }
 

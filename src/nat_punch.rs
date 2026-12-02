@@ -913,21 +913,22 @@ impl WebRtcFullPuncher {
         let captured_epoch = epoch.load(Ordering::SeqCst);
 
         tokio::spawn(async move {
-            // Brief grace so clean Cone↔Cone / LAN pairs connect with zero injected candidates.
+            // Brief grace so clean Cone↔Cone / LAN / high-RTT transoceanic pairs connect on real
+            // srflx candidates before synthetic GameViewer candidates are injected.
             let initial_grace = if local_sockets >= 60 {
-                // Multi-socket birthday receiver (150 local sockets): let our 150 local sockets
+                // Multi-socket birthday receiver (150 local sockets): let our local sockets
                 // immediately probe the peer's live srflx port without bloating the checklist.
-                Duration::from_millis(600)
+                Duration::from_millis(800)
             } else {
                 match combo {
                     PunchCombo::ConeToLinear { .. }
                     | PunchCombo::ConeToRandom
                     | PunchCombo::BothLinear { .. }
-                    | PunchCombo::BothRandom => Duration::from_millis(60),
+                    | PunchCombo::BothRandom => Duration::from_millis(100),
                     PunchCombo::LinearToCone => Duration::from_millis(800),
-                    PunchCombo::UnverifiedAdm { .. } => Duration::from_millis(200),
-                    PunchCombo::ConeToCone => Duration::from_millis(250),
-                    _ => Duration::from_millis(120),
+                    PunchCombo::UnverifiedAdm { .. } => Duration::from_millis(600),
+                    PunchCombo::ConeToCone => Duration::from_millis(600),
+                    _ => Duration::from_millis(200),
                 }
             };
             tokio::time::sleep(initial_grace).await;
@@ -937,10 +938,12 @@ impl WebRtcFullPuncher {
             }
 
             // Always anchor on the LIVE `srflx.port` (never a stale 60s-old cached `last_port`!).
-            // Enforce asymmetric `L × R` checklist safety:
-            // - When `local_sockets >= 60` (150-socket birthday receiver), inject at most a tiny
-            //   neighbor margin (0..8 ports) so the peer's 500-port sprayer collides cleanly.
-            // - When `local_sockets <= 4` (sprayer), unleash full GameViewer 50 linear -> 500 random.
+            // Unlike native UDP (`punch_udp_gameviewer`, which paces a single 150×500 sweep),
+            // `webrtc-ice` re-pings every `L × R` checklist entry on each `check_interval` tick.
+            // Cap WebRTC random spray to `WEBRTC_ICE_RANDOM_PORTS` (250) with a 1500ms escalation
+            // grace so real srflx + linear checks succeed cleanly without tripping router UDP flood
+            // protection, while still giving `150 × 250` (~44%/round) birthday collision.
+            const WEBRTC_ICE_RANDOM_PORTS: usize = GV_SYM_TO_RANDOM_PORTS;
             let (stage1_ports, escalate_delay_ms, escalate_random_count, stage1_per_tick): (
                 Vec<u16>,
                 u64,
@@ -959,8 +962,8 @@ impl WebRtcFullPuncher {
                 match combo {
                     PunchCombo::ConeToCone => (
                         predict_linear_ports(srflx.port, 1, GV_CONE_TO_LINEAR_COUNT),
-                        1200,
-                        GV_CONE_TO_RANDOM_PORTS,
+                        1500,
+                        WEBRTC_ICE_RANDOM_PORTS,
                         6,
                     ),
                     PunchCombo::UnverifiedAdm { remote_stride } => {
@@ -971,32 +974,32 @@ impl WebRtcFullPuncher {
                                     remote_stride,
                                     GV_CONE_TO_LINEAR_COUNT,
                                 ),
-                                800,
-                                GV_CONE_TO_RANDOM_PORTS,
+                                1500,
+                                WEBRTC_ICE_RANDOM_PORTS,
                                 8,
                             )
                         } else {
-                            // Peer's port allocation looked random: 24 quick neighbor probes then
-                            // immediately spray full GameViewer 500 random ports!
+                            // Give real srflx + 24 neighbor probes 1.5s (covers transoceanic RTT)
+                            // before escalating to 250 random birthday ports.
                             (
                                 predict_linear_ports(srflx.port, 1, 24),
-                                250,
-                                GV_CONE_TO_RANDOM_PORTS,
+                                1500,
+                                WEBRTC_ICE_RANDOM_PORTS,
                                 8,
                             )
                         }
                     }
                     PunchCombo::ConeToLinear { remote_stride } => (
                         predict_linear_ports(srflx.port, remote_stride, GV_CONE_TO_LINEAR_COUNT),
-                        1200,
-                        GV_CONE_TO_RANDOM_PORTS,
+                        1500,
+                        WEBRTC_ICE_RANDOM_PORTS,
                         8,
                     ),
                     PunchCombo::BothLinear { remote_stride } => (
                         predict_both_linear_ports(srflx.port, GV_BOTH_LINEAR_SOCKETS, remote_stride),
                         1500,
                         if local_sockets <= 4 {
-                            GV_SYM_TO_RANDOM_PORTS
+                            WEBRTC_ICE_RANDOM_PORTS
                         } else {
                             0
                         },
@@ -1008,13 +1011,13 @@ impl WebRtcFullPuncher {
                     }
                     PunchCombo::RandomToCone => (predict_linear_ports(srflx.port, 1, 8), 0, 0, 4),
                     PunchCombo::ConeToRandom | PunchCombo::BothRandom => (
-                        sample_unique_random_ports(GV_CONE_TO_RANDOM_PORTS, srflx.port),
+                        sample_unique_random_ports(WEBRTC_ICE_RANDOM_PORTS, srflx.port),
                         0,
                         0,
                         10,
                     ),
                     PunchCombo::LinearToRandom => (
-                        sample_unique_random_ports(GV_SYM_TO_RANDOM_PORTS, srflx.port),
+                        sample_unique_random_ports(WEBRTC_ICE_RANDOM_PORTS, srflx.port),
                         0,
                         0,
                         8,
@@ -1023,7 +1026,7 @@ impl WebRtcFullPuncher {
                         let mut ports = predict_linear_ports(srflx.port, remote_stride, 30);
                         ports.extend(sample_unique_random_ports(
                             if local_sockets <= 4 {
-                                GV_CONE_TO_RANDOM_PORTS
+                                WEBRTC_ICE_RANDOM_PORTS
                             } else {
                                 20
                             },

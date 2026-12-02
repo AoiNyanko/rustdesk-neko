@@ -993,7 +993,7 @@ impl RendezvousMediator {
         } else {
             crate::nat_punch::plan_webrtc_local_stun_sockets(false, local_nat, Some(remote_nat))
         };
-        let ipv4_only = local_stun_sockets >= 16 && crate::get_ipv6_socket().await.is_none();
+        let ipv4_only = crate::get_ipv6_socket().await.is_none();
         let mut stream = WebRTCStream::new_with_options(
             &ph.webrtc_sdp_offer,
             relay_only_ice,
@@ -1230,11 +1230,15 @@ impl RendezvousMediator {
         };
         // Whether the v4 legs relay is known here, and decides whether a v4 place is taken at
         // all: the relay branch below runs the whole session, and a place held across it would
-        // let ordinary relay traffic use the pool up. The v6 punch is not relayed with them - a
-        // symmetric NAT on v4 says nothing about v6 - and its place is taken after the v4 one,
-        // or it could be the last and leave the punch the peer counts on with none.
-        let relay_v4 = ph.nat_type.enum_value() == Ok(NatType::SYMMETRIC)
-            || Config::get_nat_type() == NatType::SYMMETRIC as i32
+        // let ordinary relay traffic use the pool up.
+        // Symmetric NAT still relays legacy TCP-only punches (`ph.udp_port <= 0`), but when the
+        // controller provides a UDP punch port (`ph.udp_port > 0` for QUIC/KCP direct), we let
+        // `punch_udp_hole` run our GameViewer multi-port UDP puncher (`150 × 500`) instead of
+        // aborting straight to relay. If UDP punching fails, the controller falls back to relay.
+        let symmetric_blocks_legacy_tcp = (ph.nat_type.enum_value() == Ok(NatType::SYMMETRIC)
+            || Config::get_nat_type() == NatType::SYMMETRIC as i32)
+            && ph.udp_port <= 0;
+        let relay_v4 = symmetric_blocks_legacy_tcp
             || relay
             || (config::is_disable_tcp_listen() && ph.udp_port <= 0);
         let punch_udp = !relay_v4 && ph.udp_port > 0;
@@ -1296,8 +1300,32 @@ impl RendezvousMediator {
             ..Default::default()
         };
         if ph.udp_port > 0 {
+            let remote_nat_hint = if ph.nat_type.enum_value() == Ok(NatType::SYMMETRIC) {
+                hbb_common::webrtc::WebRtcNatProfile {
+                    kind: hbb_common::webrtc::WebRtcNatKind::UnverifiedCone,
+                    stride: 1,
+                    last_port: 0,
+                }
+            } else {
+                hbb_common::webrtc::WebRtcNatProfile::default()
+            };
+            if crate::nat_punch::cached_local_nat_profile().kind
+                == hbb_common::webrtc::WebRtcNatKind::Unknown
+            {
+                let extra_relays: Vec<String> = if msg_punch.relay_server.is_empty() {
+                    Vec::new()
+                } else {
+                    vec![msg_punch.relay_server.clone()]
+                };
+                let _ = crate::nat_punch::ensure_self_hosted_stun_and_nat(
+                    &self.host,
+                    &extra_relays,
+                    250,
+                )
+                .await;
+            }
             peer_addr.set_port(ph.udp_port as u16);
-            self.punch_udp_hole(peer_addr, server, msg_punch, meta, slot_udp)
+            self.punch_udp_hole(peer_addr, server, msg_punch, meta, slot_udp, remote_nat_hint)
                 .await?;
             return Ok(());
         }
@@ -1355,6 +1383,7 @@ impl RendezvousMediator {
         msg_punch: PunchHoleSent,
         meta: ConnectionMeta,
         slot: Option<PunchSlot>,
+        remote_nat: hbb_common::webrtc::WebRtcNatProfile,
     ) -> ResultType<()> {
         let mut msg_out = Message::new();
         msg_out.set_punch_hole_sent(msg_punch);
@@ -1389,6 +1418,7 @@ impl RendezvousMediator {
             server,
             meta,
             slot,
+            remote_nat,
         )
         .await?;
         Ok(())
@@ -1618,7 +1648,8 @@ async fn start_ipv6(
                     peer_addr_v4,
                     server,
                     meta,
-                    slot
+                    slot,
+                    hbb_common::webrtc::WebRtcNatProfile::default(),
                 )
                 .await
             );
@@ -1635,6 +1666,7 @@ async fn udp_nat_listen(
     server: ServerPtr,
     meta: ConnectionMeta,
     slot: PunchSlot,
+    remote_nat: hbb_common::webrtc::WebRtcNatProfile,
 ) -> ResultType<()> {
     let tm = Instant::now();
     let socket_cloned = socket.clone();
@@ -1645,7 +1677,7 @@ async fn udp_nat_listen(
             peer_addr,
             true,
             peer_addr.is_ipv4(),
-            hbb_common::webrtc::WebRtcNatProfile::default(),
+            remote_nat,
         )
         .await?;
         // Direct QUIC shares the punched socket with KCP: a new controller sends a hello after
@@ -1990,6 +2022,7 @@ mod tests {
                 msg_punch,
                 connection_meta(None, None),
                 None,
+                hbb_common::webrtc::WebRtcNatProfile::default(),
             )
             .await
             .expect("declined is not an error, and not a listen");

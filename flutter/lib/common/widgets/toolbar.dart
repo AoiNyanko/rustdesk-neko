@@ -980,29 +980,28 @@ class HotSwitchTransportAction {
 List<HotSwitchTransportAction> toolbarHotSwitchActions() {
   return [
     HotSwitchTransportAction(
-        translate('Hot Switch: Try P2P Punch (QUIC / KCP)'), 'p2p|auto|auto'),
+        translate('Try P2P Punch (QUIC / KCP)'), 'p2p|auto|auto'),
     HotSwitchTransportAction(
-        translate('Hot Switch: P2P IPv4 (QUIC / KCP)'), 'p2p|ipv4|auto'),
+        translate('P2P IPv4 (QUIC / KCP)'), 'p2p|ipv4|auto'),
     HotSwitchTransportAction(
-        translate('Hot Switch: P2P IPv6 (QUIC / KCP)'), 'p2p|ipv6|auto'),
+        translate('P2P IPv6 (QUIC / KCP)'), 'p2p|ipv6|auto'),
     HotSwitchTransportAction(
-        translate('Hot Switch: LAN Direct Only'), 'lan|auto|auto'),
+        translate('LAN Direct Only'), 'lan|auto|auto'),
     HotSwitchTransportAction(
-        translate('Hot Switch: QUIC (Direct / Relay)'), 'auto|auto|quic'),
+        translate('QUIC (Direct / Relay)'), 'auto|auto|quic'),
     HotSwitchTransportAction(
-        translate('Hot Switch: QUIC Relay'), 'relay|auto|quic-relay'),
+        translate('QUIC Relay'), 'relay|auto|quic-relay'),
     HotSwitchTransportAction(
-        translate('Hot Switch: KCP UDP (Direct / Relay)'), 'auto|auto|kcp'),
+        translate('KCP UDP (Direct / Relay)'), 'auto|auto|kcp'),
     HotSwitchTransportAction(
-        translate('Hot Switch: KCP Relay'), 'relay|auto|kcp-relay'),
+        translate('KCP Relay'), 'relay|auto|kcp-relay'),
+    HotSwitchTransportAction(translate('WebRTC'), 'auto|auto|webrtc'),
     HotSwitchTransportAction(
-        translate('Hot Switch: WebRTC'), 'auto|auto|webrtc'),
+        translate('Force Relay (TCP)'), 'force-relay|auto|tcp'),
     HotSwitchTransportAction(
-        translate('Hot Switch: Force Relay (TCP)'), 'force-relay|auto|tcp'),
+        translate('WebSocket (WS)'), 'force-relay|auto|ws'),
     HotSwitchTransportAction(
-        translate('Hot Switch: WebSocket (WS)'), 'force-relay|auto|ws'),
-    HotSwitchTransportAction(
-        translate('Hot Switch: Traditional TCP'), 'auto|auto|tcp'),
+        translate('Traditional TCP'), 'auto|auto|tcp'),
   ];
 }
 

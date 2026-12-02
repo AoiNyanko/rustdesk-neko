@@ -565,7 +565,7 @@ impl Client {
             } else {
                 crate::nat_punch::plan_webrtc_local_stun_sockets(true, local_nat, None)
             };
-            let ipv4_only = !policy.allow_ipv6() || (ipv6.is_none() && webrtc_local_sockets >= 16);
+            let ipv4_only = !policy.allow_ipv6() || (policy.allow_udp_direct() && ipv6.is_none());
             // ICE policy follows relay-by-POLICY, not force_relay: under WebSocket the
             // latter is set for the classic paths, but ICE opens its own sockets and may
             // still go direct - that is the only P2P path ws deployments have.
@@ -1245,8 +1245,15 @@ impl Client {
                                 if s.connect(addr).await.is_ok() {
                                     connect_futures.push(
                                         async move {
-                                            let (conn, kcp, typ, family) =
-                                                udp_nat_connect(s, None, CONNECT_TIMEOUT, IpFamily::V6, v6_policy).await?;
+                                            let (conn, kcp, typ, family) = udp_nat_connect(
+                                                s,
+                                                None,
+                                                CONNECT_TIMEOUT,
+                                                IpFamily::V6,
+                                                v6_policy,
+                                                hbb_common::webrtc::WebRtcNatProfile::default(),
+                                            )
+                                            .await?;
                                             Ok((conn, kcp, typ, true, family))
                                         }
                                         .boxed(),
@@ -1688,8 +1695,12 @@ impl Client {
         const MIN: u64 = 1000;
         const UDP_PUNCH_MIN: u64 = 2000;
         let has_udp_punch = udp_socket_nat.is_some() || udp_socket_v6.is_some();
-        if is_local || peer_nat_type == NatType::SYMMETRIC {
+        if is_local {
             connect_timeout = MIN;
+        } else if peer_nat_type == NatType::SYMMETRIC {
+            // GameViewer multiport UDP punching (50 linear + 500 random + QUIC/KCP handshake)
+            // needs ~3.5s on symmetric NATs instead of the legacy 1s TCP-only cap.
+            connect_timeout = if has_udp_punch { 3500 } else { MIN };
         } else {
             if relay_server.is_empty() {
                 connect_timeout = CONNECT_TIMEOUT;
@@ -1740,6 +1751,15 @@ impl Client {
         }
         if let Some(udp_socket_nat) = udp_socket_nat.filter(|_| peer_lan_ok && policy.allow_ipv4()) {
             candidates.push(TransportCandidate::for_route(TransportKind::KcpDirect, IpFamily::V4, true));
+            let remote_nat_hint = if peer_nat_type == NatType::SYMMETRIC {
+                hbb_common::webrtc::WebRtcNatProfile {
+                    kind: hbb_common::webrtc::WebRtcNatKind::UnverifiedCone,
+                    stride: 1,
+                    last_port: 0,
+                }
+            } else {
+                hbb_common::webrtc::WebRtcNatProfile::default()
+            };
             // Happy Eyeballs: give IPv6 a head start when both families are present, so a
             // faster IPv4 mapping does not preempt a viable IPv6 path.
             let head_start = if udp_socket_v6.is_some() {
@@ -1752,9 +1772,15 @@ impl Client {
                     if !head_start.is_zero() {
                         tokio::time::sleep(head_start).await;
                     }
-                    let (conn, kcp, typ, family) =
-                        udp_nat_connect(udp_socket_nat, Some(peer), connect_timeout, IpFamily::V4, policy)
-                            .await?;
+                    let (conn, kcp, typ, family) = udp_nat_connect(
+                        udp_socket_nat,
+                        Some(peer),
+                        connect_timeout,
+                        IpFamily::V4,
+                        policy,
+                        remote_nat_hint,
+                    )
+                    .await?;
                     Ok((conn, kcp, typ, true, family))
                 }
                 .boxed(),
@@ -1764,8 +1790,15 @@ impl Client {
             candidates.push(TransportCandidate::for_route(TransportKind::KcpDirect, IpFamily::V6, true));
             direct_futures.push(
                 async move {
-                    let (conn, kcp, typ, family) =
-                        udp_nat_connect(udp_socket_v6, None, connect_timeout, IpFamily::V6, policy).await?;
+                    let (conn, kcp, typ, family) = udp_nat_connect(
+                        udp_socket_v6,
+                        None,
+                        connect_timeout,
+                        IpFamily::V6,
+                        policy,
+                        hbb_common::webrtc::WebRtcNatProfile::default(),
+                    )
+                    .await?;
                     Ok((conn, kcp, typ, true, family))
                 }
                 .boxed(),
@@ -6274,6 +6307,7 @@ async fn udp_nat_connect(
     ms_timeout: u64,
     family: IpFamily,
     policy: crate::stream_transport::TransportPolicy,
+    remote_nat: hbb_common::webrtc::WebRtcNatProfile,
 ) -> ResultType<(Stream, Option<KcpStream>, TransportKind, IpFamily)> {
     if let Some(peer_addr) = peer_addr {
         let (winning_socket, _, _) = crate::punch_udp_gameviewer(
@@ -6281,7 +6315,7 @@ async fn udp_nat_connect(
             peer_addr,
             false,
             family == IpFamily::V4,
-            hbb_common::webrtc::WebRtcNatProfile::default(),
+            remote_nat,
         )
         .await
         .map_err(|err| {

@@ -453,7 +453,8 @@ pub struct Connection {
     media_fec_budget: crate::stream_fec::BitrateBudget,
     media_video_pacer: crate::stream_fec::VideoPacer,
     media_clock_origin: Instant,
-    media_frame_id: u64,
+    media_display_frame_id: HashMap<i32, u64>,
+    last_datagram_keyframe_req: Option<Instant>,
     media_codec: HashMap<i32, (scrap::CodecFormat, i32, i32)>,
     media_codec_generation: HashMap<i32, i64>,
     media_transport_sampler: Option<crate::stream_transport::TransportStatsSampler>,
@@ -490,6 +491,12 @@ pub struct Connection {
     terminal_generic_service: Option<Box<GenericService>>,
 }
 
+enum DatagramSendOutcome {
+    Sent,
+    UseReliableStream,
+    DroppedNeedKeyframe(i32),
+}
+
 struct MigratedTransport {
     stream: Stream,
     media_datagrams: Option<hbb_common::media_datagram::MediaDatagramChannel>,
@@ -508,9 +515,12 @@ struct PendingTransportMigration {
 lazy_static::lazy_static! {
     static ref PENDING_TRANSPORT_MIGRATIONS: std::sync::Mutex<HashMap<String, PendingTransportMigration>> =
         std::sync::Mutex::new(HashMap::new());
+    static ref PENDING_TRANSPORT_MIGRATION_NOTIFY: tokio::sync::Notify =
+        tokio::sync::Notify::new();
 }
 
 const TRANSPORT_MIGRATION_TTL: Duration = Duration::from_secs(20);
+const TRANSPORT_MIGRATION_ADOPT_WAIT: Duration = Duration::from_secs(3);
 
 fn register_pending_transport_migration(
     conn_id: i32,
@@ -536,6 +546,8 @@ fn register_pending_transport_migration(
                 sender: tx,
             },
         );
+        drop(map);
+        PENDING_TRANSPORT_MIGRATION_NOTIFY.notify_waiters();
         return Some(rx);
     }
     None
@@ -553,6 +565,27 @@ fn take_pending_transport_migration(
         return None;
     }
     Some(entry.sender)
+}
+
+/// Waits briefly for a matching `PREPARE` registration when `ADOPT` on a fast new transport
+/// (e.g. TCP Relay) races ahead of `PREPARE` on a congested high-latency old transport (e.g. QUIC).
+async fn take_pending_transport_migration_wait(
+    token: &str,
+    epoch: u32,
+    wait: Duration,
+) -> Option<oneshot::Sender<MigratedTransport>> {
+    let deadline = tokio::time::Instant::now() + wait;
+    loop {
+        let notified = PENDING_TRANSPORT_MIGRATION_NOTIFY.notified();
+        if let Some(sender) = take_pending_transport_migration(token, epoch) {
+            return Some(sender);
+        }
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            return None;
+        }
+        let _ = tokio::time::timeout(remaining.min(Duration::from_millis(250)), notified).await;
+    }
 }
 
 fn clear_pending_transport_migrations_for(conn_id: i32) {
@@ -767,7 +800,8 @@ impl Connection {
             media_fec_budget: crate::stream_fec::BitrateBudget::new(10_000, 128, 200, 0),
             media_video_pacer: crate::stream_fec::VideoPacer::default(),
             media_clock_origin: Instant::now(),
-            media_frame_id: 0,
+            media_display_frame_id: HashMap::new(),
+            last_datagram_keyframe_req: None,
             media_codec: HashMap::new(),
             media_codec_generation: HashMap::new(),
             media_transport_sampler,
@@ -873,42 +907,7 @@ impl Connection {
                 } => {
                     conn.migration_rx = None;
                     if let Ok(migrated) = migrated {
-                        let new_epoch = migrated.epoch;
-                        let new_media = migrated.media_datagrams;
-                        let new_sampler = new_media.as_ref().map(|media| {
-                            crate::stream_transport::TransportStatsSampler::new(
-                                media.stats_handle(),
-                                new_epoch,
-                            )
-                        });
-                        // Keep the old transport alive briefly after adopting the new one so a
-                        // fast old-path FIN / QUIC CONNECTION_CLOSE never races ahead of our ACK
-                        // on a slower new path and falsely trips the controller's error handler.
-                        let old_stream = std::mem::replace(&mut conn.stream, migrated.stream);
-                        let old_media = std::mem::replace(&mut conn.media_datagrams, new_media);
-                        let old_keepalive = conn._migrated_keepalive.replace(migrated._keepalive);
-                        tokio::spawn(async move {
-                            tokio::time::sleep(Duration::from_secs(3)).await;
-                            drop(old_media);
-                            drop(old_stream);
-                            drop(old_keepalive);
-                        });
-                        conn.media_transport_sampler = new_sampler;
-                        conn.media_datagram_enabled = conn.media_datagram_enabled && conn.media_datagrams.is_some();
-                        conn.media_codec.clear();
-                        conn.media_codec_generation.clear();
-                        last_recv_time = Instant::now();
-                        let mut ack = TransportMigration::new();
-                        ack.action = transport_migration::Action::ACK.into();
-                        ack.token = migrated.token;
-                        ack.transport_epoch = new_epoch;
-                        let mut ack_misc = Misc::new();
-                        ack_misc.set_transport_migration(ack);
-                        let mut ack_msg = Message::new();
-                        ack_msg.set_misc(ack_misc);
-                        allow_err!(conn.stream.send(&ack_msg).await);
-                        conn.refresh_video_display(None);
-                        log::info!("#{} hot-switched live transport to epoch {}", id, new_epoch);
+                        conn.adopt_migrated_transport(migrated, id, &mut last_recv_time).await;
                     }
                 },
                 // biased; // video has higher priority // causing test_delay_timer failed while transferring big file
@@ -1228,7 +1227,13 @@ impl Connection {
                                         if let Some(message::Union::Misc(misc)) = &msg_in.union {
                                             if let Some(misc::Union::TransportMigration(tm)) = &misc.union {
                                                 if tm.action == transport_migration::Action::ADOPT.into() {
-                                                    if let Some(sender) = take_pending_transport_migration(&tm.token, tm.transport_epoch) {
+                                                    if let Some(sender) = take_pending_transport_migration_wait(
+                                                        &tm.token,
+                                                        tm.transport_epoch,
+                                                        TRANSPORT_MIGRATION_ADOPT_WAIT,
+                                                    )
+                                                    .await
+                                                    {
                                                         adopted_migration = Some((sender, tm.token.clone(), tm.transport_epoch));
                                                         break;
                                                     } else {
@@ -1298,10 +1303,26 @@ impl Connection {
                         }
                     }
                     let frame_waiting = !rx_video.is_empty();
-                    if !conn.send_video_datagram(&value, frame_waiting).await {
-                        if let Err(err) = conn.stream.send(&value as &Message).await {
-                            conn.on_close(&err.to_string(), false).await;
-                            break;
+                    match conn.send_video_datagram(&value, frame_waiting).await {
+                        DatagramSendOutcome::Sent => {}
+                        DatagramSendOutcome::DroppedNeedKeyframe(display) => {
+                            let due = conn
+                                .last_datagram_keyframe_req
+                                .map(|t| t.elapsed() >= Duration::from_millis(350))
+                                .unwrap_or(true);
+                            if due {
+                                conn.last_datagram_keyframe_req = Some(Instant::now());
+                                conn.refresh_video_display(Some(display.max(0) as usize));
+                            }
+                        }
+                        DatagramSendOutcome::UseReliableStream => {
+                            if let Err(err) = conn
+                                .send_or_adopt_migration(&value as &Message, id, &mut last_recv_time)
+                                .await
+                            {
+                                conn.on_close(&err.to_string(), false).await;
+                                break;
+                            }
                         }
                     }
                 },
@@ -1376,7 +1397,10 @@ impl Connection {
                     }
 
                     let msg: &Message = &msg;
-                    if let Err(err) = conn.stream.send(msg).await {
+                    if let Err(err) = conn
+                        .send_or_adopt_migration(msg, id, &mut last_recv_time)
+                        .await
+                    {
                         conn.on_close(&err.to_string(), false).await;
                         break;
                     }
@@ -1692,55 +1716,148 @@ impl Connection {
         Ok(())
     }
 
-    /// Tracks per-display codec and encoded-resolution transitions so every switch
-    /// increments the media datagram generation and forces the transition frame onto
-    /// the reliable stream.
+    async fn adopt_migrated_transport(
+        &mut self,
+        migrated: MigratedTransport,
+        id: i32,
+        last_recv_time: &mut Instant,
+    ) {
+        let new_epoch = migrated.epoch;
+        let new_media = migrated.media_datagrams;
+        let new_sampler = new_media.as_ref().map(|media| {
+            crate::stream_transport::TransportStatsSampler::new(media.stats_handle(), new_epoch)
+        });
+        // Keep the old transport alive briefly after adopting the new one so a fast old-path
+        // FIN / QUIC CONNECTION_CLOSE never races ahead of our ACK on a slower new path.
+        let old_stream = std::mem::replace(&mut self.stream, migrated.stream);
+        let old_media = std::mem::replace(&mut self.media_datagrams, new_media);
+        let old_keepalive = self._migrated_keepalive.replace(migrated._keepalive);
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_secs(3)).await;
+            drop(old_media);
+            drop(old_stream);
+            drop(old_keepalive);
+        });
+        self.media_transport_sampler = new_sampler;
+        self.media_datagram_enabled = self.media_datagram_enabled && self.media_datagrams.is_some();
+        self.media_codec.clear();
+        self.media_codec_generation.clear();
+        self.media_display_frame_id.clear();
+        *last_recv_time = Instant::now();
+        let mut ack = TransportMigration::new();
+        ack.action = transport_migration::Action::ACK.into();
+        ack.token = migrated.token;
+        ack.transport_epoch = new_epoch;
+        let mut ack_misc = Misc::new();
+        ack_misc.set_transport_migration(ack);
+        let mut ack_msg = Message::new();
+        ack_msg.set_misc(ack_misc);
+        allow_err!(self.stream.send(&ack_msg).await);
+        self.refresh_video_display(None);
+        log::info!("#{} hot-switched live transport to epoch {}", id, new_epoch);
+    }
+
+    /// Sends `msg` on the current stream while allowing an incoming make-before-break migration
+    /// to preempt a congested/stalled old stream immediately (avoiding `hot-switch ACK timed out`
+    /// when switching away from a degraded high-latency QUIC relay).
+    async fn send_or_adopt_migration(
+        &mut self,
+        msg: &Message,
+        id: i32,
+        last_recv_time: &mut Instant,
+    ) -> ResultType<()> {
+        if self.migration_rx.is_none() {
+            return self.stream.send(msg).await;
+        }
+        let migrated = {
+            let stream = &mut self.stream;
+            let migration_rx = &mut self.migration_rx;
+            tokio::select! {
+                biased;
+                res = async {
+                    match migration_rx.as_mut() {
+                        Some(rx) => rx.await,
+                        None => std::future::pending().await,
+                    }
+                } => {
+                    *migration_rx = None;
+                    res.ok()
+                }
+                send_res = stream.send(msg) => {
+                    return send_res;
+                }
+            }
+        };
+        if let Some(migrated) = migrated {
+            self.adopt_migrated_transport(migrated, id, last_recv_time)
+                .await;
+        }
+        Ok(())
+    }
+
+    /// Tracks per-display codec/resolution transitions and keyframes so every GOP boundary
+    /// strictly increments the media datagram generation, resets per-display `frame_id` to `0`,
+    /// and forces the keyframe onto the reliable stream.
     fn note_video_frame_codec(&mut self, frame: &VideoFrame) -> (i64, bool) {
         let state = (
             scrap::CodecFormat::from(frame),
             frame.encoded_width,
             frame.encoded_height,
         );
-        let changed = self.media_codec.get(&frame.display).copied() != Some(state);
-        if changed {
+        let codec_changed = self.media_codec.get(&frame.display).copied() != Some(state);
+        let is_keyframe = video_message_has_key_frame(frame);
+        if codec_changed {
             self.media_codec.insert(frame.display, state);
+        }
+        if codec_changed || is_keyframe {
             let entry = self.media_codec_generation.entry(frame.display).or_insert(0);
             *entry = entry.saturating_add(1);
+            self.media_display_frame_id.insert(frame.display, 0);
         }
         let generation = self
             .media_codec_generation
             .get(&frame.display)
             .copied()
             .unwrap_or(0);
-        (generation, changed)
+        (generation, codec_changed || is_keyframe)
     }
 
     /// Sends one ordinary video frame as unreliable media datagrams using adaptive GF(2^8)
     /// Reed-Solomon FEC and Sunshine-style intra-frame pacing (capped at 50% of one frame
     /// interval, bypassed immediately if another frame is already queued). Keyframes and
-    /// codec switch frames stay on the reliable stream.
-    async fn send_video_datagram(&mut self, value: &Message, frame_waiting: bool) -> bool {
+    /// codec switch frames stay on the reliable stream; P-frames NEVER fall back onto the
+    /// reliable stream when datagrams are active (preventing delayed stale-frame overwrites).
+    async fn send_video_datagram(
+        &mut self,
+        value: &Message,
+        frame_waiting: bool,
+    ) -> DatagramSendOutcome {
         let Some(message::Union::VideoFrame(frame)) = &value.union else {
-            return false;
+            return DatagramSendOutcome::UseReliableStream;
         };
-        let (generation, codec_changed) = self.note_video_frame_codec(frame);
-        if codec_changed || video_message_has_key_frame(frame) {
-            return false;
+        let (generation, must_use_reliable) = self.note_video_frame_codec(frame);
+        if must_use_reliable {
+            return DatagramSendOutcome::UseReliableStream;
         }
         if !self.media_datagram_enabled {
-            return false;
+            return DatagramSendOutcome::UseReliableStream;
         }
         let Some(media) = self.media_datagrams.as_ref() else {
-            return false;
+            return DatagramSendOutcome::UseReliableStream;
         };
         let max_datagram = media.max_datagram_size();
         let Ok(bytes) = value.write_to_bytes() else {
-            return false;
+            return DatagramSendOutcome::DroppedNeedKeyframe(frame.display);
         };
         if bytes.is_empty() {
-            return false;
+            return DatagramSendOutcome::Sent;
         }
-        self.media_frame_id = self.media_frame_id.wrapping_add(1);
+        let display_frame_id = self
+            .media_display_frame_id
+            .entry(frame.display)
+            .or_insert(0);
+        *display_frame_id = display_frame_id.saturating_add(1);
+        let frame_id = *display_frame_id;
 
         let now = std::time::Instant::now();
         let now_ms = self.media_clock_origin.elapsed().as_millis() as i64;
@@ -1767,15 +1884,15 @@ impl Connection {
 
         let Ok(packets) = crate::stream_transport::fragment_frame_rs(
             frame.display.max(0) as u16,
-            self.media_frame_id,
+            frame_id,
             generation,
-            0,
+            crate::stream_transport::MEDIA_FLAG_GOP_GEN,
             &bytes,
             max_datagram,
             fec_pct,
             1,
         ) else {
-            return false;
+            return DatagramSendOutcome::DroppedNeedKeyframe(frame.display);
         };
 
         let (measured_kbps, target_kbps, fps) = video_service::stream_pacing_hint(self.inner.id());
@@ -1811,7 +1928,7 @@ impl Connection {
                 break;
             };
             if let Err(err) = media.send(encoded) {
-                log::debug!("media datagram refused, using the stream instead: {err}");
+                log::debug!("media datagram refused, dropping P-frame and requesting keyframe: {err}");
                 sent_all = false;
                 break;
             }
@@ -1819,7 +1936,11 @@ impl Connection {
         }
         self.media_video_pacer
             .end_frame(&pacing, sent_count, max_datagram, std::time::Instant::now());
-        sent_all
+        if sent_all {
+            DatagramSendOutcome::Sent
+        } else {
+            DatagramSendOutcome::DroppedNeedKeyframe(frame.display)
+        }
     }
     async fn send_permission(&mut self, permission: Permission, enabled: bool) {
         let mut misc = Misc::new();

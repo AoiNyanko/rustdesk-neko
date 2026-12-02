@@ -2036,7 +2036,7 @@ class _DisplayMenuState extends State<_DisplayMenu> {
     final actions = toolbarHotSwitchActions();
     return _SubmenuButton(
       ffi: widget.ffi,
-      child: Text(translate('Hot Switch Transport (No Disconnect)')),
+      child: Text(translate('Switch Transport (This Session)')),
       menuChildren: actions
           .map((action) => MenuItemButton(
                 onPressed: () async {
@@ -2074,7 +2074,7 @@ class _DisplayMenuState extends State<_DisplayMenu> {
 
     return _SubmenuButton(
       ffi: widget.ffi,
-      child: Text(translate('Peer Transport Policy')),
+      child: Text(translate('Peer Transport Policy (Next Session)')),
       menuChildren: [
         subOption('Route Mode', 'stream-path-mode', [
           MapEntry(translate('Default'), ''),
