@@ -72,6 +72,39 @@ const DXGI_RECOVERY_LIMIT: usize = 3;
 const DXGI_RECOVERY_WINDOW: Duration = Duration::from_secs(10);
 #[cfg(windows)]
 const DXGI_RECOVERY_FRAME_GRACE: Duration = Duration::from_secs(2);
+#[cfg(windows)]
+const STATIC_FIRST_FRAME_DELAY: Duration = Duration::from_millis(150);
+
+#[cfg(windows)]
+struct HighResTimerGuard(bool);
+
+#[cfg(windows)]
+impl HighResTimerGuard {
+    fn new() -> Self {
+        #[link(name = "winmm")]
+        extern "system" {
+            fn timeBeginPeriod(uPeriod: u32) -> u32;
+        }
+        const TIMERR_NOERROR: u32 = 0;
+        let active = unsafe { timeBeginPeriod(1) == TIMERR_NOERROR };
+        Self(active)
+    }
+}
+
+#[cfg(windows)]
+impl Drop for HighResTimerGuard {
+    fn drop(&mut self) {
+        if self.0 {
+            #[link(name = "winmm")]
+            extern "system" {
+                fn timeEndPeriod(uPeriod: u32) -> u32;
+            }
+            unsafe {
+                timeEndPeriod(1);
+            }
+        }
+    }
+}
 
 #[cfg(windows)]
 struct DxgiRecoveryState {
@@ -749,6 +782,8 @@ fn get_capturer(
 
 fn run(vs: VideoService) -> ResultType<()> {
     let mut _raii = Raii::new(vs.idx, vs.sp.name());
+    #[cfg(windows)]
+    let _timer_guard = HighResTimerGuard::new();
     // Wayland only support one video capturer for now. It is ok to call ensure_inited() here.
     //
     // ensure_inited() is needed because clear() may be called.
@@ -880,6 +915,10 @@ fn run(vs: VideoService) -> ResultType<()> {
     #[cfg(windows)]
     let mut try_gdi = 1;
     #[cfg(windows)]
+    let mut take_gdi_snapshot = false;
+    #[cfg(windows)]
+    let mut dxgi_frame_seen = false;
+    #[cfg(windows)]
     log::info!("gdi: {}", c.is_gdi());
     #[cfg(windows)]
     start_uac_elevation_check();
@@ -1007,7 +1046,29 @@ fn run(vs: VideoService) -> ResultType<()> {
 
         let time = now - start;
         let ms = (time.as_secs() * 1000 + time.subsec_millis() as u64) as i64;
-        let res = match c.frame(spf) {
+        #[cfg(windows)]
+        let used_gdi_snapshot = std::mem::take(&mut take_gdi_snapshot);
+        #[cfg(windows)]
+        let frame_res = if used_gdi_snapshot {
+            match c.gdi_snapshot_frame() {
+                Ok(frame) => Ok(frame),
+                Err(err) => {
+                    if err.kind() != std::io::ErrorKind::Unsupported {
+                        log::warn!(
+                            "One-shot GDI initial snapshot failed, falling back to GDI: {err:?}"
+                        );
+                    }
+                    c.set_gdi();
+                    log::info!("No image, fall back to gdi");
+                    Err(std::io::Error::from(WouldBlock))
+                }
+            }
+        } else {
+            c.frame(spf)
+        };
+        #[cfg(not(windows))]
+        let frame_res = c.frame(spf);
+        let res = match frame_res {
             Ok(frame) => {
                 repeat_encode_counter = 0;
                 if frame.valid() {
@@ -1543,8 +1604,9 @@ fn run(vs: VideoService) -> ResultType<()> {
                 }
                 #[cfg(windows)]
                 {
-                    #[cfg(feature = "vram")]
-                    if try_gdi == 1 && !c.is_gdi() {
+                    if !used_gdi_snapshot && !c.is_gdi() && !dxgi_frame_seen {
+                        dxgi_frame_seen = true;
+                        #[cfg(feature = "vram")]
                         VRamEncoder::set_fallback_gdi(sp.name(), false);
                     }
                     try_gdi = 0;
@@ -1562,12 +1624,16 @@ fn run(vs: VideoService) -> ResultType<()> {
                     .unwrap_or(true)
                 {
                     if try_gdi > 0 && !c.is_gdi() {
-                        if try_gdi > 3 && start.elapsed() >= Duration::from_secs(3) {
-                            c.set_gdi();
+                        if try_gdi > 2 && start.elapsed() >= STATIC_FIRST_FRAME_DELAY {
+                            take_gdi_snapshot = true;
                             try_gdi = 0;
-                            log::info!("No image, fall back to gdi");
+                            log::debug!(
+                                "No DXGI image on startup after {:?}, capturing one-shot GDI snapshot",
+                                start.elapsed()
+                            );
+                        } else {
+                            try_gdi += 1;
                         }
-                        try_gdi += 1;
                     }
                 }
                 #[cfg(target_os = "linux")]
@@ -1684,11 +1750,17 @@ fn run(vs: VideoService) -> ResultType<()> {
         }
         DISPLAY_CONN_IDS.lock().unwrap().remove(&display_idx);
 
-        let elapsed = now.elapsed();
-        // may need to enable frame(timeout)
-        log::trace!("{:?} {:?}", time::Instant::now(), elapsed);
-        if elapsed < spf {
-            std::thread::sleep(spf - elapsed);
+        #[cfg(windows)]
+        let skip_sleep = take_gdi_snapshot;
+        #[cfg(not(windows))]
+        let skip_sleep = false;
+        if !skip_sleep {
+            let elapsed = now.elapsed();
+            // may need to enable frame(timeout)
+            log::trace!("{:?} {:?}", time::Instant::now(), elapsed);
+            if elapsed < spf {
+                std::thread::sleep(spf - elapsed);
+            }
         }
     }
 

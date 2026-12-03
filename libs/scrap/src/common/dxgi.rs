@@ -65,6 +65,10 @@ impl TraitCapturer for Capturer {
         self.inner.set_gdi()
     }
 
+    fn gdi_snapshot_frame<'a>(&'a mut self) -> io::Result<Frame<'a>> {
+        self.inner.gdi_snapshot_frame()
+    }
+
     #[cfg(feature = "vram")]
     fn device(&self) -> AdapterDevice {
         self.inner.device()

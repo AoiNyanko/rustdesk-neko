@@ -550,6 +550,53 @@ impl Capturer {
         }
     }
 
+    /// Captures a single initial frame via a temporary GDI capturer without switching the
+    /// session into permanent GDI mode. When `output_texture` is enabled, uploads the BGRA
+    /// frame into a shared D3D11 texture on the capturer's device so VRAM encoders can
+    /// consume it without restarting or disabling VRAM.
+    pub fn gdi_snapshot_frame<'a>(&'a mut self) -> io::Result<Frame<'a>> {
+        let Some(gdi) = self.display.create_gdi() else {
+            return Err(io::ErrorKind::Unsupported.into());
+        };
+        gdi.frame(&mut self.gdi_buffer)
+            .map_err(|err| io::Error::new(io::ErrorKind::Other, err.to_string()))?;
+        drop(gdi);
+        let width = self.width;
+        let height = self.height;
+        let expected_len = width
+            .checked_mul(height)
+            .and_then(|pixels| pixels.checked_mul(4))
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "snapshot size overflow"))?;
+        if self.gdi_buffer.len() < expected_len {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "short GDI snapshot buffer",
+            ));
+        }
+        if self.output_texture {
+            if self.device.is_null() || self.context.is_null() {
+                return Err(io::ErrorKind::Unsupported.into());
+            }
+            self.texture = unsafe {
+                create_shared_bgra_texture(
+                    self.device.0,
+                    self.context.0,
+                    width,
+                    height,
+                    &self.gdi_buffer[..expected_len],
+                )?
+            };
+            self.gdi_buffer = Vec::new();
+            Ok(Frame::Texture((self.texture.0 as *mut c_void, 0)))
+        } else {
+            Ok(Frame::PixelBuffer(PixelBuffer::with_BGRA(
+                &self.gdi_buffer[..expected_len],
+                width,
+                height,
+            )))
+        }
+    }
+
     fn get_pixelbuffer<'a>(&'a mut self, timeout: UINT) -> io::Result<&'a [u8]> {
         unsafe {
             // Release last frame.
@@ -1909,4 +1956,87 @@ mod texture_scale_tests {
             drop(device);
         }
     }
+
+    #[test]
+    fn shared_bgra_snapshot_texture_roundtrips() {
+        let mut device: *mut ID3D11Device = ptr::null_mut();
+        let mut context: *mut ID3D11DeviceContext = ptr::null_mut();
+        let hr = unsafe {
+            D3D11CreateDevice(
+                ptr::null_mut(),
+                winapi::um::d3dcommon::D3D_DRIVER_TYPE_HARDWARE,
+                ptr::null_mut(),
+                0,
+                ptr::null(),
+                0,
+                D3D11_SDK_VERSION,
+                &mut device,
+                ptr::null_mut(),
+                &mut context,
+            )
+        };
+        if hr != 0 || device.is_null() || context.is_null() {
+            return;
+        }
+        let device = ComPtr(device);
+        let context = ComPtr(context);
+        let width = 16usize;
+        let height = 8usize;
+        let mut bgra = Vec::with_capacity(width * height * 4);
+        for _ in 0..(width * height) {
+            bgra.extend_from_slice(&[12, 98, 210, 255]);
+        }
+        let tex = unsafe {
+            create_shared_bgra_texture(device.0, context.0, width, height, &bgra)
+                .expect("upload shared BGRA snapshot texture")
+        };
+        let mut downloaded = Vec::new();
+        let dims = download_texture_bgra(tex.0 as *mut c_void, &mut downloaded)
+            .expect("download shared BGRA snapshot texture");
+        assert_eq!(dims, (width, height));
+        assert_eq!(downloaded, bgra);
+    }
+}
+
+unsafe fn create_shared_bgra_texture(
+    device: *mut ID3D11Device,
+    context: *mut ID3D11DeviceContext,
+    width: usize,
+    height: usize,
+    bgra: &[u8],
+) -> io::Result<ComPtr<ID3D11Texture2D>> {
+    let expected = width
+        .checked_mul(height)
+        .and_then(|pixels| pixels.checked_mul(4))
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "texture size overflow"))?;
+    if bgra.len() < expected {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "short BGRA texture buffer",
+        ));
+    }
+    let desc = D3D11_TEXTURE2D_DESC {
+        Width: width as u32,
+        Height: height as u32,
+        MipLevels: 1,
+        ArraySize: 1,
+        Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+        SampleDesc: DXGI_SAMPLE_DESC {
+            Count: 1,
+            Quality: 0,
+        },
+        Usage: D3D11_USAGE_DEFAULT,
+        BindFlags: D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET,
+        CPUAccessFlags: 0,
+        MiscFlags: D3D11_RESOURCE_MISC_SHARED,
+    };
+    let data = D3D11_SUBRESOURCE_DATA {
+        pSysMem: bgra.as_ptr() as *const _,
+        SysMemPitch: (width * 4) as u32,
+        SysMemSlicePitch: 0,
+    };
+    let mut texture: *mut ID3D11Texture2D = ptr::null_mut();
+    wrap_hresult((*device).CreateTexture2D(&desc, &data, &mut texture))?;
+    (*context).Flush();
+    Ok(ComPtr(texture))
 }

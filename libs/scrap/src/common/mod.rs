@@ -139,6 +139,10 @@ pub trait TraitCapturer {
     fn is_gdi(&self) -> bool;
     #[cfg(windows)]
     fn set_gdi(&mut self) -> bool;
+    #[cfg(windows)]
+    fn gdi_snapshot_frame<'a>(&'a mut self) -> std::io::Result<Frame<'a>> {
+        Err(std::io::ErrorKind::Unsupported.into())
+    }
 
     #[cfg(feature = "vram")]
     fn device(&self) -> AdapterDevice;
