@@ -152,6 +152,13 @@ impl DxgiRecoveryState {
     fn take_fallback_pending(&mut self) -> bool {
         std::mem::take(&mut self.fallback_pending)
     }
+
+    fn reset(&mut self) {
+        self.attempts = 0;
+        self.window_started = None;
+        self.restart_pending = false;
+        self.fallback_pending = false;
+    }
 }
 
 type FrameFetchedNotifierSender = UnboundedSender<(i32, Option<Instant>)>;
@@ -783,7 +790,13 @@ fn get_capturer(
 }
 
 fn run(vs: VideoService) -> ResultType<()> {
-    let mut _raii = Raii::new(vs.idx, vs.sp.name());
+    let mut _raii = Raii::new(
+        vs.idx,
+        vs.sp.name(),
+        vs.sp.clone(),
+        #[cfg(windows)]
+        vs.dxgi_recovery_state.clone(),
+    );
     #[cfg(windows)]
     let _timer_guard = HighResTimerGuard::new();
     // Wayland only support one video capturer for now. It is ok to call ensure_inited() here.
@@ -852,7 +865,7 @@ fn run(vs: VideoService) -> ResultType<()> {
     let encoder_template = EncoderTemplate::from_capturer(&c);
     let affinity_gen = scrap::gpu_affinity::affinity_generation();
     let prefer_i444 = Encoder::prefer_i444();
-    let (mut encoder, encoder_cfg, codec_format, use_i444, recorder) = match setup_encoder(
+    let (mut encoder, mut encoder_cfg, mut codec_format, mut use_i444, mut recorder) = match setup_encoder(
         &c,
         sp.name(),
         quality,
@@ -938,6 +951,7 @@ fn run(vs: VideoService) -> ResultType<()> {
     let mut first_frame = true;
     // Set once the encoder emits its first packet; until then it may legitimately return nothing.
     let mut encoder_warmed_up = false;
+    let mut refresh_waiting_frame_since: Option<Instant> = None;
     let capture_width = c.width;
     let capture_height = c.height;
     let mut static_refresh = static_refresh::StaticRefresh::new(
@@ -970,14 +984,16 @@ fn run(vs: VideoService) -> ResultType<()> {
         // On macOS, a refresh here would destroy a hardware encoder that has been fed a frame but
         // not yet produced its first packet, restarting the warm-up forever. Defer until it has;
         // one that never does is still switched away from by max_fail_times in handle_one_frame.
+        let mut need_in_place_refresh = false;
         if sp.is_option_true(OPTION_REFRESH)
             && refresh_allowed(first_frame, encoder_warmed_up, encoder.latency_free())
         {
+            sp.set_option_bool(OPTION_REFRESH, false);
             if vs.source.is_monitor() {
-                let _ = try_broadcast_display_changed(&sp, display_idx, &c, true);
+                try_broadcast_display_changed(&sp, display_idx, &c, true)?;
             }
-            log::info!("switch to refresh");
-            bail!("SWITCH");
+            log::info!("in-place encoder refresh (keeping capturer alive)");
+            need_in_place_refresh = true;
         }
         if codec_format != Encoder::negotiated_codec() {
             log::info!(
@@ -1031,18 +1047,66 @@ fn run(vs: VideoService) -> ResultType<()> {
         frame_controller.reset();
 
         // Promote newly-joined subscribers into the regular list so `send_video_frame_shared`
-        // reaches them. When they join a session that already has subscribers, bail "SWITCH" so
-        // the restarted encoder emits a fresh keyframe for everyone instead of only sending the
-        // next delta. This mirrors the upstream `handle_one_frame` snapshot that the independent
-        // stream-profile refactor dropped; without it new connections park in `new_subscribes`
-        // forever and never receive the first video frame.
+        // reaches them. When they join a session that already has subscribers, recreate the
+        // encoder in-place (without tearing down DXGI capture) so everyone gets a fresh keyframe.
         sp.snapshot(|sps| {
             if sps.has_subscribes() {
-                log::info!("switch due to new subscriber");
-                bail!("SWITCH");
+                log::info!("in-place encoder refresh due to new subscriber");
+                need_in_place_refresh = true;
             }
             Ok(())
         })?;
+
+        if need_in_place_refresh {
+            match setup_encoder(
+                &c,
+                sp.name(),
+                quality,
+                target_fps,
+                client_record,
+                record_incoming,
+                last_portable_service_running,
+                vs.source,
+                display_idx,
+                c.width,
+                c.height,
+            ) {
+                Ok((new_enc, new_cfg, new_fmt, new_i444, new_rec)) => {
+                    encoder = new_enc;
+                    encoder_cfg = new_cfg;
+                    codec_format = new_fmt;
+                    use_i444 = new_i444;
+                    recorder = new_rec;
+                    #[cfg(feature = "vram")]
+                    c.set_output_texture(encoder.input_texture());
+                    VIDEO_QOS.lock().unwrap().store_bitrate(encoder.bitrate());
+                    VIDEO_QOS
+                        .lock()
+                        .unwrap()
+                        .set_support_changing_quality(&sp.name(), encoder.support_changing_quality());
+                    profiled_encoders.clear();
+                    static_refresh = static_refresh::StaticRefresh::new(
+                        vs.source,
+                        codec_format,
+                        &encoder_cfg,
+                        &sp,
+                        &recorder,
+                        display_idx,
+                        capture_width,
+                        capture_height,
+                    );
+                    repeat_encode_counter = 0;
+                    encode_fail_counter = 0;
+                    first_frame = true;
+                    encoder_warmed_up = false;
+                    refresh_waiting_frame_since = Some(Instant::now());
+                }
+                Err(err) => {
+                    log::warn!("In-place encoder refresh failed ({err:?}), falling back to SWITCH");
+                    bail!("SWITCH");
+                }
+            }
+        }
 
         let time = now - start;
         let ms = (time.as_secs() * 1000 + time.subsec_millis() as u64) as i64;
@@ -1057,6 +1121,7 @@ fn run(vs: VideoService) -> ResultType<()> {
         let res = match c.frame(effective_spf) {
             Ok(frame) => {
                 repeat_encode_counter = 0;
+                refresh_waiting_frame_since = None;
                 if frame.valid() {
                     let screenshot_key = (vs.source, display_idx);
                     let screenshot = SCREENSHOTS.lock().unwrap().remove(&screenshot_key);
@@ -1644,6 +1709,32 @@ fn run(vs: VideoService) -> ResultType<()> {
                     .filter(|(_, p)| p.produced_frame)
                     .map(|(k, _)| k.conn_id)
                     .collect();
+                if let Some(since) = refresh_waiting_frame_since {
+                    if first_frame && !encoder.input_texture() && !yuv.is_empty() {
+                        let send_conn_ids = handle_one_frame_without(
+                            display_idx,
+                            &sp,
+                            EncodeInput::YUV(&yuv),
+                            ms,
+                            &mut encoder,
+                            recorder.clone(),
+                            &mut encode_fail_counter,
+                            &mut first_frame,
+                            &mut encoder_warmed_up,
+                            capture_width,
+                            capture_height,
+                            &active_profiled_ids,
+                        )?
+                        .send_conn_ids;
+                        static_refresh.on_encoded(!send_conn_ids.is_empty());
+                        frame_controller.set_send(now, send_conn_ids);
+                        send_counter += 1;
+                        refresh_waiting_frame_since = None;
+                    } else if first_frame && since.elapsed() >= Duration::from_millis(500) {
+                        log::debug!("In-place refresh waited >500ms on static screen, switching");
+                        bail!("SWITCH");
+                    }
+                }
                 if !encoder.latency_free() && yuv.len() > 0 {
                     // yun.len() > 0 means the frame is not texture.
                     if repeat_encode_counter < repeat_encode_max {
@@ -1752,16 +1843,27 @@ struct Raii {
     display_idx: usize,
     name: String,
     try_vram: bool,
+    sp: GenericService,
+    #[cfg(windows)]
+    dxgi_recovery_state: Arc<Mutex<DxgiRecoveryState>>,
 }
 
 impl Raii {
-    fn new(display_idx: usize, name: String) -> Self {
+    fn new(
+        display_idx: usize,
+        name: String,
+        sp: GenericService,
+        #[cfg(windows)] dxgi_recovery_state: Arc<Mutex<DxgiRecoveryState>>,
+    ) -> Self {
         log::info!("new video service: {}", name);
         VIDEO_QOS.lock().unwrap().new_display(name.clone());
         Raii {
             display_idx,
             name,
             try_vram: true,
+            sp,
+            #[cfg(windows)]
+            dxgi_recovery_state,
         }
     }
 }
@@ -1769,6 +1871,14 @@ impl Raii {
 impl Drop for Raii {
     fn drop(&mut self) {
         log::info!("stop video service: {}", self.name);
+        if !self.sp.ok() {
+            // All subscribers disconnected: reset transient DXGI/GDI recovery state so the
+            // next connection always retries DXGI + VRAM instead of staying stuck in GDI.
+            #[cfg(windows)]
+            self.dxgi_recovery_state.lock().unwrap().reset();
+            #[cfg(all(windows, feature = "vram"))]
+            VRamEncoder::set_fallback_gdi(self.name.clone(), false);
+        }
         #[cfg(feature = "vram")]
         if self.try_vram {
             VRamEncoder::set_not_use(self.name.clone(), false);

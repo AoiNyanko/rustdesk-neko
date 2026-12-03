@@ -274,8 +274,15 @@ impl VRamEncoder {
         };
         // Evaluate VRAM eligibility per display (`try_get_matching` checks the display's own LUID)
         // instead of disabling VRAM globally when another display sits on a different GPU.
-        crate::hwcodec::HwCodecConfig::get()
-            .vram_encode
+        let cached = crate::hwcodec::HwCodecConfig::get().vram_encode;
+        #[cfg(dxgi)]
+        let mut entries = crate::gpu_affinity::remap_vram_encode_to_live_luids(
+            &cached,
+            &crate::dxgi::enumerate_dxgi_adapters(),
+        );
+        #[cfg(not(dxgi))]
+        let mut entries = cached;
+        entries
             .drain(..)
             .filter(|c| c.driver == Driver::FFMPEG)
             .filter(|c| c.data_format == data_format)
@@ -354,8 +361,15 @@ impl VRamDecoder {
             CodecFormat::VP9 => DataFormat::VP9,
             _ => return vec![],
         };
-        crate::hwcodec::HwCodecConfig::get()
-            .vram_decode
+        let cached = crate::hwcodec::HwCodecConfig::get().vram_decode;
+        #[cfg(dxgi)]
+        let mut entries = crate::gpu_affinity::remap_vram_decode_to_live_luids(
+            &cached,
+            &crate::dxgi::enumerate_dxgi_adapters(),
+        );
+        #[cfg(not(dxgi))]
+        let mut entries = cached;
+        entries
             .drain(..)
             .filter(|c| c.driver == Driver::FFMPEG)
             .filter(|c| c.data_format == data_format && c.luid == luid && luid != 0)
@@ -381,7 +395,15 @@ impl VRamDecoder {
         match Decoder::new(ctx) {
             Ok(decoder) => Ok(Self { decoder }),
             Err(_) => {
-                HwCodecConfig::clear(true, false);
+                // Avoid wiping global HwCodecConfig on transient TDR/device-reset failures.
+                #[cfg(any(windows, target_os = "macos"))]
+                {
+                    let cfg = HwCodecConfig::get();
+                    let cur_sig = hwcodec::common::get_gpu_signature();
+                    if cfg.signature != 0 && cfg.signature != cur_sig {
+                        crate::hwcodec::trigger_recheck_async();
+                    }
+                }
                 Err(anyhow!(format!(
                     "Failed to create decoder, format: {:?}",
                     format

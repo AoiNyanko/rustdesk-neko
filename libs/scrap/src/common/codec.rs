@@ -1186,6 +1186,30 @@ pub fn codec_thread_num(limit: usize) -> usize {
     res
 }
 
+/// Decoder-oriented thread count: decoders use far less memory than encoders, so do not
+/// throttle threads by `available_memory_GB / 2` (which starved 8-thread laptops with 5 GB
+/// free RAM down to 2 threads on software AV1/VP9 decode).
+pub fn codec_decode_thread_num(limit: usize) -> usize {
+    let max: usize = num_cpus::get().max(1);
+    let mut res = if max >= 8 {
+        (max / 2).max(4)
+    } else if max >= 4 {
+        4.min(max)
+    } else {
+        max
+    };
+    res = match res {
+        _ if res >= 64 => 64,
+        _ if res >= 32 => 32,
+        _ if res >= 16 => 16,
+        _ if res >= 8 => 8,
+        _ if res >= 4 => 4,
+        _ if res >= 2 => 2,
+        _ => 1,
+    };
+    res.min(limit).max(1)
+}
+
 fn disable_av1() -> bool {
     // aom is very slow for x86 sciter version on windows x64
     // disable it for all 32 bit platforms

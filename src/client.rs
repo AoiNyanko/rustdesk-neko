@@ -3370,7 +3370,16 @@ pub struct VideoHandler {
 impl VideoHandler {
     #[cfg(feature = "flutter")]
     pub fn get_adapter_luid() -> Option<i64> {
-        crate::flutter::get_adapter_luid()
+        let reported = crate::flutter::get_adapter_luid();
+        #[cfg(windows)]
+        {
+            return scrap::gpu_affinity::resolve_live_render_luid(
+                reported,
+                &scrap::dxgi::enumerate_dxgi_adapters(),
+            );
+        }
+        #[cfg(not(windows))]
+        reported
     }
 
     #[cfg(not(feature = "flutter"))]
@@ -4771,6 +4780,7 @@ pub fn start_video_thread<F, T>(
         sync_cpu_usage();
         get_hwcodec_config();
         let mut video_handler = None;
+        let mut reset_retried_formats: Vec<CodecFormat> = Vec::new();
         let mut count = 0;
         let mut duration = std::time::Duration::ZERO;
         let mut skip_beginning = 0;
@@ -4819,6 +4829,8 @@ pub fn start_video_thread<F, T>(
                             let format_changed = handler.decoder.format() != format;
                             match handler.handle_frame(vf, &mut pixelbuffer, &mut tmp_chroma) {
                                 Ok(true) => {
+                                    let fmt = handler.decoder.format();
+                                    reset_retried_formats.retain(|f| *f != fmt);
                                     let rendered_width = if pixelbuffer {
                                         handler.rgb.w
                                     } else {
@@ -4886,12 +4898,27 @@ pub fn start_video_thread<F, T>(
                             if !handler.decoder.valid()
                                 || handler.fail_counter >= MAX_DECODE_FAIL_COUNTER
                             {
-                                let mut lc = session.lc.write().unwrap();
                                 let format = handler.decoder.format();
-                                if !lc.mark_unsupported.contains(&format) {
-                                    lc.mark_unsupported.push(format);
-                                    should_update_supported = true;
-                                    log::info!("mark {format:?} decoder as unsupported, valid:{}, fail_counter:{}, all unsupported:{:?}", handler.decoder.valid(), handler.fail_counter, lc.mark_unsupported);
+                                // Before permanently blacklisting a hardware codec (e.g. after a GPU TDR
+                                // `DXGI_ERROR_DEVICE_REMOVED` causes 3 back-to-back errors in <1ms),
+                                // reset the decoder once with a freshly-resolved live adapter LUID.
+                                if handler.decoder.valid()
+                                    && !reset_retried_formats.contains(&format)
+                                {
+                                    reset_retried_formats.push(format);
+                                    log::warn!(
+                                        "Decoder {format:?} hit {} consecutive errors; resetting decoder with fresh adapter LUID before marking unsupported",
+                                        handler.fail_counter
+                                    );
+                                    handler.reset(None);
+                                    session.refresh_video(display as _);
+                                } else {
+                                    let mut lc = session.lc.write().unwrap();
+                                    if !lc.mark_unsupported.contains(&format) {
+                                        lc.mark_unsupported.push(format);
+                                        should_update_supported = true;
+                                        log::info!("mark {format:?} decoder as unsupported, valid:{}, fail_counter:{}, all unsupported:{:?}", handler.decoder.valid(), handler.fail_counter, lc.mark_unsupported);
+                                    }
                                 }
                             }
                         }

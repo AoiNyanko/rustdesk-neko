@@ -155,6 +155,8 @@ pub struct DxgiAdapterInfo {
     pub has_active_output: bool,
     #[serde(default)]
     pub source: String,
+    #[serde(default)]
+    pub is_virtual: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -168,6 +170,8 @@ pub struct DetectedGpu {
     pub codecs_hwram: Vec<String>,
     #[serde(default)]
     pub source: String,
+    #[serde(default)]
+    pub is_virtual: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -242,7 +246,37 @@ impl EncoderAffinityConfig {
         }
         deduped.reverse();
         self.overrides = deduped;
+        self.prune_unreferenced_known_gpus();
         self
+    }
+
+    /// Keep only GPUs explicitly referenced by `preferred_gpu` or `overrides` in `known_gpus`,
+    /// so transient/virtual display adapters (VDD) or unpinned cards never accumulate as ghost
+    /// "offline" entries across driver updates, reboots, or virtual-monitor plug/unplug cycles.
+    fn prune_unreferenced_known_gpus(&mut self) {
+        let mut referenced: Vec<GpuKey> = Vec::new();
+        let mut push_ref = |gpu: &GpuKey| {
+            if !referenced.iter().any(|k| k.matches_exact(gpu)) {
+                referenced.push(gpu.clone());
+            }
+        };
+        if let Some(pref) = &self.preferred_gpu {
+            push_ref(pref);
+        }
+        for ov in &self.overrides {
+            if let Some(gpu) = &ov.gpu {
+                push_ref(gpu);
+            }
+        }
+        // Preserve display names already cached in `known_gpus` if the reference omitted one.
+        for item in &mut referenced {
+            if item.name.is_empty() {
+                if let Some(prev) = self.known_gpus.iter().find(|k| k.matches_exact(item)) {
+                    item.name = prev.name.clone();
+                }
+            }
+        }
+        self.known_gpus = referenced;
     }
 
     pub fn override_for(&self, codec: CodecFormat) -> Option<&CodecOverride> {
@@ -252,26 +286,26 @@ impl EncoderAffinityConfig {
             .find(|ov| ov.enabled && ov.codec.eq_ignore_ascii_case(name))
     }
 
-    /// Merge newly discovered online GPUs into `known_gpus` without ever deleting offline ones.
+    /// Refresh display names for any pinned/referenced GPUs from currently online adapters
+    /// without persisting unreferenced transient/virtual adapters as ghost offline cards.
     pub fn merge_online_gpus(&mut self, online: &[GpuKey]) {
+        self.prune_unreferenced_known_gpus();
         for gpu in online {
             if let Some(existing) = self.known_gpus.iter_mut().find(|k| k.matches_exact(gpu)) {
                 if !gpu.name.is_empty() {
                     existing.name = gpu.name.clone();
                 }
-            } else {
-                self.known_gpus.push(gpu.clone());
             }
-        }
-        if let Some(pref) = &self.preferred_gpu {
-            if !self.known_gpus.iter().any(|k| k.matches_exact(pref)) {
-                self.known_gpus.push(pref.clone());
+            if let Some(pref) = self.preferred_gpu.as_mut() {
+                if pref.matches_exact(gpu) && !gpu.name.is_empty() {
+                    pref.name = gpu.name.clone();
+                }
             }
-        }
-        for ov in &self.overrides {
-            if let Some(gpu) = &ov.gpu {
-                if !self.known_gpus.iter().any(|k| k.matches_exact(gpu)) {
-                    self.known_gpus.push(gpu.clone());
+            for ov in &mut self.overrides {
+                if let Some(target) = ov.gpu.as_mut() {
+                    if target.matches_exact(gpu) && !gpu.name.is_empty() {
+                        target.name = gpu.name.clone();
+                    }
                 }
             }
         }
@@ -632,6 +666,106 @@ pub fn plan_encoder_candidates(
     plans
 }
 
+/// Re-bind cached VRAM encoder entries whose LUIDs went stale (after reboot, TDR,
+/// driver reload, or virtual-display re-enumeration) to matching live DXGI adapters by vendor.
+#[cfg(feature = "vram")]
+pub fn remap_vram_encode_to_live_luids(
+    cached: &[hwcodec::vram::FeatureContext],
+    live: &[DxgiAdapterInfo],
+) -> Vec<hwcodec::vram::FeatureContext> {
+    if live.is_empty() {
+        return cached.to_vec();
+    }
+    let live_luids: HashSet<i64> = live.iter().map(|a| a.luid).collect();
+    let mut out = Vec::with_capacity(cached.len());
+    let mut seen: HashSet<(i64, i32, i32)> = HashSet::new();
+    let mut push_unique = |item: hwcodec::vram::FeatureContext| {
+        let key = (item.luid, item.vendor.clone() as i32, item.data_format as i32);
+        if seen.insert(key) {
+            out.push(item);
+        }
+    };
+    for entry in cached {
+        if live_luids.contains(&entry.luid) {
+            push_unique(entry.clone());
+            continue;
+        }
+        let target_backend = driver_to_backend(entry.vendor.clone());
+        if target_backend == BACKEND_AUTO {
+            continue;
+        }
+        for adapter in live {
+            if adapter.key.vendor_backend() == Some(target_backend) {
+                let mut remapped = entry.clone();
+                remapped.luid = adapter.luid;
+                push_unique(remapped);
+            }
+        }
+    }
+    out
+}
+
+/// Re-bind cached VRAM decoder entries whose LUIDs went stale (after reboot or TDR)
+/// to matching live DXGI adapters by vendor.
+#[cfg(feature = "vram")]
+pub fn remap_vram_decode_to_live_luids(
+    cached: &[hwcodec::vram::DecodeContext],
+    live: &[DxgiAdapterInfo],
+) -> Vec<hwcodec::vram::DecodeContext> {
+    if live.is_empty() {
+        return cached.to_vec();
+    }
+    let live_luids: HashSet<i64> = live.iter().map(|a| a.luid).collect();
+    let mut out = Vec::with_capacity(cached.len());
+    let mut seen: HashSet<(i64, i32, i32)> = HashSet::new();
+    let mut push_unique = |item: hwcodec::vram::DecodeContext| {
+        let key = (item.luid, item.vendor.clone() as i32, item.data_format as i32);
+        if seen.insert(key) {
+            out.push(item);
+        }
+    };
+    for entry in cached {
+        if live_luids.contains(&entry.luid) {
+            push_unique(entry.clone());
+            continue;
+        }
+        let target_backend = driver_to_backend(entry.vendor.clone());
+        if target_backend == BACKEND_AUTO {
+            continue;
+        }
+        for adapter in live {
+            if adapter.key.vendor_backend() == Some(target_backend) {
+                let mut remapped = entry.clone();
+                remapped.luid = adapter.luid;
+                push_unique(remapped);
+            }
+        }
+    }
+    out
+}
+
+/// Validate a client render LUID against live DXGI adapters. After a GPU TDR, Flutter may still
+/// report the dead pre-TDR LUID; falling back to an active live physical adapter prevents
+/// binding D3D11VA decoders to an invalid/wrong adapter.
+pub fn resolve_live_render_luid(
+    reported_luid: Option<i64>,
+    live: &[DxgiAdapterInfo],
+) -> Option<i64> {
+    if live.is_empty() {
+        return reported_luid;
+    }
+    if let Some(luid) = reported_luid.filter(|&l| l != 0) {
+        if live.iter().any(|a| a.luid == luid) {
+            return Some(luid);
+        }
+    }
+    live.iter()
+        .find(|a| !a.is_virtual && a.has_active_output)
+        .or_else(|| live.iter().find(|a| !a.is_virtual))
+        .or_else(|| live.first())
+        .map(|a| a.luid)
+}
+
 /// Enumerate current GPUs and combine them with `HwCodecConfig` capabilities and saved offline GPUs.
 pub fn build_affinity_snapshot() -> AffinitySnapshot {
     let mut config = load_config();
@@ -642,6 +776,8 @@ pub fn build_affinity_snapshot() -> AffinitySnapshot {
 
     #[cfg(feature = "hwcodec")]
     let hw_cfg = crate::hwcodec::HwCodecConfig::get();
+    #[cfg(all(feature = "hwcodec", feature = "vram"))]
+    let live_vram_encode = remap_vram_encode_to_live_luids(&hw_cfg.vram_encode, &dxgi_adapters);
 
     let mut online_gpus: Vec<DetectedGpu> = Vec::new();
     let mut active_display_luid: i64 = 0;
@@ -659,7 +795,7 @@ pub fn build_affinity_snapshot() -> AffinitySnapshot {
         }
 
         #[cfg(all(feature = "hwcodec", feature = "vram"))]
-        for f in &hw_cfg.vram_encode {
+        for f in &live_vram_encode {
             if f.luid == adapter.luid && f.driver == hwcodec::common::Driver::FFMPEG {
                 let b = driver_to_backend(f.vendor.clone());
                 if b != BACKEND_AUTO && !backends.iter().any(|x| x == b) {
@@ -708,13 +844,14 @@ pub fn build_affinity_snapshot() -> AffinitySnapshot {
             codecs_vram,
             codecs_hwram,
             source: adapter.source.clone(),
+            is_virtual: adapter.is_virtual,
         });
     }
 
     let online_keys: Vec<GpuKey> = online_gpus.iter().map(|g| g.key.clone()).collect();
     config.merge_online_gpus(&online_keys);
 
-    // Append offline saved GPUs so the UI preserves them with `online: false`.
+    // Append offline saved GPUs (only those explicitly referenced by user rules) with `online: false`.
     let mut gpus = online_gpus;
     for saved in &config.known_gpus {
         if !gpus.iter().any(|g| g.key.matches_exact(saved)) {
@@ -731,6 +868,7 @@ pub fn build_affinity_snapshot() -> AffinitySnapshot {
                 codecs_vram: Vec::new(),
                 codecs_hwram: Vec::new(),
                 source: format!("Saved offline · {}", saved.id_string()),
+                is_virtual: false,
             });
         }
     }
@@ -798,6 +936,7 @@ mod tests {
             codecs_vram: vec!["h264".to_owned(), "h265".to_owned()],
             codecs_hwram: vec!["h264".to_owned(), "h265".to_owned()],
             source: "PCI · NVIDIA · 24.0 GB".to_owned(),
+            is_virtual: false,
         };
         let intel = DetectedGpu {
             key: GpuKey {
@@ -814,6 +953,7 @@ mod tests {
             codecs_vram: vec!["h264".to_owned(), "h265".to_owned()],
             codecs_hwram: vec!["h264".to_owned(), "h265".to_owned()],
             source: "PCI · Intel".to_owned(),
+            is_virtual: false,
         };
         let offline_amd = GpuKey {
             vendor_id: 0x1002,
@@ -1089,12 +1229,101 @@ mod tests {
         );
     }
 
+    #[test]
+    fn unreferenced_transient_gpus_do_not_leave_ghost_offline_entries() {
+        let (nv, intel, offline_amd) = sample_gpus();
+        let transient_vdd = GpuKey {
+            vendor_id: 0x1002,
+            device_id: 0x15DD,
+            subsys_id: 0x11D11043,
+            instance_index: 1,
+            name: "Virtual Display Adapter".to_owned(),
+        };
+        let mut cfg = EncoderAffinityConfig {
+            mode: MODE_PREFER_GPU.to_owned(),
+            preferred_gpu: Some(offline_amd.clone()),
+            known_gpus: vec![transient_vdd.clone(), offline_amd.clone(), intel.key.clone()],
+            ..Default::default()
+        };
+        cfg.merge_online_gpus(&[nv.key.clone()]);
+        assert!(cfg.known_gpus.iter().any(|k| k.matches_exact(&offline_amd)));
+        assert!(!cfg.known_gpus.iter().any(|k| k.matches_exact(&transient_vdd)));
+        assert!(!cfg.known_gpus.iter().any(|k| k.matches_exact(&nv.key)));
+        assert!(!cfg.known_gpus.iter().any(|k| k.matches_exact(&intel.key)));
+    }
+
+    #[cfg(feature = "vram")]
+    #[test]
+    fn stale_vram_luids_remap_to_live_adapters_by_vendor() {
+        let live = vec![
+            DxgiAdapterInfo {
+                key: GpuKey {
+                    vendor_id: 0x10DE,
+                    device_id: 0x2D58,
+                    subsys_id: 1,
+                    instance_index: 0,
+                    name: "NVIDIA GeForce RTX 5070 Laptop GPU".to_owned(),
+                },
+                luid: 213863020,
+                has_active_output: true,
+                source: "PCI · NVIDIA".to_owned(),
+                is_virtual: false,
+            },
+            DxgiAdapterInfo {
+                key: GpuKey {
+                    vendor_id: 0x1002,
+                    device_id: 0x15DD,
+                    subsys_id: 2,
+                    instance_index: 0,
+                    name: "AMD Radeon".to_owned(),
+                },
+                luid: 214086765,
+                has_active_output: false,
+                source: "PCI · AMD".to_owned(),
+                is_virtual: false,
+            },
+        ];
+        // Pre-TDR cached LUIDs (79602 / 72017) no longer exist after GPU reset.
+        let cached_enc = vec![
+            hwcodec::vram::FeatureContext {
+                driver: hwcodec::common::Driver::FFMPEG,
+                vendor: hwcodec::common::Driver::NV,
+                luid: 79602,
+                data_format: hwcodec::common::DataFormat::AV1,
+            },
+            hwcodec::vram::FeatureContext {
+                driver: hwcodec::common::Driver::FFMPEG,
+                vendor: hwcodec::common::Driver::AMF,
+                luid: 72017,
+                data_format: hwcodec::common::DataFormat::H265,
+            },
+        ];
+        let remapped = remap_vram_encode_to_live_luids(&cached_enc, &live);
+        assert!(remapped
+            .iter()
+            .any(|f| f.luid == 213863020 && f.data_format == hwcodec::common::DataFormat::AV1));
+        assert!(remapped
+            .iter()
+            .any(|f| f.luid == 214086765 && f.data_format == hwcodec::common::DataFormat::H265));
+        assert!(!remapped.iter().any(|f| f.luid == 79602 || f.luid == 72017));
+
+        // Dead pre-TDR Flutter LUID resolves to active live physical adapter.
+        assert_eq!(resolve_live_render_luid(Some(79602), &live), Some(213863020));
+        assert_eq!(
+            resolve_live_render_luid(Some(214086765), &live),
+            Some(214086765)
+        );
+    }
+
     #[cfg(windows)]
     #[test]
     fn dxgi_adapter_source_is_non_empty() {
         let adapters = crate::dxgi::enumerate_dxgi_adapters();
         for a in &adapters {
-            println!("ADAPTER: {} | LUID=0x{:X} | source={}", a.key.name, a.luid, a.source);
+            println!(
+                "ADAPTER: {} | LUID=0x{:X} | virtual={} | source={}",
+                a.key.name, a.luid, a.is_virtual, a.source
+            );
             assert!(!a.source.is_empty());
         }
     }

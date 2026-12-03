@@ -118,7 +118,11 @@ impl Capturer {
         let device = ComPtr(device);
         let context = ComPtr(context);
 
-        if res.is_err() {
+        if let Err(err) = &res {
+            hbb_common::log::warn!(
+                "DXGI device init failed (gdi_flag={}): {err:?}, falling back to GDI",
+                display.gdi
+            );
             gdi_capturer = display.create_gdi();
             println!("Fallback to GDI");
             if gdi_capturer.is_some() {
@@ -131,6 +135,10 @@ impl Capturer {
                 dup_mode = mode;
                 output_color_space = color_space;
                 if hres != S_OK {
+                    hbb_common::log::warn!(
+                        "DXGI {mode} failed: hr={:#x}, color_space={color_space:?}, falling back to GDI",
+                        hres as u32
+                    );
                     gdi_capturer = display.create_gdi();
                     println!("Fallback to GDI");
                     if gdi_capturer.is_some() {
@@ -1703,7 +1711,7 @@ fn describe_adapter_source(
     desc: &DXGI_ADAPTER_DESC1,
     luid: i64,
     output_names: &[String],
-) -> String {
+) -> (String, bool) {
     let luid_hex = format!("LUID 0x{:X}", luid as u64);
     let vram = format_vram_bytes(desc.DedicatedVideoMemory);
     let out_tag = if output_names.is_empty() {
@@ -1727,8 +1735,9 @@ fn describe_adapter_source(
                 .or_else(|| read_hklm_enum_string(&reg_subkey, "DeviceDesc"));
             let mfg = read_hklm_enum_string(&reg_subkey, "Mfg");
 
+            let is_virtual = bus != "PCI";
             let mut parts = Vec::new();
-            if bus == "PCI" {
+            if !is_virtual {
                 parts.push("PCI".to_owned());
                 if let Some(m) = mfg {
                     parts.push(m);
@@ -1749,12 +1758,13 @@ fn describe_adapter_source(
                 parts.push(outs);
             }
             parts.push(luid_hex);
-            return parts.join(" · ");
+            return (parts.join(" · "), is_virtual);
         }
     }
 
+    let is_virtual = desc.DedicatedVideoMemory == 0;
     let mut fallback = vec!["DXGI".to_owned()];
-    if desc.DedicatedVideoMemory > 0 {
+    if !is_virtual {
         fallback.push(vram);
     } else {
         fallback.push("Shared / Virtual".to_owned());
@@ -1763,14 +1773,14 @@ fn describe_adapter_source(
         fallback.push(outs);
     }
     fallback.push(luid_hex);
-    fallback.join(" · ")
+    (fallback.join(" · "), is_virtual)
 }
 
 /// Enumerate physical DXGI hardware adapters (skipping Microsoft Basic Render Driver)
 /// with stable `GpuKey` fingerprints, live LUIDs, active output status, and creation source metadata.
 pub fn enumerate_dxgi_adapters() -> Vec<crate::gpu_affinity::DxgiAdapterInfo> {
     let mut result = Vec::new();
-    let mut seen_same_model: std::collections::HashMap<(u32, u32, u32), u32> =
+    let mut seen_same_model: std::collections::HashMap<(bool, u32, u32, u32), u32> =
         std::collections::HashMap::new();
     unsafe {
         let mut factory_ptr: *mut IDXGIFactory1 = ptr::null_mut();
@@ -1813,13 +1823,6 @@ pub fn enumerate_dxgi_adapters() -> Vec<crate::gpu_affinity::DxgiAdapterInfo> {
                 .to_owned();
             let luid = ((desc.AdapterLuid.HighPart as i64) << 32)
                 | (desc.AdapterLuid.LowPart as u32 as i64);
-            let model_tuple = (desc.VendorId, desc.DeviceId, desc.SubSysId);
-            let instance_index = {
-                let entry = seen_same_model.entry(model_tuple).or_insert(0);
-                let cur = *entry;
-                *entry += 1;
-                cur
-            };
 
             let mut has_active_output = false;
             let mut output_names: Vec<String> = Vec::new();
@@ -1852,7 +1855,16 @@ pub fn enumerate_dxgi_adapters() -> Vec<crate::gpu_affinity::DxgiAdapterInfo> {
                 }
             }
 
-            let source = describe_adapter_source(&desc, luid, &output_names);
+            let (source, is_virtual) = describe_adapter_source(&desc, luid, &output_names);
+            // Count physical PCI adapters independently from virtual display drivers (VDD)
+            // so plugging/unplugging virtual screens never shifts physical GPU instance indices.
+            let model_tuple = (is_virtual, desc.VendorId, desc.DeviceId, desc.SubSysId);
+            let instance_index = {
+                let entry = seen_same_model.entry(model_tuple).or_insert(0);
+                let cur = *entry;
+                *entry += 1;
+                cur
+            };
 
             result.push(crate::gpu_affinity::DxgiAdapterInfo {
                 key: crate::gpu_affinity::GpuKey {
@@ -1865,6 +1877,7 @@ pub fn enumerate_dxgi_adapters() -> Vec<crate::gpu_affinity::DxgiAdapterInfo> {
                 luid,
                 has_active_output,
                 source,
+                is_virtual,
             });
         }
     }

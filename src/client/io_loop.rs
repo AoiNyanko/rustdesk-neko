@@ -2371,10 +2371,14 @@ impl<T: InvokeUiSession> Remote<T> {
         let Some(min_decode_fps) = min_decode_fps else {
             return;
         };
-        let mut limited_fps = if direct {
-            min_decode_fps * 9 / 10 // 30 got 27
+        // Local decode speed does not depend on whether packets arrived via relay or P2P
+        // (network congestion is managed by server VideoQoS and QUIC/KCP). Only apply a 10%
+        // drain headroom when frames are actually queuing behind the decoder.
+        let _ = direct;
+        let mut limited_fps = if max_queue_len > 1 {
+            min_decode_fps * 9 / 10
         } else {
-            min_decode_fps * 4 / 5 // 30 got 24
+            min_decode_fps
         };
         if limited_fps > custom_fps {
             limited_fps = custom_fps;
@@ -4209,7 +4213,7 @@ mod tests {
             },
         );
 
-        for (manual_fps, expected) in [(None, 20), (Some(90), 90), (None, 20)] {
+        for (manual_fps, expected) in [(None, 23), (Some(90), 90), (None, 23)] {
             if let Some(fps) = manual_fps {
                 let lc = &remote.handler.lc;
                 let msg = lc.write().unwrap().set_custom_fps(fps, false);
@@ -4218,7 +4222,7 @@ mod tests {
                     .await;
             } else {
                 remote
-                    .fps_control(true, HashMap::from([(0, 20)]), &mut peer)
+                    .fps_control(false, HashMap::from([(0, 20)]), &mut peer)
                     .await;
             }
             let bytes = timeout(1000, far.next())

@@ -1,5 +1,8 @@
 use crate::{
-    codec::{base_bitrate, codec_thread_num, enable_hwcodec_option, EncoderApi, EncoderCfg},
+    codec::{
+        base_bitrate, codec_decode_thread_num, codec_thread_num, enable_hwcodec_option,
+        EncoderApi, EncoderCfg,
+    },
     convert::*,
     CodecFormat, EncodeInput, ImageFormat, ImageRgb, Pixfmt, HW_STRIDE_ALIGN,
 };
@@ -394,13 +397,20 @@ impl HwRamDecoder {
         let ctx = DecodeContext {
             name: info.name.clone(),
             device_type: info.hwdevice.clone(),
-            thread_count: codec_thread_num(16) as _,
+            thread_count: codec_decode_thread_num(16) as _,
         };
         match Decoder::new_with_luid(ctx, luid.unwrap_or(0)) {
             Ok(decoder) => Ok(HwRamDecoder { decoder, info }),
             Err(_) => {
-                if matches!(format, CodecFormat::H264 | CodecFormat::H265) {
-                    HwCodecConfig::clear(false, false);
+                // Do NOT wipe global HwCodecConfig on transient TDR/device-reset failures;
+                // only trigger a background re-probe if the GPU/driver signature changed.
+                #[cfg(any(windows, target_os = "macos"))]
+                {
+                    let cfg = HwCodecConfig::get();
+                    let cur_sig = hwcodec::common::get_gpu_signature();
+                    if cfg.signature != 0 && cfg.signature != cur_sig {
+                        trigger_recheck_async();
+                    }
                 }
                 Err(anyhow!(format!("Failed to create decoder")))
             }
@@ -649,7 +659,39 @@ impl HwCodecConfig {
         {
             let config = CONFIG.lock().unwrap().clone();
             match config {
-                Some(c) => c,
+                Some(c) => {
+                    // Throttled live check: if a driver update or GPU/VDD change altered
+                    // the signature at runtime, refresh asynchronously WITHOUT dropping
+                    // current hardware codecs (live LUID remapping bridges the gap).
+                    lazy_static::lazy_static! {
+                        static ref LAST_SIG_CHECK: std::sync::Mutex<Option<std::time::Instant>> =
+                            std::sync::Mutex::new(None);
+                    }
+                    let should_check = {
+                        let mut guard = LAST_SIG_CHECK.lock().unwrap();
+                        if guard
+                            .map(|t| t.elapsed() >= std::time::Duration::from_secs(10))
+                            .unwrap_or(true)
+                        {
+                            *guard = Some(std::time::Instant::now());
+                            true
+                        } else {
+                            false
+                        }
+                    };
+                    if should_check && c.signature != 0 {
+                        let new_signature = hwcodec::common::get_gpu_signature();
+                        if c.signature != new_signature {
+                            log::info!(
+                                "hwcodec runtime signature changed ({} -> {}); keeping cached codecs while re-probing in background",
+                                c.signature,
+                                new_signature
+                            );
+                            trigger_recheck_async();
+                        }
+                    }
+                    c
+                }
                 None => {
                     log::info!("try load cached hwcodec config");
                     let c = hbb_common::config::common_load::<HwCodecConfig2>("_hwcodec");
@@ -660,15 +702,28 @@ impl HwCodecConfig {
                         *CONFIG.lock().unwrap() = Some(c.clone());
                         c
                     } else {
+                        let has_cached_caps = c.probe_version == HWCODEC_PROBE_VERSION
+                            && (!c.ram_encode.is_empty()
+                                || !c.ram_decode.is_empty()
+                                || !c.vram_encode.is_empty()
+                                || !c.vram_decode.is_empty());
                         log::info!(
-                            "hwcodec cache stale (sig {} -> {}, ver {} -> {}); triggering background re-probe",
+                            "hwcodec cache stale (sig {} -> {}, ver {} -> {}); triggering background re-probe (keep_cached={})",
                             c.signature,
                             new_signature,
                             c.probe_version,
-                            HWCODEC_PROBE_VERSION
+                            HWCODEC_PROBE_VERSION,
+                            has_cached_caps
                         );
                         trigger_recheck_async();
-                        HwCodecConfig::default()
+                        if has_cached_caps {
+                            // Keep serving cached capabilities (with live LUID remapping) while
+                            // background re-probe finishes so H264/H265/AV1 never fall back to VP9.
+                            *CONFIG.lock().unwrap() = Some(c.clone());
+                            c
+                        } else {
+                            HwCodecConfig::default()
+                        }
                     }
                 }
             }

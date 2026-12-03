@@ -55,9 +55,14 @@ impl std::fmt::Display for DecodeFrame {
     }
 }
 
+struct DecodeState {
+    frames: Vec<DecodeFrame>,
+    spare: Vec<DecodeFrame>,
+}
+
 pub struct Decoder {
     codec: *mut c_void,
-    frames: *mut Vec<DecodeFrame>,
+    state: *mut DecodeState,
     pub ctx: DecodeContext,
 }
 
@@ -86,7 +91,10 @@ impl Decoder {
 
             Ok(Decoder {
                 codec,
-                frames: Box::into_raw(Box::new(Vec::<DecodeFrame>::new())),
+                state: Box::into_raw(Box::new(DecodeState {
+                    frames: Vec::new(),
+                    spare: Vec::new(),
+                })),
                 ctx,
             })
         }
@@ -94,18 +102,21 @@ impl Decoder {
 
     pub fn decode(&mut self, packet: &[u8]) -> Result<&mut Vec<DecodeFrame>, i32> {
         unsafe {
-            (&mut *self.frames).clear();
+            let state = &mut *self.state;
+            // Recycle plane buffers from the previous call to avoid allocating and freeing
+            // multi-megabyte Y/UV Vecs on every single decoded frame.
+            state.spare.append(&mut state.frames);
             let ret = ffmpeg_ram_decode(
                 self.codec,
                 packet.as_ptr(),
                 packet.len() as c_int,
-                self.frames as *const _ as *const c_void,
+                self.state as *const _ as *const c_void,
             );
 
             if ret < 0 {
                 Err(ret)
             } else {
-                Ok(&mut *self.frames)
+                Ok(&mut (&mut *self.state).frames)
             }
         }
     }
@@ -119,46 +130,63 @@ impl Decoder {
         datas: *mut *mut u8,
         key: c_int,
     ) {
-        let frames = &mut *(obj as *mut Vec<DecodeFrame>);
+        let state = &mut *(obj as *mut DecodeState);
         let datas = from_raw_parts(datas, AV_NUM_DATA_POINTERS as _);
         let linesizes = from_raw_parts(linesizes, AV_NUM_DATA_POINTERS as _);
 
-        let mut frame = DecodeFrame {
+        let mut frame = state.spare.pop().unwrap_or_else(|| DecodeFrame {
             pixfmt: std::mem::transmute(pixfmt),
             width,
             height,
-            data: vec![],
-            linesize: vec![],
+            data: Vec::with_capacity(3),
+            linesize: Vec::with_capacity(3),
             key: key != 0,
+        });
+        frame.pixfmt = std::mem::transmute(pixfmt);
+        frame.width = width;
+        frame.height = height;
+        frame.key = key != 0;
+        frame.linesize.clear();
+
+        let copy_plane = |buf: &mut Vec<u8>, src: *const u8, len: usize| {
+            buf.clear();
+            buf.extend_from_slice(from_raw_parts(src, len));
         };
 
         if pixfmt == AVPixelFormat::AV_PIX_FMT_YUV420P as c_int {
-            let y = from_raw_parts(datas[0], (linesizes[0] * height) as usize).to_vec();
-            let u = from_raw_parts(datas[1], (linesizes[1] * height / 2) as usize).to_vec();
-            let v = from_raw_parts(datas[2], (linesizes[2] * height / 2) as usize).to_vec();
+            frame.data.resize_with(3, Vec::new);
+            copy_plane(&mut frame.data[0], datas[0], (linesizes[0] * height) as usize);
+            copy_plane(
+                &mut frame.data[1],
+                datas[1],
+                (linesizes[1] * height / 2) as usize,
+            );
+            copy_plane(
+                &mut frame.data[2],
+                datas[2],
+                (linesizes[2] * height / 2) as usize,
+            );
 
-            frame.data.push(y);
-            frame.data.push(u);
-            frame.data.push(v);
-
-            frame.linesize.push(linesizes[0]);
-            frame.linesize.push(linesizes[1]);
-            frame.linesize.push(linesizes[2]);
-
-            frames.push(frame);
+            frame
+                .linesize
+                .extend_from_slice(&[linesizes[0], linesizes[1], linesizes[2]]);
+            state.frames.push(frame);
         } else if pixfmt == AVPixelFormat::AV_PIX_FMT_NV12 as c_int {
-            let y = from_raw_parts(datas[0], (linesizes[0] * height) as usize).to_vec();
-            let uv = from_raw_parts(datas[1], (linesizes[1] * height / 2) as usize).to_vec();
+            frame.data.resize_with(2, Vec::new);
+            copy_plane(&mut frame.data[0], datas[0], (linesizes[0] * height) as usize);
+            copy_plane(
+                &mut frame.data[1],
+                datas[1],
+                (linesizes[1] * height / 2) as usize,
+            );
 
-            frame.data.push(y);
-            frame.data.push(uv);
-
-            frame.linesize.push(linesizes[0]);
-            frame.linesize.push(linesizes[1]);
-
-            frames.push(frame);
+            frame
+                .linesize
+                .extend_from_slice(&[linesizes[0], linesizes[1]]);
+            state.frames.push(frame);
         } else {
             error!("unsupported pixfmt {}", pixfmt as i32);
+            state.spare.push(frame);
         }
     }
 
@@ -360,7 +388,7 @@ impl Drop for Decoder {
         unsafe {
             ffmpeg_ram_free_decoder(self.codec);
             self.codec = std::ptr::null_mut();
-            let _ = Box::from_raw(self.frames);
+            let _ = Box::from_raw(self.state);
         }
     }
 }
