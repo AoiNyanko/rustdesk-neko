@@ -781,7 +781,7 @@ impl<T: InvokeUiSession> Remote<T> {
                             }
                             if !refresh_displays.is_empty() {
                                 let due = last_keyframe_req
-                                    .map(|t| t.elapsed() >= Duration::from_millis(350))
+                                    .map(|t| t.elapsed() >= Duration::from_millis(1200))
                                     .unwrap_or(true);
                                 if due {
                                     last_keyframe_req = Some(Instant::now());
@@ -848,7 +848,7 @@ impl<T: InvokeUiSession> Remote<T> {
                                 }
                                 if let Some(refresh_display) = need_refresh_display {
                                     let due = last_keyframe_req
-                                        .map(|t| t.elapsed() >= Duration::from_millis(500))
+                                        .map(|t| t.elapsed() >= Duration::from_millis(1200))
                                         .unwrap_or(true);
                                     if due {
                                         last_keyframe_req = Some(Instant::now());

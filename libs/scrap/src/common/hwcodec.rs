@@ -365,6 +365,16 @@ impl HwRamDecoder {
                         info = Some(v);
                     }
                 }
+                CodecFormat::AV1 => {
+                    if let Some(v) = best.av1 {
+                        info = Some(v);
+                    }
+                }
+                CodecFormat::VP9 => {
+                    if let Some(v) = best.vp9 {
+                        info = Some(v);
+                    }
+                }
                 _ => {}
             }
         }
@@ -372,8 +382,12 @@ impl HwRamDecoder {
     }
 
     pub fn new(format: CodecFormat) -> ResultType<Self> {
+        Self::new_with_luid(format, None)
+    }
+
+    pub fn new_with_luid(format: CodecFormat, luid: Option<i64>) -> ResultType<Self> {
         let info = HwRamDecoder::try_get(format);
-        log::info!("try create {info:?} ram decoder");
+        log::info!("try create {info:?} ram decoder (luid: {luid:?})");
         let Some(info) = info else {
             bail!("unsupported format: {:?}", format);
         };
@@ -382,10 +396,12 @@ impl HwRamDecoder {
             device_type: info.hwdevice.clone(),
             thread_count: codec_thread_num(16) as _,
         };
-        match Decoder::new(ctx) {
+        match Decoder::new_with_luid(ctx, luid.unwrap_or(0)) {
             Ok(decoder) => Ok(HwRamDecoder { decoder, info }),
             Err(_) => {
-                HwCodecConfig::clear(false, false);
+                if matches!(format, CodecFormat::H264 | CodecFormat::H265) {
+                    HwCodecConfig::clear(false, false);
+                }
                 Err(anyhow!(format!("Failed to create decoder")))
             }
         }
@@ -513,7 +529,7 @@ fn get_mime_type(codec: DataFormat) -> &'static str {
     }
 }
 
-pub const HWCODEC_PROBE_VERSION: u32 = 2;
+pub const HWCODEC_PROBE_VERSION: u32 = 3;
 
 #[derive(Debug, Default, Serialize, Deserialize, Clone)]
 pub struct HwCodecConfig {
@@ -818,4 +834,45 @@ pub fn start_check_process() {
     ONCE.call_once(|| {
         std::thread::spawn(spawn_check_hwcodec_child);
     });
+}
+
+#[cfg(all(test, windows, feature = "hwcodec"))]
+mod decode_probe_tests {
+    use super::*;
+
+    #[test]
+    fn d3d11va_decoder_probe_and_luid_binding() {
+        let codecs = Decoder::available_decoders();
+        for c in &codecs {
+            println!(
+                "PROBED_DECODER: name={} format={:?} hwdevice={:?}",
+                c.name, c.format, c.hwdevice
+            );
+        }
+        assert!(
+            codecs.iter().any(|c| c.format == DataFormat::H264),
+            "expected at least one H264 decoder"
+        );
+        // Verify LUID-bound creation succeeds with both an explicit adapter LUID and LUID=0 (fallback)
+        if let Some(h264) = codecs.iter().find(|c| {
+            c.format == DataFormat::H264
+                && c.hwdevice != hwcodec::ffmpeg::AVHWDeviceType::AV_HWDEVICE_TYPE_NONE
+        }) {
+            let adapters = crate::dxgi::enumerate_dxgi_adapters();
+            for adapter in adapters.iter().take(2) {
+                let ctx = DecodeContext {
+                    name: h264.name.clone(),
+                    device_type: h264.hwdevice.clone(),
+                    thread_count: 1,
+                };
+                let dec = Decoder::new_with_luid(ctx, adapter.luid);
+                assert!(
+                    dec.is_ok(),
+                    "D3D11VA H264 creation failed for adapter {} (luid=0x{:X})",
+                    adapter.key.name,
+                    adapter.luid
+                );
+            }
+        }
+    }
 }

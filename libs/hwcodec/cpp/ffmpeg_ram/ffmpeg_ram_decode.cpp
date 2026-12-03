@@ -10,6 +10,7 @@ extern "C" {
 
 #include <memory>
 #include <stdbool.h>
+#include <vector>
 
 #define LOG_MODULE "FFMPEG_RAM_DEC"
 #include <log.h>
@@ -42,6 +43,7 @@ public:
   std::string name_;
   AVHWDeviceType device_type_ = AV_HWDEVICE_TYPE_NONE;
   int thread_count_ = 1;
+  int64_t luid_ = 0;
   RamDecodeCallback callback_ = NULL;
   DataFormat data_format_;
 
@@ -51,10 +53,11 @@ public:
 #endif
 
   FFmpegRamDecoder(const char *name, int device_type, int thread_count,
-                   RamDecodeCallback callback) {
+                   int64_t luid, RamDecodeCallback callback) {
     this->name_ = name;
     this->device_type_ = (AVHWDeviceType)device_type;
     this->thread_count_ = thread_count;
+    this->luid_ = luid;
     this->callback_ = callback;
   }
 
@@ -83,6 +86,10 @@ public:
       data_format_ = DataFormat::H264;
     } else if (name_.find("hevc") != std::string::npos) {
       data_format_ = DataFormat::H265;
+    } else if (name_.find("av1") != std::string::npos) {
+      data_format_ = DataFormat::AV1;
+    } else if (name_.find("vp9") != std::string::npos) {
+      data_format_ = DataFormat::VP9;
     } else {
       LOG_ERROR(std::string("unsupported data format:") + name_);
       return -1;
@@ -116,16 +123,60 @@ public:
     }
 
     if (hwaccel_) {
-      ret =
-          av_hwdevice_ctx_create(&hw_device_ctx_, device_type_, NULL, NULL, 0);
-      if (ret < 0) {
-        LOG_ERROR(std::string("av_hwdevice_ctx_create failed, ret = ") + av_err2str(ret));
-        return -1;
-      }
-      c_->hw_device_ctx = av_buffer_ref(hw_device_ctx_);
-      if (!check_support()) {
-        LOG_ERROR(std::string("check_support failed"));
-        return -1;
+#ifdef _WIN32
+      if (device_type_ == AV_HWDEVICE_TYPE_D3D11VA) {
+        std::vector<int> candidates;
+        int preferred = Adapters::GetAdapterIndexByLuid(luid_);
+        if (preferred >= 0) {
+          candidates.push_back(preferred);
+        }
+        int count = Adapters::GetAdapterCount();
+        for (int i = 0; i < count; ++i) {
+          if (i != preferred) {
+            candidates.push_back(i);
+          }
+        }
+        if (candidates.empty()) {
+          candidates.push_back(-1);
+        }
+        bool ready = false;
+        for (int idx : candidates) {
+          std::string dev = idx >= 0 ? std::to_string(idx) : "";
+          ret = av_hwdevice_ctx_create(
+              &hw_device_ctx_, device_type_,
+              dev.empty() ? NULL : dev.c_str(), NULL, 0);
+          if (ret < 0) {
+            continue;
+          }
+          c_->hw_device_ctx = av_buffer_ref(hw_device_ctx_);
+          if (check_support()) {
+            LOG_INFO(std::string("d3d11va decoder ") + name_ +
+                     " bound to adapter index " +
+                     (dev.empty() ? "default" : dev));
+            ready = true;
+            break;
+          }
+          av_buffer_unref(&c_->hw_device_ctx);
+          av_buffer_unref(&hw_device_ctx_);
+        }
+        if (!ready) {
+          LOG_ERROR(std::string("no d3d11va adapter supports ") + name_);
+          return -1;
+        }
+      } else
+#endif
+      {
+        ret =
+            av_hwdevice_ctx_create(&hw_device_ctx_, device_type_, NULL, NULL, 0);
+        if (ret < 0) {
+          LOG_ERROR(std::string("av_hwdevice_ctx_create failed, ret = ") + av_err2str(ret));
+          return -1;
+        }
+        c_->hw_device_ctx = av_buffer_ref(hw_device_ctx_);
+        if (!check_support()) {
+          LOG_ERROR(std::string("check_support failed"));
+          return -1;
+        }
       }
       if (!(sw_frame_ = av_frame_alloc())) {
         LOG_ERROR(std::string("av_frame_alloc failed"));
@@ -297,10 +348,11 @@ extern "C" void ffmpeg_ram_free_decoder(FFmpegRamDecoder *decoder) {
 
 extern "C" FFmpegRamDecoder *
 ffmpeg_ram_new_decoder(const char *name, int device_type, int thread_count,
-                       RamDecodeCallback callback) {
+                       int64_t luid, RamDecodeCallback callback) {
   FFmpegRamDecoder *decoder = NULL;
   try {
-    decoder = new FFmpegRamDecoder(name, device_type, thread_count, callback);
+    decoder =
+        new FFmpegRamDecoder(name, device_type, thread_count, luid, callback);
     if (decoder) {
       if (decoder->reset() == 0) {
         return decoder;

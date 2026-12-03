@@ -543,6 +543,13 @@ AdapterVendor NativeDevice::GetVendor() {
 }
 
 bool NativeDevice::support_decode(DataFormat format) {
+  static const GUID kD3D11DecoderProfileVp9VldProfile0 = {
+      0x463707f8, 0xa1d0, 0x4585,
+      {0x87, 0x6d, 0x83, 0xaa, 0x6d, 0x60, 0xb8, 0x9e}};
+  static const GUID kD3D11DecoderProfileAv1VldProfile0 = {
+      0xb8be4ccb, 0xcf53, 0x46ba,
+      {0x8d, 0x59, 0xd6, 0xb8, 0xa6, 0xda, 0x5d, 0x2a}};
+
   const GUID *guid = nullptr;
   switch (format) {
   case H264:
@@ -550,6 +557,12 @@ bool NativeDevice::support_decode(DataFormat format) {
     break;
   case H265:
     guid = &D3D11_DECODER_PROFILE_HEVC_VLD_MAIN;
+    break;
+  case VP9:
+    guid = &kD3D11DecoderProfileVp9VldProfile0;
+    break;
+  case AV1:
+    guid = &kD3D11DecoderProfileAv1VldProfile0;
     break;
   default:
     return false;
@@ -709,6 +722,41 @@ int Adapters::GetFirstAdapterIndex(AdapterVendor vendor) {
     }
   }
   return -1;
+}
+
+int Adapters::GetAdapterIndexByLuid(int64_t luid) {
+  if (luid == 0) {
+    return -1;
+  }
+  ComPtr<IDXGIFactory1> factory1 = nullptr;
+  HRI(CreateDXGIFactory1(IID_IDXGIFactory1,
+                         (void **)factory1.ReleaseAndGetAddressOf()));
+
+  ComPtr<IDXGIAdapter1> tmpAdapter = nullptr;
+  UINT i = 0;
+  while (!FAILED(
+      factory1->EnumAdapters1(i, tmpAdapter.ReleaseAndGetAddressOf()))) {
+    DXGI_ADAPTER_DESC1 desc = DXGI_ADAPTER_DESC1();
+    if (SUCCEEDED(tmpAdapter->GetDesc1(&desc)) && LUID(desc) == luid) {
+      return static_cast<int>(i);
+    }
+    i++;
+  }
+  return -1;
+}
+
+int Adapters::GetAdapterCount() {
+  ComPtr<IDXGIFactory1> factory1 = nullptr;
+  HRI(CreateDXGIFactory1(IID_IDXGIFactory1,
+                         (void **)factory1.ReleaseAndGetAddressOf()));
+
+  ComPtr<IDXGIAdapter1> tmpAdapter = nullptr;
+  UINT i = 0;
+  while (!FAILED(
+      factory1->EnumAdapters1(i, tmpAdapter.ReleaseAndGetAddressOf()))) {
+    i++;
+  }
+  return static_cast<int>(i);
 }
 
 // https://asawicki.info/news_1773_how_to_programmatically_check_graphics_driver_version

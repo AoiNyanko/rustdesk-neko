@@ -66,12 +66,17 @@ unsafe impl Sync for Decoder {}
 
 impl Decoder {
     pub fn new(ctx: DecodeContext) -> Result<Self, ()> {
+        Self::new_with_luid(ctx, 0)
+    }
+
+    pub fn new_with_luid(ctx: DecodeContext, luid: i64) -> Result<Self, ()> {
         init_av_log();
         unsafe {
             let codec = ffmpeg_ram_new_decoder(
                 CString::new(ctx.name.as_str()).map_err(|_| ())?.as_ptr(),
                 ctx.device_type as _,
                 ctx.thread_count,
+                luid,
                 Some(Decoder::callback),
             );
 
@@ -202,6 +207,20 @@ impl Decoder {
                     priority: Priority::Best as _,
                     ..Default::default()
                 },
+                CodecInfo {
+                    name: "av1".to_owned(),
+                    format: AV1,
+                    hwdevice: AV_HWDEVICE_TYPE_D3D11VA,
+                    priority: Priority::Best as _,
+                    ..Default::default()
+                },
+                CodecInfo {
+                    name: "vp9".to_owned(),
+                    format: VP9,
+                    hwdevice: AV_HWDEVICE_TYPE_D3D11VA,
+                    priority: Priority::Best as _,
+                    ..Default::default()
+                },
             ]);
         }
 
@@ -280,12 +299,21 @@ impl Decoder {
                 Ok(mut decoder) => {
                     debug!("Decoder {} created successfully", codec.name);
                     let data = match codec.format {
-                        H264 => buf264,
-                        H265 => buf265,
+                        H264 => Some(buf264),
+                        H265 => Some(buf265),
+                        // AV1/VP9 D3D11VA hardware capability has already been verified by
+                        // CheckVideoDecoderFormat + avcodec_open2 inside Decoder::new().
+                        AV1 | VP9 if codec.hwdevice == AV_HWDEVICE_TYPE_D3D11VA => None,
                         _ => {
                             log::error!("Unsupported format: {:?}, skipping", codec.format);
                             continue;
                         }
+                    };
+
+                    let Some(data) = data else {
+                        debug!("Decoder {} capability check passed", codec.name);
+                        res.push(codec);
+                        continue;
                     };
 
                     let start = Instant::now();

@@ -1465,8 +1465,8 @@ impl Connection {
                     // while the session is still actively receiving traffic; otherwise
                     // `last_test_delay` would remain `Some` forever and lock VIDEO_QOS at 5 FPS.
                     if let Some(sent_at) = conn.last_test_delay {
-                        if sent_at.elapsed() >= Duration::from_secs(10)
-                            && last_recv_time.elapsed() < Duration::from_secs(10)
+                        if sent_at.elapsed() >= Duration::from_secs(4)
+                            && last_recv_time.elapsed() < Duration::from_secs(4)
                         {
                             conn.last_test_delay = None;
                         }
@@ -2468,6 +2468,10 @@ impl Connection {
         self.lr.trusted_device_v2_token.clear();
         self.authorized = true;
         self.unauthorized_id = None;
+        // Clear any pre-login TestDelay timestamp so time spent entering a password, waiting for
+        // CM approval, or running first-launch hwcodec probing cannot trip VIDEO_QOS into a 5 FPS
+        // stall on the very first second after authorization.
+        self.last_test_delay = None;
         // One-time means gone once it has let a peer in, not once that peer
         // leaves. This session's later logins come in on the password the
         // session remembers, so they are not affected.

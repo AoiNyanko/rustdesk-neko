@@ -1562,7 +1562,7 @@ fn run(vs: VideoService) -> ResultType<()> {
                     .unwrap_or(true)
                 {
                     if try_gdi > 0 && !c.is_gdi() {
-                        if try_gdi > 3 {
+                        if try_gdi > 3 && start.elapsed() >= Duration::from_secs(3) {
                             c.set_gdi();
                             try_gdi = 0;
                             log::info!("No image, fall back to gdi");

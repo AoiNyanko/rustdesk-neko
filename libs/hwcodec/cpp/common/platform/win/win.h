@@ -118,6 +118,8 @@ class Adapters {
 public:
   bool Init(AdapterVendor vendor);
   static int GetFirstAdapterIndex(AdapterVendor vendor);
+  static int GetAdapterIndexByLuid(int64_t luid);
+  static int GetAdapterCount();
 
 public:
   ComPtr<IDXGIFactory1> factory1_ = nullptr;
