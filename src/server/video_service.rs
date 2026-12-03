@@ -73,7 +73,9 @@ const DXGI_RECOVERY_WINDOW: Duration = Duration::from_secs(10);
 #[cfg(windows)]
 const DXGI_RECOVERY_FRAME_GRACE: Duration = Duration::from_secs(2);
 #[cfg(windows)]
-const STATIC_FIRST_FRAME_DELAY: Duration = Duration::from_millis(150);
+const GDI_FALLBACK_MIN_DELAY: Duration = Duration::from_millis(300);
+#[cfg(windows)]
+const GDI_POLL_MIN_SPF: Duration = Duration::from_millis(33);
 
 #[cfg(windows)]
 struct HighResTimerGuard(bool);
@@ -915,8 +917,6 @@ fn run(vs: VideoService) -> ResultType<()> {
     #[cfg(windows)]
     let mut try_gdi = 1;
     #[cfg(windows)]
-    let mut take_gdi_snapshot = false;
-    #[cfg(windows)]
     let mut dxgi_frame_seen = false;
     #[cfg(windows)]
     log::info!("gdi: {}", c.is_gdi());
@@ -1047,28 +1047,14 @@ fn run(vs: VideoService) -> ResultType<()> {
         let time = now - start;
         let ms = (time.as_secs() * 1000 + time.subsec_millis() as u64) as i64;
         #[cfg(windows)]
-        let used_gdi_snapshot = std::mem::take(&mut take_gdi_snapshot);
-        #[cfg(windows)]
-        let frame_res = if used_gdi_snapshot {
-            match c.gdi_snapshot_frame() {
-                Ok(frame) => Ok(frame),
-                Err(err) => {
-                    if err.kind() != std::io::ErrorKind::Unsupported {
-                        log::warn!(
-                            "One-shot GDI initial snapshot failed, falling back to GDI: {err:?}"
-                        );
-                    }
-                    c.set_gdi();
-                    log::info!("No image, fall back to gdi");
-                    Err(std::io::Error::from(WouldBlock))
-                }
-            }
+        let effective_spf = if c.is_gdi() {
+            spf.max(GDI_POLL_MIN_SPF)
         } else {
-            c.frame(spf)
+            spf
         };
         #[cfg(not(windows))]
-        let frame_res = c.frame(spf);
-        let res = match frame_res {
+        let effective_spf = spf;
+        let res = match c.frame(effective_spf) {
             Ok(frame) => {
                 repeat_encode_counter = 0;
                 if frame.valid() {
@@ -1604,7 +1590,7 @@ fn run(vs: VideoService) -> ResultType<()> {
                 }
                 #[cfg(windows)]
                 {
-                    if !used_gdi_snapshot && !c.is_gdi() && !dxgi_frame_seen {
+                    if !c.is_gdi() && !dxgi_frame_seen {
                         dxgi_frame_seen = true;
                         #[cfg(feature = "vram")]
                         VRamEncoder::set_fallback_gdi(sp.name(), false);
@@ -1624,11 +1610,12 @@ fn run(vs: VideoService) -> ResultType<()> {
                     .unwrap_or(true)
                 {
                     if try_gdi > 0 && !c.is_gdi() {
-                        if try_gdi > 2 && start.elapsed() >= STATIC_FIRST_FRAME_DELAY {
-                            take_gdi_snapshot = true;
+                        if try_gdi > 3 && start.elapsed() >= GDI_FALLBACK_MIN_DELAY {
+                            let diag = c.dxgi_diag().unwrap_or_default();
+                            c.set_gdi();
                             try_gdi = 0;
-                            log::debug!(
-                                "No DXGI image on startup after {:?}, capturing one-shot GDI snapshot",
+                            log::info!(
+                                "No image after {:?}, fall back to gdi ({diag})",
                                 start.elapsed()
                             );
                         } else {
@@ -1750,17 +1737,11 @@ fn run(vs: VideoService) -> ResultType<()> {
         }
         DISPLAY_CONN_IDS.lock().unwrap().remove(&display_idx);
 
-        #[cfg(windows)]
-        let skip_sleep = take_gdi_snapshot;
-        #[cfg(not(windows))]
-        let skip_sleep = false;
-        if !skip_sleep {
-            let elapsed = now.elapsed();
-            // may need to enable frame(timeout)
-            log::trace!("{:?} {:?}", time::Instant::now(), elapsed);
-            if elapsed < spf {
-                std::thread::sleep(spf - elapsed);
-            }
+        let elapsed = now.elapsed();
+        // may need to enable frame(timeout)
+        log::trace!("{:?} {:?}", time::Instant::now(), elapsed);
+        if elapsed < effective_spf {
+            std::thread::sleep(effective_spf - elapsed);
         }
     }
 

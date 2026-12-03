@@ -71,6 +71,12 @@ pub struct Capturer {
     rotate: Rotate,
     frame_state: FrameState,
     hdr: Option<hdr::HdrToSdr>,
+    dup_mode: &'static str,
+    output_color_space: Option<DXGI_COLOR_SPACE_TYPE>,
+    last_acquire_hr: HRESULT,
+    last_present_time: i64,
+    last_accumulated_frames: UINT,
+    acquire_would_block_count: u32,
 }
 
 impl Capturer {
@@ -83,6 +89,8 @@ impl Capturer {
         #[allow(invalid_value)]
         let mut adapter_desc1 = unsafe { mem::MaybeUninit::uninit().assume_init() };
         let mut gdi_capturer = None;
+        let mut dup_mode: &'static str = "none";
+        let mut output_color_space: Option<DXGI_COLOR_SPACE_TYPE> = None;
 
         let mut res = if display.gdi {
             wrap_hresult(1)
@@ -118,7 +126,10 @@ impl Capturer {
             }
         } else {
             res = wrap_hresult(unsafe {
-                let hres = Self::duplicate_output(&display, device.0, &mut duplication);
+                let (hres, mode, color_space) =
+                    Self::duplicate_output(&display, device.0, &mut duplication);
+                dup_mode = mode;
+                output_color_space = color_space;
                 if hres != S_OK {
                     gdi_capturer = display.create_gdi();
                     println!("Fallback to GDI");
@@ -192,27 +203,52 @@ impl Capturer {
             rotate,
             frame_state: FrameState::Idle,
             hdr: None,
+            dup_mode,
+            output_color_space,
+            last_acquire_hr: S_OK,
+            last_present_time: 0,
+            last_accumulated_frames: 0,
+            acquire_would_block_count: 0,
         })
     }
 
-    // Asks for the float desktop that HDR mode composes so it can be tone-mapped;
+    // Only HDR (G2084/P2020) and Windows 11 Advanced Color WCG (scRGB G10/P709)
+    // desktops compose in R16G16B16A16_FLOAT and need DuplicateOutput1. Keeping
+    // ordinary SDR outputs on classic IDXGIOutput1::DuplicateOutput avoids
+    // driver-specific DuplicateOutput1 stalls on older iGPU/hybrid-GPU stacks.
+    fn color_space_needs_fp16_duplication(color_space: DXGI_COLOR_SPACE_TYPE) -> bool {
+        matches!(
+            color_space,
+            DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020 | DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709
+        )
+    }
+
+    // Asks for the float desktop that HDR/WCG mode composes so it can be tone-mapped;
     // the legacy call would hand back DXGI's clipped BGRA8 conversion instead.
-    // Only where IDXGIOutput6 (Windows 10 1703) exists, since that is what later
-    // tells an HDR desktop from a WCG one; Microsoft's duplication sample gates
-    // the float request the same way.
+    // Only where IDXGIOutput6 (Windows 10 1703) exists and reports an HDR/WCG
+    // color space, since ordinary SDR displays work best with classic DuplicateOutput.
     unsafe fn duplicate_output(
         display: &Display,
         device: *mut ID3D11Device,
         duplication: &mut *mut IDXGIOutputDuplication,
-    ) -> HRESULT {
-        if !hdr::UNAVAILABLE.load(std::sync::atomic::Ordering::Relaxed) {
-            let mut output6: *mut IDXGIOutput6 = ptr::null_mut();
-            (*display.inner.0).QueryInterface(
-                &IID_IDXGIOutput6,
-                &mut output6 as *mut *mut _ as *mut *mut _,
-            );
-            if !output6.is_null() {
-                let output6 = ComPtr(output6);
+    ) -> (HRESULT, &'static str, Option<DXGI_COLOR_SPACE_TYPE>) {
+        let mut color_space = None;
+        let mut output6: *mut IDXGIOutput6 = ptr::null_mut();
+        (*display.inner.0).QueryInterface(
+            &IID_IDXGIOutput6,
+            &mut output6 as *mut *mut _ as *mut *mut _,
+        );
+        if !output6.is_null() {
+            let output6 = ComPtr(output6);
+            let mut desc1: DXGI_OUTPUT_DESC1 = mem::zeroed();
+            if (*output6.0).GetDesc1(&mut desc1) == S_OK {
+                color_space = Some(desc1.ColorSpace);
+            }
+            if !hdr::UNAVAILABLE.load(std::sync::atomic::Ordering::Relaxed)
+                && color_space
+                    .map(Self::color_space_needs_fp16_duplication)
+                    .unwrap_or(false)
+            {
                 let formats = [DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_FORMAT_B8G8R8A8_UNORM];
                 let hres = (*output6.0).DuplicateOutput1(
                     device as *mut _,
@@ -222,7 +258,7 @@ impl Capturer {
                     duplication,
                 );
                 if hres == S_OK {
-                    return hres;
+                    return (hres, "DuplicateOutput1", color_space);
                 }
                 hbb_common::log::warn!(
                     "HDR DuplicateOutput1 failed: hr={:#x}, fallback=DuplicateOutput",
@@ -230,7 +266,8 @@ impl Capturer {
                 );
             }
         }
-        (*display.inner.0).DuplicateOutput(device as *mut _, duplication)
+        let hres = (*display.inner.0).DuplicateOutput(device as *mut _, duplication);
+        (hres, "DuplicateOutput", color_space)
     }
 
     unsafe fn tonemap(
@@ -283,6 +320,7 @@ impl Capturer {
             return Err(err);
         }
         self.duplication = ComPtr(duplication);
+        self.dup_mode = "DuplicateOutput";
         let mut desc: DXGI_OUTDUPL_DESC = mem::zeroed();
         (*duplication).GetDesc(&mut desc);
         self.fastlane = desc.DesktopImageInSystemMemory == TRUE;
@@ -467,11 +505,21 @@ impl Capturer {
         #[allow(invalid_value)]
         let mut info = mem::MaybeUninit::uninit().assume_init();
 
-        wrap_hresult((*self.duplication.0).AcquireNextFrame(timeout, &mut info, &mut frame))?;
+        let hr = (*self.duplication.0).AcquireNextFrame(timeout, &mut info, &mut frame);
+        self.last_acquire_hr = hr;
+        if hr != S_OK {
+            if hr == DXGI_ERROR_WAIT_TIMEOUT {
+                self.acquire_would_block_count = self.acquire_would_block_count.saturating_add(1);
+            }
+            wrap_hresult(hr)?;
+        }
         self.frame_state = FrameState::Acquired;
         let frame = ComPtr(frame);
+        self.last_present_time = *info.LastPresentTime.QuadPart();
+        self.last_accumulated_frames = info.AccumulatedFrames;
 
-        if *info.LastPresentTime.QuadPart() == 0 {
+        if self.last_present_time == 0 {
+            self.acquire_would_block_count = self.acquire_would_block_count.saturating_add(1);
             return Err(std::io::ErrorKind::WouldBlock.into());
         }
 
@@ -550,51 +598,17 @@ impl Capturer {
         }
     }
 
-    /// Captures a single initial frame via a temporary GDI capturer without switching the
-    /// session into permanent GDI mode. When `output_texture` is enabled, uploads the BGRA
-    /// frame into a shared D3D11 texture on the capturer's device so VRAM encoders can
-    /// consume it without restarting or disabling VRAM.
-    pub fn gdi_snapshot_frame<'a>(&'a mut self) -> io::Result<Frame<'a>> {
-        let Some(gdi) = self.display.create_gdi() else {
-            return Err(io::ErrorKind::Unsupported.into());
-        };
-        gdi.frame(&mut self.gdi_buffer)
-            .map_err(|err| io::Error::new(io::ErrorKind::Other, err.to_string()))?;
-        drop(gdi);
-        let width = self.width;
-        let height = self.height;
-        let expected_len = width
-            .checked_mul(height)
-            .and_then(|pixels| pixels.checked_mul(4))
-            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "snapshot size overflow"))?;
-        if self.gdi_buffer.len() < expected_len {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "short GDI snapshot buffer",
-            ));
-        }
-        if self.output_texture {
-            if self.device.is_null() || self.context.is_null() {
-                return Err(io::ErrorKind::Unsupported.into());
-            }
-            self.texture = unsafe {
-                create_shared_bgra_texture(
-                    self.device.0,
-                    self.context.0,
-                    width,
-                    height,
-                    &self.gdi_buffer[..expected_len],
-                )?
-            };
-            self.gdi_buffer = Vec::new();
-            Ok(Frame::Texture((self.texture.0 as *mut c_void, 0)))
-        } else {
-            Ok(Frame::PixelBuffer(PixelBuffer::with_BGRA(
-                &self.gdi_buffer[..expected_len],
-                width,
-                height,
-            )))
-        }
+    pub fn dxgi_diag(&self) -> Option<String> {
+        Some(format!(
+            "dup={}, color_space={:?}, last_hr={:#x}, last_present={}, accum_frames={}, would_block={}, output_tex={}",
+            self.dup_mode,
+            self.output_color_space,
+            self.last_acquire_hr as u32,
+            self.last_present_time,
+            self.last_accumulated_frames,
+            self.acquire_would_block_count,
+            self.output_texture,
+        ))
     }
 
     fn get_pixelbuffer<'a>(&'a mut self, timeout: UINT) -> io::Result<&'a [u8]> {
@@ -670,11 +684,22 @@ impl Capturer {
             #[allow(invalid_value)]
             let mut info = mem::MaybeUninit::uninit().assume_init();
 
-            wrap_hresult((*self.duplication.0).AcquireNextFrame(timeout, &mut info, &mut frame))?;
+            let hr = (*self.duplication.0).AcquireNextFrame(timeout, &mut info, &mut frame);
+            self.last_acquire_hr = hr;
+            if hr != S_OK {
+                if hr == DXGI_ERROR_WAIT_TIMEOUT {
+                    self.acquire_would_block_count =
+                        self.acquire_would_block_count.saturating_add(1);
+                }
+                wrap_hresult(hr)?;
+            }
             self.frame_state = FrameState::Acquired;
             let frame = ComPtr(frame);
+            self.last_present_time = *info.LastPresentTime.QuadPart();
+            self.last_accumulated_frames = info.AccumulatedFrames;
 
-            if info.AccumulatedFrames == 0 || *info.LastPresentTime.QuadPart() == 0 {
+            if self.last_accumulated_frames == 0 || self.last_present_time == 0 {
+                self.acquire_would_block_count = self.acquire_would_block_count.saturating_add(1);
                 return Err(std::io::ErrorKind::WouldBlock.into());
             }
 
@@ -1958,85 +1983,15 @@ mod texture_scale_tests {
     }
 
     #[test]
-    fn shared_bgra_snapshot_texture_roundtrips() {
-        let mut device: *mut ID3D11Device = ptr::null_mut();
-        let mut context: *mut ID3D11DeviceContext = ptr::null_mut();
-        let hr = unsafe {
-            D3D11CreateDevice(
-                ptr::null_mut(),
-                winapi::um::d3dcommon::D3D_DRIVER_TYPE_HARDWARE,
-                ptr::null_mut(),
-                0,
-                ptr::null(),
-                0,
-                D3D11_SDK_VERSION,
-                &mut device,
-                ptr::null_mut(),
-                &mut context,
-            )
-        };
-        if hr != 0 || device.is_null() || context.is_null() {
-            return;
-        }
-        let device = ComPtr(device);
-        let context = ComPtr(context);
-        let width = 16usize;
-        let height = 8usize;
-        let mut bgra = Vec::with_capacity(width * height * 4);
-        for _ in 0..(width * height) {
-            bgra.extend_from_slice(&[12, 98, 210, 255]);
-        }
-        let tex = unsafe {
-            create_shared_bgra_texture(device.0, context.0, width, height, &bgra)
-                .expect("upload shared BGRA snapshot texture")
-        };
-        let mut downloaded = Vec::new();
-        let dims = download_texture_bgra(tex.0 as *mut c_void, &mut downloaded)
-            .expect("download shared BGRA snapshot texture");
-        assert_eq!(dims, (width, height));
-        assert_eq!(downloaded, bgra);
-    }
-}
-
-unsafe fn create_shared_bgra_texture(
-    device: *mut ID3D11Device,
-    context: *mut ID3D11DeviceContext,
-    width: usize,
-    height: usize,
-    bgra: &[u8],
-) -> io::Result<ComPtr<ID3D11Texture2D>> {
-    let expected = width
-        .checked_mul(height)
-        .and_then(|pixels| pixels.checked_mul(4))
-        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "texture size overflow"))?;
-    if bgra.len() < expected {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "short BGRA texture buffer",
+    fn color_space_fp16_gate_matches_hdr_and_wcg_only() {
+        assert!(!Capturer::color_space_needs_fp16_duplication(
+            DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709
+        ));
+        assert!(Capturer::color_space_needs_fp16_duplication(
+            DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020
+        ));
+        assert!(Capturer::color_space_needs_fp16_duplication(
+            DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709
         ));
     }
-    let desc = D3D11_TEXTURE2D_DESC {
-        Width: width as u32,
-        Height: height as u32,
-        MipLevels: 1,
-        ArraySize: 1,
-        Format: DXGI_FORMAT_B8G8R8A8_UNORM,
-        SampleDesc: DXGI_SAMPLE_DESC {
-            Count: 1,
-            Quality: 0,
-        },
-        Usage: D3D11_USAGE_DEFAULT,
-        BindFlags: D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET,
-        CPUAccessFlags: 0,
-        MiscFlags: D3D11_RESOURCE_MISC_SHARED,
-    };
-    let data = D3D11_SUBRESOURCE_DATA {
-        pSysMem: bgra.as_ptr() as *const _,
-        SysMemPitch: (width * 4) as u32,
-        SysMemSlicePitch: 0,
-    };
-    let mut texture: *mut ID3D11Texture2D = ptr::null_mut();
-    wrap_hresult((*device).CreateTexture2D(&desc, &data, &mut texture))?;
-    (*context).Flush();
-    Ok(ComPtr(texture))
 }

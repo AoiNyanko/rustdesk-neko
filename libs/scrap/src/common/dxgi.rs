@@ -65,8 +65,8 @@ impl TraitCapturer for Capturer {
         self.inner.set_gdi()
     }
 
-    fn gdi_snapshot_frame<'a>(&'a mut self) -> io::Result<Frame<'a>> {
-        self.inner.gdi_snapshot_frame()
+    fn dxgi_diag(&self) -> Option<String> {
+        self.inner.dxgi_diag()
     }
 
     #[cfg(feature = "vram")]
