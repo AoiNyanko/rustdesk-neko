@@ -152,6 +152,10 @@ pub struct Decoder {
     #[cfg(feature = "hwcodec")]
     h265_ram: Option<HwRamDecoder>,
     #[cfg(feature = "vram")]
+    vp9_vram: Option<VRamDecoder>,
+    #[cfg(feature = "vram")]
+    av1_vram: Option<VRamDecoder>,
+    #[cfg(feature = "vram")]
     h264_vram: Option<VRamDecoder>,
     #[cfg(feature = "vram")]
     h265_vram: Option<VRamDecoder>,
@@ -588,7 +592,7 @@ impl Decoder {
         #[cfg(feature = "hwcodec")]
         let (mut vp9_ram, mut av1_ram, mut h264_ram, mut h265_ram) = (None, None, None, None);
         #[cfg(feature = "vram")]
-        let (mut h264_vram, mut h265_vram) = (None, None);
+        let (mut vp9_vram, mut av1_vram, mut h264_vram, mut h265_vram) = (None, None, None, None);
         #[cfg(feature = "mediacodec")]
         let (mut h264_media_codec, mut h265_media_codec) = (None, None);
         let mut valid = false;
@@ -604,8 +608,23 @@ impl Decoder {
                 valid = vp8.is_some();
             }
             CodecFormat::VP9 => {
+                #[cfg(feature = "vram")]
+                if !valid
+                    && enable_vram_option(false)
+                    && _luid.unwrap_or_default() != 0
+                    && VRamDecoder::try_get(format, _luid).is_some()
+                {
+                    match VRamDecoder::new(format, _luid) {
+                        Ok(v) => vp9_vram = Some(v),
+                        Err(e) => log::warn!(
+                            "create VP9 vram decoder failed, falling back to RAM/VPX: {}",
+                            e
+                        ),
+                    }
+                    valid = vp9_vram.is_some();
+                }
                 #[cfg(feature = "hwcodec")]
-                if enable_hwcodec_option() && HwRamDecoder::try_get(format).is_some() {
+                if !valid && enable_hwcodec_option() && HwRamDecoder::try_get(format).is_some() {
                     match HwRamDecoder::new_with_luid(format, _luid) {
                         Ok(v) => vp9_ram = Some(v),
                         Err(e) => log::warn!("create VP9 ram decoder failed, falling back to VPX: {}", e),
@@ -623,8 +642,23 @@ impl Decoder {
                 }
             }
             CodecFormat::AV1 => {
+                #[cfg(feature = "vram")]
+                if !valid
+                    && enable_vram_option(false)
+                    && _luid.unwrap_or_default() != 0
+                    && VRamDecoder::try_get(format, _luid).is_some()
+                {
+                    match VRamDecoder::new(format, _luid) {
+                        Ok(v) => av1_vram = Some(v),
+                        Err(e) => log::warn!(
+                            "create AV1 vram decoder failed, falling back to RAM/AOM: {}",
+                            e
+                        ),
+                    }
+                    valid = av1_vram.is_some();
+                }
                 #[cfg(feature = "hwcodec")]
-                if enable_hwcodec_option() && HwRamDecoder::try_get(format).is_some() {
+                if !valid && enable_hwcodec_option() && HwRamDecoder::try_get(format).is_some() {
                     match HwRamDecoder::new_with_luid(format, _luid) {
                         Ok(v) => av1_ram = Some(v),
                         Err(e) => log::warn!("create AV1 ram decoder failed, falling back to AOM: {}", e),
@@ -713,6 +747,10 @@ impl Decoder {
             #[cfg(feature = "hwcodec")]
             h265_ram,
             #[cfg(feature = "vram")]
+            vp9_vram,
+            #[cfg(feature = "vram")]
+            av1_vram,
+            #[cfg(feature = "vram")]
             h264_vram,
             #[cfg(feature = "vram")]
             h265_vram,
@@ -753,6 +791,32 @@ impl Decoder {
                 }
             }
             video_frame::Union::Vp9s(vp9s) => {
+                #[cfg(feature = "vram")]
+                if let Some(decoder) = &mut self.vp9_vram {
+                    match Decoder::handle_vram_video_frame(decoder, vp9s, _texture) {
+                        Ok(true) => {
+                            *chroma = Some(Chroma::I420);
+                            *_pixelbuffer = false;
+                            return Ok(true);
+                        }
+                        Ok(false) if vp9s.frames.is_empty() => {
+                            return Ok(false);
+                        }
+                        other => {
+                            log::warn!(
+                                "VP9 VRAM hardware decode unavailable ({other:?}), falling back to software VPX decoder"
+                            );
+                            self.vp9_vram = None;
+                            if self.vp9.is_none() {
+                                if let Ok(sw) = VpxDecoder::new(VpxDecoderConfig {
+                                    codec: VpxVideoCodecId::VP9,
+                                }) {
+                                    self.vp9 = Some(sw);
+                                }
+                            }
+                        }
+                    }
+                }
                 #[cfg(feature = "hwcodec")]
                 if let Some(decoder) = &mut self.vp9_ram {
                     match Decoder::handle_hwram_video_frame(decoder, vp9s, rgb, &mut self.i420) {
@@ -785,6 +849,30 @@ impl Decoder {
                 }
             }
             video_frame::Union::Av1s(av1s) => {
+                #[cfg(feature = "vram")]
+                if let Some(decoder) = &mut self.av1_vram {
+                    match Decoder::handle_vram_video_frame(decoder, av1s, _texture) {
+                        Ok(true) => {
+                            *chroma = Some(Chroma::I420);
+                            *_pixelbuffer = false;
+                            return Ok(true);
+                        }
+                        Ok(false) if av1s.frames.is_empty() => {
+                            return Ok(false);
+                        }
+                        other => {
+                            log::warn!(
+                                "AV1 VRAM hardware decode unavailable ({other:?}), falling back to software AOM decoder"
+                            );
+                            self.av1_vram = None;
+                            if self.av1.is_none() {
+                                if let Ok(sw) = AomDecoder::new() {
+                                    self.av1 = Some(sw);
+                                }
+                            }
+                        }
+                    }
+                }
                 #[cfg(feature = "hwcodec")]
                 if let Some(decoder) = &mut self.av1_ram {
                     match Decoder::handle_hwram_video_frame(decoder, av1s, rgb, &mut self.i420) {

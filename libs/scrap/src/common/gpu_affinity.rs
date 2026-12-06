@@ -678,9 +678,14 @@ pub fn remap_vram_encode_to_live_luids(
     }
     let live_luids: HashSet<i64> = live.iter().map(|a| a.luid).collect();
     let mut out = Vec::with_capacity(cached.len());
-    let mut seen: HashSet<(i64, i32, i32)> = HashSet::new();
+    let mut seen: HashSet<(i64, i32, i32, i32)> = HashSet::new();
     let mut push_unique = |item: hwcodec::vram::FeatureContext| {
-        let key = (item.luid, item.vendor.clone() as i32, item.data_format as i32);
+        let key = (
+            item.luid,
+            item.driver.clone() as i32,
+            item.vendor.clone() as i32,
+            item.data_format as i32,
+        );
         if seen.insert(key) {
             out.push(item);
         }
@@ -717,9 +722,14 @@ pub fn remap_vram_decode_to_live_luids(
     }
     let live_luids: HashSet<i64> = live.iter().map(|a| a.luid).collect();
     let mut out = Vec::with_capacity(cached.len());
-    let mut seen: HashSet<(i64, i32, i32)> = HashSet::new();
+    let mut seen: HashSet<(i64, i32, i32, i32)> = HashSet::new();
     let mut push_unique = |item: hwcodec::vram::DecodeContext| {
-        let key = (item.luid, item.vendor.clone() as i32, item.data_format as i32);
+        let key = (
+            item.luid,
+            item.driver.clone() as i32,
+            item.vendor.clone() as i32,
+            item.data_format as i32,
+        );
         if seen.insert(key) {
             out.push(item);
         }
@@ -1313,6 +1323,51 @@ mod tests {
             resolve_live_render_luid(Some(214086765), &live),
             Some(214086765)
         );
+
+        // Legacy SDK entries (Driver::NV) must not shadow Driver::FFMPEG entries during dedup.
+        let mixed_enc = vec![
+            hwcodec::vram::FeatureContext {
+                driver: hwcodec::common::Driver::NV,
+                vendor: hwcodec::common::Driver::NV,
+                luid: 79602,
+                data_format: hwcodec::common::DataFormat::H264,
+            },
+            hwcodec::vram::FeatureContext {
+                driver: hwcodec::common::Driver::FFMPEG,
+                vendor: hwcodec::common::Driver::NV,
+                luid: 79602,
+                data_format: hwcodec::common::DataFormat::H264,
+            },
+        ];
+        let remapped_mixed_enc = remap_vram_encode_to_live_luids(&mixed_enc, &live);
+        assert!(remapped_mixed_enc.iter().any(|f| {
+            f.driver == hwcodec::common::Driver::FFMPEG
+                && f.luid == 213863020
+                && f.data_format == hwcodec::common::DataFormat::H264
+        }));
+
+        let mixed_dec = vec![
+            hwcodec::vram::DecodeContext {
+                device: None,
+                driver: hwcodec::common::Driver::NV,
+                vendor: hwcodec::common::Driver::NV,
+                luid: 79602,
+                data_format: hwcodec::common::DataFormat::AV1,
+            },
+            hwcodec::vram::DecodeContext {
+                device: None,
+                driver: hwcodec::common::Driver::FFMPEG,
+                vendor: hwcodec::common::Driver::NV,
+                luid: 79602,
+                data_format: hwcodec::common::DataFormat::AV1,
+            },
+        ];
+        let remapped_mixed_dec = remap_vram_decode_to_live_luids(&mixed_dec, &live);
+        assert!(remapped_mixed_dec.iter().any(|d| {
+            d.driver == hwcodec::common::Driver::FFMPEG
+                && d.luid == 213863020
+                && d.data_format == hwcodec::common::DataFormat::AV1
+        }));
     }
 
     #[cfg(windows)]

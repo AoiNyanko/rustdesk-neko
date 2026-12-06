@@ -134,9 +134,12 @@ pub fn available() -> Vec<DecodeContext> {
         let mut vendors: Vec<i32> = vec![0; crate::vram::MAX_ADATERS];
         let mut desc_count: i32 = 0;
 
-        let data = match input.data_format {
-            H264 => buf264,
-            H265 => buf265,
+        let (data_ptr, data_len) = match input.data_format {
+            H264 => (buf264.as_ptr() as *mut u8, buf264.len() as _),
+            H265 => (buf265.as_ptr() as *mut u8, buf265.len() as _),
+            // AV1/VP9 D3D11VA capability is verified by CheckVideoDecoderFormat +
+            // avcodec_open2 inside ffmpeg_vram_new_decoder() for each adapter LUID.
+            AV1 | VP9 => (std::ptr::null_mut(), 0),
             _ => {
                 debug!("Unsupported data format: {:?}, skipping", input.data_format);
                 continue;
@@ -155,8 +158,8 @@ pub fn available() -> Vec<DecodeContext> {
                 luids.len() as _,
                 &mut desc_count,
                 input.data_format as i32,
-                data.as_ptr() as *mut u8,
-                data.len() as _,
+                data_ptr,
+                data_len,
                 excluded_luids.as_ptr(),
                 exclude_formats.as_ptr(),
                 exclude_luid_formats.len() as i32,

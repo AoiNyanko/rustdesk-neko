@@ -539,7 +539,7 @@ fn get_mime_type(codec: DataFormat) -> &'static str {
     }
 }
 
-pub const HWCODEC_PROBE_VERSION: u32 = 3;
+pub const HWCODEC_PROBE_VERSION: u32 = 4;
 
 #[derive(Debug, Default, Serialize, Deserialize, Clone)]
 pub struct HwCodecConfig {
@@ -928,6 +928,22 @@ mod decode_probe_tests {
                     adapter.luid
                 );
             }
+        }
+        #[cfg(feature = "vram")]
+        {
+            let vram_decoders = hwcodec::vram::decode::available();
+            for d in &vram_decoders {
+                println!(
+                    "PROBED_VRAM_DECODER: driver={:?} vendor={:?} format={:?} luid=0x{:X}",
+                    d.driver, d.vendor, d.data_format, d.luid
+                );
+            }
+            assert!(
+                vram_decoders
+                    .iter()
+                    .any(|d| d.data_format == DataFormat::H264),
+                "expected at least one H264 VRAM decoder"
+            );
         }
     }
 }

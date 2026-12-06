@@ -21,7 +21,7 @@ pub fn possible_support_encoders() -> Vec<InnerEncodeContext> {
 }
 
 pub fn possible_support_decoders() -> Vec<InnerDecodeContext> {
-    let codecs = vec![H264, H265];
+    let codecs = vec![H264, H265, AV1, VP9];
     let mut v = vec![];
     for codec in codecs.iter() {
         v.push(InnerDecodeContext {

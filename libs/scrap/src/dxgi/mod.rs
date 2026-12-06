@@ -56,7 +56,7 @@ pub struct Capturer {
     context: ComPtr<ID3D11DeviceContext>,
     duplication: ComPtr<IDXGIOutputDuplication>,
     fastlane: bool,
-    surface: ComPtr<IDXGISurface>,
+    mapped_via_fastlane: bool,
     texture: ComPtr<ID3D11Texture2D>,
     staging_texture: ComPtr<ID3D11Texture2D>,
     staging_desc: (UINT, UINT, DXGI_FORMAT),
@@ -77,6 +77,8 @@ pub struct Capturer {
     last_present_time: i64,
     last_accumulated_frames: UINT,
     acquire_would_block_count: u32,
+    last_tail_step: &'static str,
+    last_tail_hr: HRESULT,
 }
 
 impl Capturer {
@@ -195,7 +197,7 @@ impl Capturer {
             duplication: ComPtr(duplication),
             fastlane: desc.DesktopImageInSystemMemory == TRUE
                 && desc.ModeDesc.Format != DXGI_FORMAT_R16G16B16A16_FLOAT,
-            surface: ComPtr(ptr::null_mut()),
+            mapped_via_fastlane: false,
             texture: ComPtr(ptr::null_mut()),
             staging_texture: ComPtr(ptr::null_mut()),
             staging_desc: (0, 0, 0),
@@ -217,6 +219,8 @@ impl Capturer {
             last_present_time: 0,
             last_accumulated_frames: 0,
             acquire_would_block_count: 0,
+            last_tail_step: "none",
+            last_tail_hr: S_OK,
         })
     }
 
@@ -510,12 +514,13 @@ impl Capturer {
             return Err(io::ErrorKind::AddrNotAvailable.into());
         }
         let mut frame = ptr::null_mut();
-        #[allow(invalid_value)]
-        let mut info = mem::MaybeUninit::uninit().assume_init();
+        let mut info: DXGI_OUTDUPL_FRAME_INFO = mem::zeroed();
 
         let hr = (*self.duplication.0).AcquireNextFrame(timeout, &mut info, &mut frame);
         self.last_acquire_hr = hr;
         if hr != S_OK {
+            self.last_tail_step = "acquire";
+            self.last_tail_hr = hr;
             if hr == DXGI_ERROR_WAIT_TIMEOUT {
                 self.acquire_would_block_count = self.acquire_would_block_count.saturating_add(1);
             }
@@ -526,40 +531,81 @@ impl Capturer {
         self.last_present_time = *info.LastPresentTime.QuadPart();
         self.last_accumulated_frames = info.AccumulatedFrames;
 
-        if self.last_present_time == 0 {
+        if self.last_accumulated_frames == 0 || self.last_present_time == 0 {
+            self.last_tail_step = "zero_present";
+            self.last_tail_hr = S_OK;
             self.acquire_would_block_count = self.acquire_would_block_count.saturating_add(1);
             return Err(std::io::ErrorKind::WouldBlock.into());
         }
 
-        #[allow(invalid_value)]
-        let mut rect = mem::MaybeUninit::uninit().assume_init();
         if self.fastlane {
-            wrap_hresult((*self.duplication.0).MapDesktopSurface(&mut rect))?;
-            self.frame_state = FrameState::Mapped;
-        } else {
-            self.surface = ComPtr(self.ohgodwhat(frame.0)?);
-            wrap_hresult((*self.surface.0).Map(&mut rect, DXGI_MAP_READ))?;
-            self.frame_state = FrameState::Mapped;
+            let mut rect: DXGI_MAPPED_RECT = mem::zeroed();
+            let map_hr = (*self.duplication.0).MapDesktopSurface(&mut rect);
+            if map_hr == S_OK && !rect.pBits.is_null() && rect.Pitch > 0 {
+                self.frame_state = FrameState::Mapped;
+                self.mapped_via_fastlane = true;
+                self.last_tail_step = "ok_fastlane";
+                self.last_tail_hr = S_OK;
+                return Ok((rect.pBits, rect.Pitch));
+            }
+            hbb_common::log::warn!(
+                "DXGI MapDesktopSurface failed (hr={:#x}, pitch={}, null_bits={}), disabling fastlane and falling back to staging readback",
+                map_hr as u32,
+                rect.Pitch,
+                rect.pBits.is_null()
+            );
+            self.fastlane = false;
         }
-        Ok((rect.pBits, rect.Pitch))
+
+        self.copy_to_staging(frame.0)?;
+        let mut mapped: D3D11_MAPPED_SUBRESOURCE = mem::zeroed();
+        let map_hr = (*self.context.0).Map(
+            self.staging_texture.0 as *mut _,
+            0,
+            D3D11_MAP_READ,
+            0,
+            &mut mapped,
+        );
+        if map_hr != S_OK || mapped.pData.is_null() || mapped.RowPitch == 0 {
+            self.last_tail_step = "map_staging";
+            self.last_tail_hr = map_hr;
+            return wrap_hresult(if map_hr != S_OK { map_hr } else { E_FAIL })
+                .map(|_| unreachable!());
+        }
+        self.frame_state = FrameState::Mapped;
+        self.mapped_via_fastlane = false;
+        self.last_tail_step = "ok_staging";
+        self.last_tail_hr = S_OK;
+        Ok((mapped.pData as *const u8, mapped.RowPitch as i32))
     }
 
-    // copy from GPU memory to system memory
-    unsafe fn ohgodwhat(&mut self, frame: *mut IDXGIResource) -> io::Result<*mut IDXGISurface> {
+    // copy from GPU memory to CPU-readable staging texture
+    unsafe fn copy_to_staging(&mut self, frame: *mut IDXGIResource) -> io::Result<()> {
         let mut texture: *mut ID3D11Texture2D = ptr::null_mut();
-        (*frame).QueryInterface(
+        let qi_hr = (*frame).QueryInterface(
             &IID_ID3D11Texture2D,
             &mut texture as *mut *mut _ as *mut *mut _,
         );
+        if qi_hr != S_OK || texture.is_null() {
+            self.last_tail_step = "qi_tex";
+            self.last_tail_hr = qi_hr;
+            return wrap_hresult(if qi_hr != S_OK { qi_hr } else { E_NOINTERFACE });
+        }
         let texture = ComPtr(texture);
 
-        #[allow(invalid_value)]
-        let mut texture_desc = mem::MaybeUninit::uninit().assume_init();
+        let mut texture_desc: D3D11_TEXTURE2D_DESC = mem::zeroed();
         (*texture.0).GetDesc(&mut texture_desc);
 
         let mut source = texture.0;
         if texture_desc.Format == DXGI_FORMAT_R16G16B16A16_FLOAT {
-            source = self.tonemap(texture.0, &texture_desc)?;
+            source = match self.tonemap(texture.0, &texture_desc) {
+                Ok(converted) => converted,
+                Err(err) => {
+                    self.last_tail_step = "tonemap";
+                    self.last_tail_hr = E_FAIL;
+                    return Err(err);
+                }
+            };
             (*source).GetDesc(&mut texture_desc);
         }
 
@@ -571,25 +617,27 @@ impl Capturer {
             texture_desc.MiscFlags = 0;
 
             let mut readable = ptr::null_mut();
-            wrap_hresult((*self.device.0).CreateTexture2D(
+            let create_hr = (*self.device.0).CreateTexture2D(
                 &mut texture_desc,
                 ptr::null(),
                 &mut readable,
-            ))?;
+            );
+            if create_hr != S_OK || readable.is_null() {
+                self.last_tail_step = "create_staging";
+                self.last_tail_hr = create_hr;
+                return wrap_hresult(if create_hr != S_OK {
+                    create_hr
+                } else {
+                    E_FAIL
+                });
+            }
             (*readable).SetEvictionPriority(DXGI_RESOURCE_PRIORITY_MAXIMUM);
             self.staging_texture = ComPtr(readable);
             self.staging_desc = need_desc;
         }
 
-        let mut surface = ptr::null_mut();
-        (*self.staging_texture.0).QueryInterface(
-            &IID_IDXGISurface,
-            &mut surface as *mut *mut _ as *mut *mut _,
-        );
-
         (*self.context.0).CopyResource(self.staging_texture.0 as *mut _, source as *mut _);
-
-        Ok(surface)
+        Ok(())
     }
 
     pub fn frame<'a>(&'a mut self, timeout: UINT) -> io::Result<Frame<'a>> {
@@ -608,13 +656,16 @@ impl Capturer {
 
     pub fn dxgi_diag(&self) -> Option<String> {
         Some(format!(
-            "dup={}, color_space={:?}, last_hr={:#x}, last_present={}, accum_frames={}, would_block={}, output_tex={}",
+            "dup={}, color_space={:?}, fastlane={}, last_hr={:#x}, last_present={}, accum_frames={}, would_block={}, step={}, tail_hr={:#x}, output_tex={}",
             self.dup_mode,
             self.output_color_space,
+            self.fastlane,
             self.last_acquire_hr as u32,
             self.last_present_time,
             self.last_accumulated_frames,
             self.acquire_would_block_count,
+            self.last_tail_step,
+            self.last_tail_hr as u32,
             self.output_texture,
         ))
     }
@@ -689,12 +740,13 @@ impl Capturer {
             }
             self.release_frame()?;
             let mut frame = ptr::null_mut();
-            #[allow(invalid_value)]
-            let mut info = mem::MaybeUninit::uninit().assume_init();
+            let mut info: DXGI_OUTDUPL_FRAME_INFO = mem::zeroed();
 
             let hr = (*self.duplication.0).AcquireNextFrame(timeout, &mut info, &mut frame);
             self.last_acquire_hr = hr;
             if hr != S_OK {
+                self.last_tail_step = "acquire";
+                self.last_tail_hr = hr;
                 if hr == DXGI_ERROR_WAIT_TIMEOUT {
                     self.acquire_would_block_count =
                         self.acquire_would_block_count.saturating_add(1);
@@ -707,17 +759,27 @@ impl Capturer {
             self.last_accumulated_frames = info.AccumulatedFrames;
 
             if self.last_accumulated_frames == 0 || self.last_present_time == 0 {
+                self.last_tail_step = "zero_present";
+                self.last_tail_hr = S_OK;
                 self.acquire_would_block_count = self.acquire_would_block_count.saturating_add(1);
                 return Err(std::io::ErrorKind::WouldBlock.into());
             }
 
             let mut texture: *mut ID3D11Texture2D = ptr::null_mut();
-            (*frame.0).QueryInterface(
+            let qi_hr = (*frame.0).QueryInterface(
                 &IID_ID3D11Texture2D,
                 &mut texture as *mut *mut _ as *mut *mut _,
             );
+            if qi_hr != S_OK || texture.is_null() {
+                self.last_tail_step = "qi_tex";
+                self.last_tail_hr = qi_hr;
+                return wrap_hresult(if qi_hr != S_OK { qi_hr } else { E_NOINTERFACE })
+                    .map(|_| unreachable!());
+            }
             let texture = ComPtr(texture);
             self.texture = texture;
+            self.last_tail_step = "ok_tex";
+            self.last_tail_hr = S_OK;
 
             let mut frame_desc: D3D11_TEXTURE2D_DESC = mem::zeroed();
             (*self.texture.0).GetDesc(&mut frame_desc);
@@ -1262,13 +1324,15 @@ impl Capturer {
         // cleanup, but still attempt ReleaseFrame if unmapping fails.
         unsafe {
             if self.frame_state == FrameState::Mapped {
-                let result = if self.fastlane {
+                let result = if self.mapped_via_fastlane {
                     wrap_hresult((*self.duplication.0).UnMapDesktopSurface())
-                } else if !self.surface.is_null() {
-                    wrap_hresult((*self.surface.0).Unmap())
+                } else if !self.staging_texture.is_null() && !self.context.is_null() {
+                    (*self.context.0).Unmap(self.staging_texture.0 as *mut _, 0);
+                    Ok(())
                 } else {
                     Ok(())
                 };
+                self.mapped_via_fastlane = false;
                 self.frame_state = FrameState::Acquired;
                 if let Err(err) = result {
                     first_error = Some(err);
@@ -2006,5 +2070,79 @@ mod texture_scale_tests {
         assert!(Capturer::color_space_needs_fp16_duplication(
             DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709
         ));
+    }
+
+    #[test]
+    fn staging_readback_maps_and_unmaps_via_device_context() {
+        unsafe {
+            let mut raw_device: *mut ID3D11Device = ptr::null_mut();
+            let mut raw_context: *mut ID3D11DeviceContext = ptr::null_mut();
+            assert_eq!(
+                D3D11CreateDevice(
+                    ptr::null_mut(),
+                    D3D_DRIVER_TYPE_HARDWARE,
+                    ptr::null_mut(),
+                    D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+                    ptr::null(),
+                    0,
+                    D3D11_SDK_VERSION,
+                    &mut raw_device,
+                    ptr::null_mut(),
+                    &mut raw_context,
+                ),
+                S_OK
+            );
+            let device = ComPtr(raw_device);
+            let context = ComPtr(raw_context);
+            let texels = [11u8, 22, 33, 255].repeat(8 * 8);
+            let mut desc = D3D11_TEXTURE2D_DESC {
+                Width: 8,
+                Height: 8,
+                MipLevels: 1,
+                ArraySize: 1,
+                Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                SampleDesc: DXGI_SAMPLE_DESC {
+                    Count: 1,
+                    Quality: 0,
+                },
+                Usage: D3D11_USAGE_DEFAULT,
+                BindFlags: 0,
+                CPUAccessFlags: 0,
+                MiscFlags: 0,
+            };
+            let init = D3D11_SUBRESOURCE_DATA {
+                pSysMem: texels.as_ptr() as _,
+                SysMemPitch: 8 * 4,
+                SysMemSlicePitch: 0,
+            };
+            let mut raw_src: *mut ID3D11Texture2D = ptr::null_mut();
+            assert_eq!((*device.0).CreateTexture2D(&desc, &init, &mut raw_src), S_OK);
+            let src = ComPtr(raw_src);
+
+            desc.Usage = D3D11_USAGE_STAGING;
+            desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+            let mut raw_staging: *mut ID3D11Texture2D = ptr::null_mut();
+            assert_eq!(
+                (*device.0).CreateTexture2D(&desc, ptr::null(), &mut raw_staging),
+                S_OK
+            );
+            let staging = ComPtr(raw_staging);
+            (*context.0).CopyResource(staging.0 as *mut _, src.0 as *mut _);
+
+            let mut mapped: D3D11_MAPPED_SUBRESOURCE = mem::zeroed();
+            assert_eq!(
+                (*context.0).Map(staging.0 as *mut _, 0, D3D11_MAP_READ, 0, &mut mapped),
+                S_OK
+            );
+            assert!(!mapped.pData.is_null());
+            assert!(mapped.RowPitch >= 8 * 4);
+            let first_row = slice::from_raw_parts(mapped.pData as *const u8, 8 * 4);
+            assert_eq!(&first_row[0..4], &[11, 22, 33, 255]);
+            (*context.0).Unmap(staging.0 as *mut _, 0);
+            drop(staging);
+            drop(src);
+            drop(context);
+            drop(device);
+        }
     }
 }

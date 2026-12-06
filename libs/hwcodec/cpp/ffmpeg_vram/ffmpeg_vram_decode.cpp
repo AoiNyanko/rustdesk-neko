@@ -59,6 +59,12 @@ public:
     case H265:
       name_ = "hevc";
       break;
+    case AV1:
+      name_ = "av1";
+      break;
+    case VP9:
+      name_ = "vp9";
+      break;
     default:
       LOG_ERROR(std::string("unsupported data format"));
       break;
@@ -134,6 +140,8 @@ public:
     }
 
     c_->flags |= AV_CODEC_FLAG_LOW_DELAY;
+    c_->thread_count = 1;
+    c_->thread_type = FF_THREAD_SLICE;
     hw_device_ctx_ = av_hwdevice_ctx_alloc(device_type_);
     if (!hw_device_ctx_) {
       LOG_ERROR(std::string("av_hwdevice_ctx_create failed"));
@@ -403,9 +411,13 @@ extern "C" int ffmpeg_vram_test_decode(int64_t *outLuids, int32_t *outVendors,
             ffmpeg_vram_destroy_decoder);
         if (!p)
           continue;
-        auto start = util::now();
-        bool succ = ffmpeg_vram_decode(p.get(), data, length, nullptr, nullptr) == 0;
-        int64_t elapsed = util::elapsed_ms(start);
+        bool succ = true;
+        int64_t elapsed = 0;
+        if (data && length > 0) {
+          auto start = util::now();
+          succ = ffmpeg_vram_decode(p.get(), data, length, nullptr, nullptr) == 0;
+          elapsed = util::elapsed_ms(start);
+        }
         if (succ && elapsed < TEST_TIMEOUT_MS) {
           outLuids[count] = LUID(adapter.get()->desc1_);
           outVendors[count] = (int32_t)vendorMap.driver_vendor;  // Map adapter vendor to driver vendor

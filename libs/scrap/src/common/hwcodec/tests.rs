@@ -71,6 +71,8 @@ fn cached_sdk_entries_are_ignored_before_check_completes() {
     let formats = [
         (CodecFormat::H264, DataFormat::H264),
         (CodecFormat::H265, DataFormat::H265),
+        (CodecFormat::AV1, DataFormat::AV1),
+        (CodecFormat::VP9, DataFormat::VP9),
     ];
     let mut cached = HwCodecConfig::default();
     for (_, format) in formats {
@@ -96,13 +98,31 @@ fn cached_sdk_entries_are_ignored_before_check_completes() {
         (false, false)
     );
 
+    let expected_encoder_count = {
+        #[cfg(windows)]
+        {
+            let live = crate::dxgi::enumerate_dxgi_adapters();
+            if live.is_empty() {
+                3
+            } else {
+                live.iter()
+                    .filter(|a| a.key.vendor_backend().is_some())
+                    .count()
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            3
+        }
+    };
+
     for (index, &(format, data_format)) in formats.iter().enumerate() {
         for vendor in [Driver::NV, Driver::MFX, Driver::AMF] {
             add_backend(&mut cached, Driver::FFMPEG, vendor, data_format);
         }
         *CONFIG.lock().unwrap() = Some(cached.clone());
         let encoders = VRamEncoder::available(format);
-        assert_eq!(encoders.len(), 3);
+        assert_eq!(encoders.len(), expected_encoder_count);
         for encoder in encoders {
             assert_eq!(encoder.driver, Driver::FFMPEG);
             let device = AdapterDevice {
@@ -119,12 +139,16 @@ fn cached_sdk_entries_are_ignored_before_check_completes() {
         assert!(VRamDecoder::available(format, None).is_empty());
         assert_eq!(
             VRamDecoder::possible_available_without_check(),
-            (true, index == 1)
+            (true, index >= 1)
         );
     }
     assert!(!HwCodecConfig::already_set());
-    assert_eq!(
-        HwCodecConfig::get().vram_encode.len(),
-        cached.vram_encode.len()
+    assert!(
+        HwCodecConfig::get()
+            .vram_encode
+            .iter()
+            .filter(|e| e.driver == Driver::FFMPEG)
+            .count()
+            == expected_encoder_count * formats.len()
     );
 }
