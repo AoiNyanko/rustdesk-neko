@@ -12,6 +12,7 @@ use base::config::keys;
 #[cfg(not(feature = "flutter"))]
 use base::fs;
 use base::message_proto::*;
+
 #[cfg(feature = "flutter")]
 use bytes::Bytes;
 use hbb_common::{
@@ -484,12 +485,119 @@ impl<T: InvokeUiSession> Session<T> {
     }
 
     pub fn save_custom_image_quality(&self, custom_image_quality: i32) {
+        self.clear_custom_video_policy();
         let msg = self
             .lc
             .write()
             .unwrap()
             .save_custom_image_quality(custom_image_quality);
         self.send(Data::Message(msg));
+    }
+
+    pub fn request_custom_video_policy(&self, request_id: &str, json: &str) -> String {
+        let value = json
+            .trim()
+            .strip_prefix('{')
+            .and_then(|value| value.strip_suffix('}'))
+            .unwrap_or("");
+        let number = |key: &str| {
+            value.split(',').find_map(|item| {
+                let (name, number) = item.split_once(':')?;
+                (name.trim().trim_matches('"') == key)
+                    .then(|| number.trim().parse::<u32>().ok())
+                    .flatten()
+            })
+        };
+        let policy = match (
+            number("target_bitrate_kbps"),
+            number("reference_bitrate_kbps"),
+            number("min_fps"),
+            number("max_fps"),
+        ) {
+            (Some(target), Some(reference), Some(min_fps), Some(max_fps)) => {
+                match crate::server::bitrate_policy::CustomVideoPolicy::bounded(
+                    target,
+                    reference,
+                    min_fps,
+                    max_fps,
+                ) {
+                    Ok(policy) => policy,
+                    Err(error) => {
+                        log::warn!("Invalid custom video policy: {error}");
+                        return error.to_string();
+                    }
+                }
+            }
+            _ => {
+                log::warn!("Invalid custom video policy: fields are incomplete");
+                return "custom video policy fields are incomplete or invalid".to_owned();
+            }
+        };
+        let request = format!(
+            "rustdesk-video-policy-v1|{request_id}|{}|{}|{}|{}",
+            policy.target_bitrate_kbps,
+            policy.reference_bitrate_kbps,
+            policy.min_fps,
+            policy.max_fps
+        );
+        let mut option = OptionMessage::new();
+        option.custom_video_policy_request = request;
+        let mut misc = Misc::new();
+        misc.set_option(option);
+        let mut msg = Message::new();
+        msg.set_misc(misc);
+        self.send(Data::Message(msg));
+        String::new()
+    }
+
+    pub fn save_custom_video_policy(&self, policy: crate::server::bitrate_policy::CustomVideoPolicy) {
+        let mut config = self.load_config();
+        config.image_quality = "custom".to_owned();
+        config.options.insert(
+            "custom-video-policy".to_owned(),
+            serde_json::json!({
+                "target_bitrate_kbps": policy.target_bitrate_kbps,
+                "reference_bitrate_kbps": policy.reference_bitrate_kbps,
+                "min_fps": policy.min_fps,
+                "max_fps": policy.max_fps,
+            })
+            .to_string(),
+        );
+        config
+            .options
+            .insert("custom-fps".to_owned(), policy.max_fps.to_string());
+        config
+            .options
+            .insert("custom-fps-min".to_owned(), policy.min_fps.to_string());
+        self.save_config(config);
+        let mut video_policy = VideoPolicy::new();
+        video_policy.target_bitrate_kbps = policy.target_bitrate_kbps;
+        video_policy.reference_bitrate_kbps = policy.reference_bitrate_kbps;
+        video_policy.min_fps = policy.min_fps;
+        video_policy.max_fps = policy.max_fps;
+        video_policy.rate_control =
+            video_policy::RateControl::CONSTRAINED_VBR.into();
+        video_policy.adaptive = true;
+        let mut option = OptionMessage::new();
+        option.image_quality = ImageQuality::NotSet.into();
+        option.video_policy = hbb_common::protobuf::MessageField::some(video_policy);
+        let mut misc = Misc::new();
+        misc.set_option(option);
+        let mut msg = Message::new();
+        msg.set_misc(misc);
+        self.send(Data::Message(msg));
+    }
+
+    fn clear_custom_video_policy(&self) {
+        let mut config = self.load_config();
+        if config.options.remove("custom-video-policy").is_none() {
+            return;
+        }
+        config.options.remove("custom-fps-min");
+        self.save_config(config);
+        if let Some(msg) = self.lc.write().unwrap().save_image_quality("balanced".to_owned()) {
+            self.send(Data::Message(msg));
+        }
     }
 
     pub fn save_image_quality(&self, value: String) {
@@ -634,6 +742,18 @@ impl<T: InvokeUiSession> Session<T> {
     }
 
     pub fn get_option(&self, k: String) -> String {
+        if k.eq("custom-video-policy") {
+            return self.lc.read().unwrap().get_option(&k);
+        }
+        if k.starts_with("custom-video-policy-") {
+            let raw = self.lc.read().unwrap().get_option(&k);
+            let key = k.trim_start_matches("custom-video-policy-");
+            return serde_json::from_str::<serde_json::Value>(&raw)
+                .ok()
+                .and_then(|value| value.get(key).cloned())
+                .map(|value| value.to_string())
+                .unwrap_or_default();
+        }
         if k.eq("remote_dir") {
             return self.lc.read().unwrap().get_remote_dir();
         }
@@ -650,6 +770,18 @@ impl<T: InvokeUiSession> Session<T> {
     }
 
     pub fn set_option(&self, k: String, mut v: String) {
+        if k.eq("custom-video-policy") {
+            if v.trim().is_empty() {
+                self.clear_custom_video_policy();
+            } else if let Some(Ok(policy)) =
+                crate::server::parse_custom_video_policy("custom-video-policy", &v)
+            {
+                self.save_custom_video_policy(policy);
+            } else {
+                log::warn!("Invalid custom video policy");
+            }
+            return;
+        }
         if k.eq("hot-switch-transport") {
             let policy = crate::stream_transport::TransportPolicy::parse_compact(&v);
             self.send(Data::HotSwitchTransport(policy));
@@ -676,6 +808,13 @@ impl<T: InvokeUiSession> Session<T> {
             v = lc.get_all_remote_dir(v);
         }
         let stream_profile_changed = k.eq("stream-profile");
+        if k.eq("custom-fps") || k.eq("custom-fps-min") {
+            v = v
+                .trim()
+                .parse::<u32>()
+                .map(|value| value.clamp(1, 240).to_string())
+                .unwrap_or(v);
+        }
         lc.set_option(k, v);
         drop(lc);
         if stream_profile_changed {
@@ -1837,6 +1976,7 @@ pub trait InvokeUiSession: Send + Sync + Clone + 'static + Sized + Default {
     fn handle_screenshot_resp(&self, sid: String, msg: String);
     fn handle_terminal_response(&self, response: TerminalResponse);
     fn handle_gamepad_feedback(&self, _fb: GamepadFeedback) {}
+    fn handle_custom_policy_reply(&self, _reply: &VideoBudgetUpdate) {}
 }
 
 impl<T: InvokeUiSession> Deref for Session<T> {

@@ -43,6 +43,7 @@ pub mod convert;
 pub mod gpu_affinity;
 #[cfg(feature = "hwcodec")]
 pub mod hwcodec;
+pub use codec::calc_legacy_bitrate;
 #[cfg(feature = "mediacodec")]
 pub mod mediacodec;
 pub mod vpxcodec;

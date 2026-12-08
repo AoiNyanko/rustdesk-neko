@@ -17,9 +17,9 @@ const RESOLUTION_WINDOW_SAMPLES: usize = 15;
 /// Warm-up samples before allowing a resolution tier transition (UU 5-sample gate).
 const RESOLUTION_WARMUP_SAMPLES: usize = 5;
 /// Emergency loss threshold (5% = 50,000 ppm) -> immediate x0.70 bitrate drop (Sunshine).
-const EMERGENCY_LOSS_PPM: u32 = 50_000;
+pub(super) const EMERGENCY_LOSS_PPM: u32 = 50_000;
 /// Moderate loss threshold (2% = 20,000 ppm) -> x0.90 bitrate drop (Sunshine).
-const MODERATE_LOSS_PPM: u32 = 20_000;
+pub(super) const MODERATE_LOSS_PPM: u32 = 20_000;
 /// Healthy loss threshold (0.5% = 5,000 ppm) for probe-up ticks (Sunshine).
 const HEALTHY_LOSS_PPM: u32 = 5_000;
 /// Consecutive healthy ticks before gentle probe-up (5 seconds, Sunshine).
@@ -28,7 +28,7 @@ const PROBE_UP_STABLE_TICKS: u8 = 5;
 const MODERATE_RTT_INFLATION_MS: u32 = 60;
 const SEVERE_RTT_INFLATION_MS: u32 = 120;
 /// Sustained decode/send queue thresholds (never trigger on 1 transient buffered frame!).
-const MODERATE_QUEUE_FRAMES: u32 = 4;
+pub(super) const MODERATE_QUEUE_FRAMES: u32 = 4;
 const SEVERE_QUEUE_FRAMES: u32 = 7;
 /// Soft floor: keep 1080p unless estimated bandwidth collapses below 720p ceiling (< 3 Mbps).
 const SOFT_1080P_FLOOR_KBPS: u32 = 3_000;

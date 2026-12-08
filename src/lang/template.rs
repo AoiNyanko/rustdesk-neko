@@ -829,5 +829,9 @@ pub static ref T: std::collections::HashMap<&'static str, &'static str> =
         ("username-login-disabled-oidc-unavailable", ""),
         ("Prefer GameViewer VHID for game mouse", ""),
         ("gameviewer-vhid-risk-tip", ""),
-    ].iter().cloned().collect();
+        ("Maximum FPS", ""),
+        ("Target bitrate (kb/s)", ""),
+        ("Reference bitrate (kb/s)", ""),
+        ("Minimum FPS", ""),
+        ("custom-policy-legacy-host-tip", ""),    ].iter().cloned().collect();
 }

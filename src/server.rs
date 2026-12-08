@@ -74,7 +74,9 @@ mod connection;
 mod login_failure_check;
 pub(crate) mod port_forward_mux;
 pub mod display_service;
+pub mod bitrate_policy;
 pub mod stream_profile;
+mod stream_budget;
 #[cfg(windows)]
 pub mod portable_service;
 mod service;
@@ -83,6 +85,31 @@ pub mod video_service;
 
 #[cfg(all(target_os = "windows", feature = "flutter"))]
 pub mod printer_service;
+
+pub fn parse_custom_video_policy(
+    key: &str,
+    value: &str,
+) -> Option<ResultType<bitrate_policy::CustomVideoPolicy>> {
+    if key != "custom-video-policy" {
+        return None;
+    }
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        return Some(Ok(bitrate_policy::CustomVideoPolicy::bounded(
+            3_000, 5_000, 5, 60,
+        )
+        .unwrap_or_else(|_| unreachable!())));
+    }
+    let values = trimmed.split(',').collect::<Vec<_>>();
+    if values.len() != 4 {
+        return Some(Err(hbb_common::anyhow::anyhow!(
+            "custom video policy needs target, reference, minimum FPS and maximum FPS"
+        )));
+    }
+    Some(bitrate_policy::CustomVideoPolicy::parse(
+        values[0], values[1], values[2], values[3],
+    ))
+}
 
 pub type Childs = Arc<Mutex<Vec<std::process::Child>>>;
 type ConnMap = HashMap<i32, ConnInner>;

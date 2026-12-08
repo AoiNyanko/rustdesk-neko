@@ -587,6 +587,75 @@ pub fn session_set_custom_fps(session_id: SessionID, fps: i32) {
     }
 }
 
+pub fn session_request_custom_video_policy(
+    session_id: SessionID,
+    request_id: String,
+    json: String,
+) -> String {
+    let Some(session) = sessions::get_session_by_session_id(&session_id) else {
+        return "session is unavailable".to_owned();
+    };
+    session.request_custom_video_policy(&request_id, &json)
+}
+
+pub fn session_set_custom_video_policy(session_id: SessionID, json: String) -> String {
+    let Some(session) = sessions::get_session_by_session_id(&session_id) else {
+        return "session is unavailable".to_owned();
+    };
+    let value = json
+        .trim()
+        .strip_prefix('{')
+        .and_then(|value| value.strip_suffix('}'))
+        .unwrap_or("");
+    let number = |key: &str| {
+        value.split(',').find_map(|item| {
+            let (name, number) = item.split_once(':')?;
+            (name.trim().trim_matches('"') == key)
+                .then(|| number.trim().parse::<u32>().ok())
+                .flatten()
+        })
+    };
+    let policy = match (
+        number("target_bitrate_kbps"),
+        number("reference_bitrate_kbps"),
+        number("min_fps"),
+        number("max_fps"),
+    ) {
+        (Some(target), Some(reference), Some(min_fps), Some(max_fps)) => {
+            match crate::server::bitrate_policy::CustomVideoPolicy::bounded(
+                target,
+                reference,
+                min_fps,
+                max_fps,
+            ) {
+                Ok(policy) => policy,
+                Err(error) => return error.to_string(),
+            }
+        }
+        _ => {
+            return "custom video policy fields are incomplete or invalid".to_owned();
+        }
+    };
+    session.save_custom_video_policy(policy);
+    String::new()
+}
+
+pub fn session_get_custom_video_policy_snapshot(session_id: SessionID) -> String {
+    if let Some(session) = sessions::get_session_by_session_id(&session_id) {
+        session.get_option("custom-video-policy".to_owned())
+    } else {
+        String::new()
+    }
+}
+
+pub fn session_get_custom_video_policy(session_id: SessionID, key: String) -> String {
+    if let Some(session) = sessions::get_session_by_session_id(&session_id) {
+        session.get_option(format!("custom-video-policy-{key}"))
+    } else {
+        String::new()
+    }
+}
+
 pub fn session_get_trackpad_speed(session_id: SessionID) -> Option<i32> {
     if let Some(session) = sessions::get_session_by_session_id(&session_id) {
         Some(session.get_trackpad_speed())

@@ -1170,6 +1170,30 @@ impl Quality {
     }
 }
 
+pub fn calc_legacy_bitrate(width: usize, height: usize, ratio: f32, h264: bool) -> u32 {
+    let base = base_bitrate(width as _, height as _) as f32 * ratio;
+    let threshold = 2000.0;
+    let decay_rate = 0.001;
+    let factor: f32 = if cfg!(target_os = "android") {
+        if base > threshold {
+            1.0 + 4.0 / (1.0 + (base - threshold) * decay_rate)
+        } else {
+            5.0
+        }
+    } else if h264 {
+        if base > threshold {
+            1.0 + 1.0 / (1.0 + (base - threshold) * decay_rate)
+        } else {
+            2.0
+        }
+    } else if base > threshold {
+        1.0 + 0.5 / (1.0 + (base - threshold) * decay_rate)
+    } else {
+        1.5
+    };
+    (base * factor) as u32
+}
+
 pub fn base_bitrate(width: u32, height: u32) -> u32 {
     const RESOLUTION_PRESETS: &[(u32, u32, u32)] = &[
         (640, 480, 400),     // VGA, 307k pixels

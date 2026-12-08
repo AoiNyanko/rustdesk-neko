@@ -316,7 +316,18 @@ const double kDesktopFileTransferHeaderHeight = 25.0;
 
 const double kMinFps = 5;
 const double kDefaultFps = 30;
-const double kMaxFps = 120;
+const double kMaxFps = 240;
+
+const int kMinCustomBitrateKbps = 200;
+const int kMaxCustomBitrateKbps = 100000;
+const int kDefaultCustomBitrateKbps = 5000;
+const int kDefaultReferenceBitrateKbps = 5000;
+const int kMinCustomFps = 5;
+const int kDefaultCustomMinFps = 15;
+const int kDefaultCustomMaxFps = 60;
+const int kMaxCustomFps = 240;
+const String kOptionCustomVideoPolicy = 'custom-video-policy';
+const String kOptionCustomFpsMin = 'custom-fps-min';
 
 const double kMinQuality = 10;
 const double kDefaultQuality = 50;

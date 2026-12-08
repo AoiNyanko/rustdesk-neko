@@ -2348,12 +2348,18 @@ impl<T: InvokeUiSession> Remote<T> {
                 v.fps_control.inactive_counter = 0;
             }
         });
+        // A policy saves its requested floor as custom-fps-min. The 1 Hz decoder-side FPS
+        // guard must not take a network-reduced cap below that floor.
+        let policy_min_fps = self.handler.get_option("custom-fps-min".to_owned());
+        let policy_min_fps = policy_min_fps.parse::<i32>().ok().filter(|fps| *fps >= 5);
         let custom_fps = self.handler.lc.read().unwrap().custom_fps.clone();
-        let custom_fps = custom_fps.lock().unwrap().clone();
-        let mut custom_fps = custom_fps.unwrap_or(30);
-        if custom_fps < 5 || custom_fps > 120 {
-            custom_fps = 30;
-        }
+        let custom_fps = *custom_fps.lock().unwrap();
+        let custom_fps = custom_fps.unwrap_or(30) as usize;
+        let custom_fps = if (5..=240).contains(&custom_fps) {
+            custom_fps
+        } else {
+            30
+        };
         let inactive_threshold = 15;
         let max_queue_len = self
             .video_threads
@@ -2380,9 +2386,7 @@ impl<T: InvokeUiSession> Remote<T> {
         } else {
             min_decode_fps
         };
-        if limited_fps > custom_fps {
-            limited_fps = custom_fps;
-        }
+        limited_fps = limited_fps.min(custom_fps);
         let last_auto_fps = self.last_auto_fps;
         let displays = self.video_threads.keys().cloned().collect::<Vec<_>>();
         let mut fps_trending = |display: usize| {
@@ -2390,7 +2394,7 @@ impl<T: InvokeUiSession> Remote<T> {
             let ctl = &mut thread.fps_control;
             let len = thread.video_queue.read().unwrap().len();
             let decode_fps = thread.decode_fps.read().unwrap().clone()?;
-            let last_auto_fps = last_auto_fps.clone().unwrap_or(custom_fps as _);
+            let last_auto_fps = last_auto_fps.unwrap_or(custom_fps);
             if ctl.inactive_counter > inactive_threshold {
                 return None;
             }
@@ -2417,6 +2421,9 @@ impl<T: InvokeUiSession> Remote<T> {
             let mut auto_fps = limited_fps;
             if should_decrease && limited_fps < max_queue_len {
                 auto_fps = limited_fps / 2;
+            }
+            if let Some(min_fps) = policy_min_fps {
+                auto_fps = auto_fps.max((min_fps as usize).min(custom_fps));
             }
             if auto_fps < 1 {
                 auto_fps = 1;
@@ -3334,6 +3341,31 @@ impl<T: InvokeUiSession> Remote<T> {
                     Some(misc::Union::StreamConfig(config)) => {
                         log::info!("remote accepted stream config: display={} size={}x{}", config.display, config.width, config.height);
                     }
+                    Some(misc::Union::Option(option)) => {
+                        if let Some(reply) = option.custom_video_policy_reply.as_ref() {
+                            let source = match reply.source.enum_value_or(VideoBudgetSource::VIDEO_BUDGET_SOURCE_UNKNOWN) {
+                                VideoBudgetSource::VIDEO_BUDGET_SOURCE_REFERENCE => "reference",
+                                VideoBudgetSource::VIDEO_BUDGET_SOURCE_TARGET => "target",
+                                VideoBudgetSource::VIDEO_BUDGET_SOURCE_LEGACY => "legacy",
+                                _ => "unknown",
+                            };
+                            let rate_control = match reply.rate_control.enum_value_or(VideoRateControl::VIDEO_RATE_CONTROL_UNKNOWN) {
+                                VideoRateControl::VIDEO_RATE_CONTROL_CONSTRAINED_VBR => "constrained VBR",
+                                VideoRateControl::VIDEO_RATE_CONTROL_CBR => "CBR",
+                                _ => "unknown",
+                            };
+                            self.handler.update_quality_status(QualityStatus {
+                                target_bitrate: (reply.applied_bitrate_kbps > 0)
+                                    .then_some(reply.applied_bitrate_kbps as i32),
+                                reference_bitrate_kbps: (reply.reference_bitrate_kbps > 0)
+                                    .then_some(reply.reference_bitrate_kbps),
+                                budget_source: Some(source.to_owned()),
+                                rate_control: Some(rate_control.to_owned()),
+                                ..Default::default()
+                            });
+                            self.handler.handle_custom_policy_reply(reply);
+                        }
+                    }
                     Some(misc::Union::StreamTelemetry(status)) => {
                         let has_transport_sample = status.transport_epoch > 0;
                         self.handler.update_quality_status(QualityStatus {
@@ -3350,6 +3382,8 @@ impl<T: InvokeUiSession> Remote<T> {
                                 .or_else(|| {
                                     (status.bitrate_kbps > 0).then_some(status.bitrate_kbps as i32)
                                 }),
+                            reference_bitrate_kbps: (status.quality_ratio_x1000 >= 100_000_u32)
+                                .then_some(status.quality_ratio_x1000 % 100_000),
                             delay: (status.rtt_ms > 0).then_some(status.rtt_ms as i32),
                             loss: (has_transport_sample || status.raw_loss_ppm > 0)
                                 .then_some(status.raw_loss_ppm as f64 / 10_000.0),

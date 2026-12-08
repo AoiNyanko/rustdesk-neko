@@ -5739,6 +5739,34 @@ impl Connection {
 
     async fn update_options(&mut self, o: &OptionMessage) {
         log::info!("Option update: {:?}", o);
+        if !o.custom_video_policy_request.is_empty() {
+            if let Some(reply) =
+                video_service::handle_custom_policy_request(
+                    self.inner.id(),
+                    &o.custom_video_policy_request,
+                    None,
+                )
+            {
+                self.send(reply).await;
+                return;
+            }
+        }
+        let video_policy = o.video_policy.as_ref().and_then(|policy| {
+            crate::server::bitrate_policy::CustomVideoPolicy::bounded(
+                policy.target_bitrate_kbps,
+                policy.reference_bitrate_kbps,
+                policy.min_fps,
+                policy.max_fps,
+            )
+            .ok()
+        });
+        if let Some(policy) = &video_policy {
+            video_service::set_custom_video_policy(self.inner.id(), Some(policy.clone()), true);
+        } else if o.image_quality.enum_value() != Ok(ImageQuality::NotSet)
+            || o.custom_image_quality > 0
+        {
+            video_service::set_custom_video_policy(self.inner.id(), None, true);
+        }
         if let Ok(q) = o.image_quality.enum_value() {
             let image_quality;
             if let ImageQuality::NotSet = q {
@@ -7022,6 +7050,7 @@ impl Connection {
         if option.custom_fps >= 0 {
             scoped.custom_fps = option.custom_fps;
         }
+        scoped.video_policy = option.video_policy.clone();
         scoped.supported_decoding = option.supported_decoding.clone();
         if let Ok(value) = option.disable_audio.enum_value() {
             scoped.disable_audio = value.into();
@@ -7034,7 +7063,8 @@ impl Connection {
     }
 
     fn option_has_non_view_camera_login_field(option: &OptionMessage) -> bool {
-        !(Self::is_bool_option_not_set(option.lock_after_session_end)
+        option.video_policy.is_some()
+            || !(Self::is_bool_option_not_set(option.lock_after_session_end)
             && Self::is_bool_option_not_set(option.show_remote_cursor)
             && Self::is_bool_option_not_set(option.privacy_mode)
             && Self::is_bool_option_not_set(option.block_input)
@@ -7052,6 +7082,7 @@ impl Connection {
         option.image_quality.enum_value() != Ok(ImageQuality::NotSet)
             || option.custom_image_quality != 0
             || option.custom_fps != 0
+            || option.video_policy.is_some()
             || option.supported_decoding.is_some()
             || !Self::is_bool_option_not_set(option.lock_after_session_end)
             || !Self::is_bool_option_not_set(option.show_remote_cursor)

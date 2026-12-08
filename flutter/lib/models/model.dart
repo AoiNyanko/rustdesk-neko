@@ -3908,9 +3908,12 @@ class CursorModel with ChangeNotifier {
 
 class QualityMonitorData {
   String? speed;
+  String? referenceBitrate;
+  String? networkBitrate;
+  String? budgetSource;
+  String? rateControl;
   String? fps;
   String? delay;
-  String? targetBitrate;
   String? codecFormat;
   String? chroma;
   String? loss;
@@ -3924,6 +3927,7 @@ class QualityMonitorData {
   String? encodedFps;
   String? renderedFps;
   String? actualBitrate;
+  String? encoderBitrate;
   String? rtt;
   String? jitter;
   String? queueFrames;
@@ -4054,7 +4058,7 @@ class QualityMonitorModel with ChangeNotifier {
       }
       if (evt.containsKey('target_bitrate') &&
           (evt['target_bitrate'] as String).isNotEmpty) {
-        _data.targetBitrate = evt['target_bitrate'];
+        _data.encoderBitrate = evt['target_bitrate'];
       }
       if (evt.containsKey('codec_format') &&
           (evt['codec_format'] as String).isNotEmpty) {
@@ -4087,6 +4091,11 @@ class QualityMonitorModel with ChangeNotifier {
       updateText('transport_epoch', (value) => _data.transportEpoch = value);
       updateText('generation', (value) => _data.generation = value);
       updateText('quality', (value) => _data.quality = value);
+      updateText(
+          'reference_bitrate', (value) => _data.referenceBitrate = value);
+      updateText('adaptive_bitrate', (value) => _data.networkBitrate = value);
+      updateText('budget_source', (value) => _data.budgetSource = value);
+      updateText('rate_control', (value) => _data.rateControl = value);
       updateText('udp_relay_sent_datagrams',
           (value) => _data.udpRelaySentDatagrams = value);
       updateText('udp_relay_received_datagrams',

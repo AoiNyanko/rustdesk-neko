@@ -752,6 +752,55 @@ message OptionMessage {
   BoolOption disable_camera = 17;
   BoolOption terminal_persistent = 18;
   BoolOption show_my_cursor = 19;
+  // New clients send this structured policy. Legacy clients ignore the field and keep
+  // using image_quality/custom_image_quality/custom_fps.
+  VideoPolicy video_policy = 20;
+  // Field 21 was retired before release. Keep it reserved.
+  reserved 21;
+  // Custom dialogues are identified by a random UUID carried in Misc.chat_message.
+  string custom_video_policy_request = 22;
+  VideoBudgetUpdate custom_video_policy_reply = 23;
+}
+
+enum VideoBudgetSource {
+  VIDEO_BUDGET_SOURCE_UNKNOWN = 0;
+  VIDEO_BUDGET_SOURCE_LEGACY = 1;
+  VIDEO_BUDGET_SOURCE_TARGET = 2;
+  VIDEO_BUDGET_SOURCE_REFERENCE = 3;
+}
+
+enum VideoRateControl {
+  VIDEO_RATE_CONTROL_UNKNOWN = 0;
+  VIDEO_RATE_CONTROL_CONSTRAINED_VBR = 1;
+  VIDEO_RATE_CONTROL_CBR = 2;
+}
+
+message VideoPolicy {
+  enum RateControl {
+    LOW_LATENCY_VBR = 0;
+    CONSTRAINED_VBR = 1;
+    CBR = 2;
+  }
+  uint32 target_bitrate_kbps = 1;
+  uint32 reference_bitrate_kbps = 2;
+  uint32 min_fps = 3;
+  uint32 max_fps = 4;
+  RateControl rate_control = 5;
+  bool adaptive = 6;
+}
+
+message VideoBudgetUpdate {
+  string request_id = 1;
+  uint32 target_bitrate_kbps = 2;
+  uint32 reference_bitrate_kbps = 3;
+  uint32 applied_bitrate_kbps = 4;
+  uint32 min_fps = 5;
+  uint32 max_fps = 6;
+  uint32 applied_fps = 7;
+  VideoBudgetSource source = 8;
+  VideoRateControl rate_control = 9;
+  bool accepted = 10;
+  string reason = 11;
 }
 
 message TestDelay {

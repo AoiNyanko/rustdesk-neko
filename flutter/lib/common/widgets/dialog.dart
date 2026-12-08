@@ -1838,6 +1838,62 @@ void showConfirmSwitchSidesDialog(
 }
 
 customImageQualityDialog(SessionID sessionId, String id, FFI ffi) async {
+  // A new controller may talk to an older host, which ignores these optional fields.
+  // Once the host has reported its version, use the negotiated video policy only for a
+  // compatible host; otherwise retain the legacy percentage and FPS controls.
+  final peerVersion = ffi.ffiModel.pi.version;
+  final supportsPolicy =
+      peerVersion.isNotEmpty && versionCmp(peerVersion, '1.5.3') >= 0;
+  if (supportsPolicy) {
+    final raw = await bind.sessionGetOption(
+        sessionId: sessionId, arg: kOptionCustomVideoPolicy);
+    final initial =
+        CustomVideoPolicy.tryParse(raw) ?? CustomVideoPolicy.defaults();
+    var policy = initial;
+    var error = '';
+    Future<void> onChanged(CustomVideoPolicy next) async {
+      policy = next;
+      error = '';
+      try {
+        final message = await bind.sessionSetCustomVideoPolicy(
+            sessionId: sessionId, json: jsonEncode(next.toJson()));
+        if (message.isNotEmpty) error = message;
+      } catch (value) {
+        error = value.toString();
+      }
+    }
+
+    final close = dialogButton('Close', onPressed: () async {
+      final message = await bind.sessionSetCustomVideoPolicy(
+          sessionId: sessionId, json: jsonEncode(policy.toJson()));
+      if (message.isNotEmpty) {
+        BotToast.showText(text: message, contentColor: Colors.red);
+        return;
+      }
+      ffi.dialogManager.dismissAll();
+    });
+    final content = StatefulBuilder(
+      builder: (context, setState) => Column(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          Text(translate('custom-policy-units-tip'),
+              style:
+                  TextStyle(fontSize: 11, color: Theme.of(context).hintColor)),
+          customVideoPolicyWidget(
+            policy,
+            (next) async {
+              await onChanged(next);
+              setState(() {});
+            },
+            error: error,
+          ),
+          if (!supportsPolicy) Text(translate('custom-policy-legacy-host-tip')),
+        ],
+      ),
+    );
+    msgBoxCommon(ffi.dialogManager, 'Custom Image Quality', content, [close]);
+    return;
+  }
   double initQuality = kDefaultQuality;
   double initFps = kDefaultFps;
   bool qualitySet = false;

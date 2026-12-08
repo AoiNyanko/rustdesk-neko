@@ -740,6 +740,16 @@ impl InvokeUiSession for FlutterHandler {
                     &status.target_bitrate.map_or(NULL, |it| it.to_string()),
                 ),
                 (
+                    "reference_bitrate",
+                    &status.reference_bitrate_kbps.map_or(NULL, |it| it.to_string()),
+                ),
+                (
+                    "adaptive_bitrate",
+                    &status.adaptive_bitrate_kbps.map_or(NULL, |it| it.to_string()),
+                ),
+                ("budget_source", &status.budget_source.map_or(NULL, |it| it)),
+                ("rate_control", &status.rate_control.map_or(NULL, |it| it)),
+                (
                     "codec_format",
                     &status.codec_format.map_or(NULL, |it| it.to_string()),
                 ),
@@ -1285,6 +1295,38 @@ impl InvokeUiSession for FlutterHandler {
                 log::warn!("Unhandled terminal response type");
             }
         }
+    }
+
+    fn handle_custom_policy_reply(&self, reply: &VideoBudgetUpdate) {
+        let source = match reply.source.enum_value_or(VideoBudgetSource::VIDEO_BUDGET_SOURCE_UNKNOWN) {
+            VideoBudgetSource::VIDEO_BUDGET_SOURCE_REFERENCE => "reference",
+            VideoBudgetSource::VIDEO_BUDGET_SOURCE_TARGET => "target",
+            VideoBudgetSource::VIDEO_BUDGET_SOURCE_LEGACY => "legacy",
+            _ => "unknown",
+        };
+        let rate_control = match reply.rate_control.enum_value_or(VideoRateControl::VIDEO_RATE_CONTROL_UNKNOWN) {
+            VideoRateControl::VIDEO_RATE_CONTROL_CONSTRAINED_VBR => "constrained VBR",
+            VideoRateControl::VIDEO_RATE_CONTROL_CBR => "CBR",
+            _ => "unknown",
+        };
+        self.push_event_(
+            "custom_video_policy_reply",
+            &[
+                ("request_id", json!(reply.request_id)),
+                ("accepted", json!(reply.accepted)),
+                ("reason", json!(reply.reason)),
+                ("target_bitrate_kbps", json!(reply.target_bitrate_kbps)),
+                ("reference_bitrate_kbps", json!(reply.reference_bitrate_kbps)),
+                ("applied_bitrate_kbps", json!(reply.applied_bitrate_kbps)),
+                ("min_fps", json!(reply.min_fps)),
+                ("max_fps", json!(reply.max_fps)),
+                ("applied_fps", json!(reply.applied_fps)),
+                ("source", json!(source)),
+                ("rate_control", json!(rate_control)),
+            ],
+            &[],
+            &[],
+        );
     }
 
     fn handle_gamepad_feedback(&self, fb: GamepadFeedback) {

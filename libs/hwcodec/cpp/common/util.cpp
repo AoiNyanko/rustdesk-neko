@@ -36,7 +36,7 @@ void set_av_codec_ctx(AVCodecContext *c, const std::string &name, int kbs,
   // https://github.com/FFmpeg/FFmpeg/blob/415f012359364a77e8394436f222b74a8641a3ee/libavcodec/encode.c#L581
   if (kbs > 0) {
     int64_t target = (int64_t)kbs * 1000;
-    int64_t peak = target + target / 2; // 1.5x peak for low-latency constrained VBR
+    int64_t peak = target + target * 3 / 4; // 1.75x peak for low-latency constrained VBR
     c->bit_rate = target;
     c->rc_max_rate = peak;
     c->rc_buffer_size =
@@ -312,7 +312,7 @@ bool change_bit_rate(AVCodecContext *c, const std::string &name, int kbs) {
   (void)name;
   if (kbs > 0) {
     int64_t target = (int64_t)kbs * 1000;
-    int64_t peak = target + target / 2;
+    int64_t peak = target + target * 3 / 4;
     c->bit_rate = target;
     c->rc_max_rate = peak;
     c->rc_buffer_size =

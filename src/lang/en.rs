@@ -329,5 +329,6 @@ pub static ref T: std::collections::HashMap<&'static str, &'static str> =
         ("game-input-source-controller-pref", "Controller default"),
         ("game-input-source-auto", "Auto-negotiated"),
         ("game-input-fallback-notice-title", "Selected backend unavailable on remote host — falling back:"),
-    ].iter().cloned().collect();
+        ("custom-policy-legacy-host-tip", "The remote host still uses legacy percentage quality and its 30–120 FPS limit. Upgrade the host to use target/reference bitrate and 5–240 FPS negotiation."),
+        ("custom-policy-units-tip", "Reference is the clarity baseline; target is the peak. Adaptive recovery changes the current cap, not the fixed output size."),    ].iter().cloned().collect();
 }

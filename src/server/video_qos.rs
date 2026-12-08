@@ -50,7 +50,7 @@ delay:
 // Constants
 pub const FPS: u32 = 30;
 pub const MIN_FPS: u32 = 1;
-pub const MAX_FPS: u32 = 120;
+pub const MAX_FPS: u32 = 240;
 pub const INIT_FPS: u32 = 15;
 const MIN_AUTO_FPS: u32 = 5;
 
@@ -493,6 +493,9 @@ impl VideoQoS {
     }
 
     pub fn user_network_delay(&mut self, id: i32, delay: u32) {
+        if self.passive_for_explicit_budget(id) {
+            return;
+        }
         let target_ratio = self.latest_quality().ratio();
         // Fewer frames only save bytes with encoders that size frames for a fixed rate;
         // bitrate-targeted encoders keep the bitrate, so the bitrate has to come down first.
@@ -630,6 +633,9 @@ impl VideoQoS {
     }
 
     pub fn user_delay_response_elapsed(&mut self, id: i32, elapsed: u128) {
+        if self.passive_for_explicit_budget(id) {
+            return;
+        }
         let Some(user) = self.users.get_mut(&id) else {
             return;
         };
@@ -681,7 +687,7 @@ impl VideoQoS {
             display.send_counter += send_counter;
         }
         self.adjust_fps();
-        let abr_enabled = self.in_vbr_state();
+        let abr_enabled = self.in_vbr_state() && !self.latest_quality().is_custom();
         if abr_enabled {
             if self.since(self.adjust_ratio_instant).as_secs() >= ADJUST_RATIO_INTERVAL as u64 {
                 let dynamic_screen = self
@@ -844,6 +850,12 @@ impl VideoQoS {
         self.ratio = v.clamp(min, max);
         self.reset_send_counters();
         self.adjust_ratio_instant = self.now();
+    }
+
+    /// Explicit custom bitrate policy already owns congestion adaptation. Legacy QoS must not
+    /// multiply the same measured loss or delay into a second, hidden ratio reduction.
+    fn passive_for_explicit_budget(&self, id: i32) -> bool {
+        self.abr_config && self.users.contains_key(&id) && self.latest_quality().is_custom()
     }
 
     // Adjust fps based on network delay and user response time
