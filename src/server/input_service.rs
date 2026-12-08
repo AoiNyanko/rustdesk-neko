@@ -1249,6 +1249,14 @@ pub fn handle_pointer_(evt: &PointerDeviceEvent, conn: i32) {
             }
             _ => {}
         },
+        #[cfg(target_os = "windows")]
+        Some(pointer_device_event::Union::MultiTouch(frame)) => {
+            crate::platform::windows::touch_injection::handle_multi_touch(frame, conn);
+        }
+        #[cfg(target_os = "windows")]
+        Some(pointer_device_event::Union::PenEvent(pen)) => {
+            crate::platform::windows::touch_injection::handle_pen(pen, conn);
+        }
         _ => {}
     }
 }
@@ -1635,10 +1643,11 @@ pub fn handle_key_for_conn_(evt: &KeyEvent, conn: i32) {
     if EXITING.load(Ordering::SeqCst) {
         return;
     }
+    let _lock_mode_handler = create_lock_mode_handler(evt);
     if crate::platform::windows::game_mouse::handle_key(evt, conn) {
         return;
     }
-    handle_key_(evt);
+    handle_key_inner(evt, true);
 }
 
 #[inline]
@@ -2543,20 +2552,11 @@ fn is_legacy_mode(evt: &KeyEvent) -> bool {
     evt.mode.enum_value_or(KeyboardMode::Legacy) == KeyboardMode::Legacy
 }
 
-pub fn handle_key_(evt: &KeyEvent) {
-    if EXITING.load(Ordering::SeqCst) {
-        return;
-    }
-
-    #[cfg(target_os = "linux")]
-    super::uinput::prepare_layout(evt);
-
-    #[cfg(not(any(target_os = "android", target_os = "ios")))]
-    let mut _lock_mode_handler = None;
-    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+fn create_lock_mode_handler(evt: &KeyEvent) -> Option<LockModesHandler> {
     match &evt.union {
         Some(key_event::Union::Unicode(..)) | Some(key_event::Union::Seq(..)) => {
-            _lock_mode_handler = Some(LockModesHandler::new_handler(&evt, false));
+            Some(LockModesHandler::new_handler(evt, false))
         }
         Some(key_event::Union::ControlKey(ck)) => {
             let key = ck.enum_value_or(ControlKey::Unknown);
@@ -2565,12 +2565,14 @@ pub fn handle_key_(evt: &KeyEvent) {
                 let is_numpad_key = false;
                 #[cfg(any(target_os = "windows", target_os = "linux"))]
                 let is_numpad_key = is_numpad_control_key(&key);
-                _lock_mode_handler = Some(LockModesHandler::new_handler(&evt, is_numpad_key));
+                Some(LockModesHandler::new_handler(evt, is_numpad_key))
+            } else {
+                None
             }
         }
         Some(key_event::Union::Chr(code)) => {
-            if is_legacy_mode(&evt) {
-                _lock_mode_handler = Some(LockModesHandler::new_handler(evt, false));
+            if is_legacy_mode(evt) {
+                Some(LockModesHandler::new_handler(evt, false))
             } else {
                 let key = crate::keyboard::keycode_to_rdev_key(*code);
                 if !skip_led_sync_rdev_key(&key) {
@@ -2578,12 +2580,36 @@ pub fn handle_key_(evt: &KeyEvent) {
                     let is_numpad_key = false;
                     #[cfg(any(target_os = "windows", target_os = "linux"))]
                     let is_numpad_key = crate::keyboard::is_numpad_rdev_key(&key);
-                    _lock_mode_handler = Some(LockModesHandler::new_handler(evt, is_numpad_key));
+                    Some(LockModesHandler::new_handler(evt, is_numpad_key))
+                } else {
+                    None
                 }
             }
         }
-        _ => {}
+        _ => None,
     }
+}
+
+pub fn handle_key_(evt: &KeyEvent) {
+    handle_key_inner(evt, false);
+}
+
+fn handle_key_inner(evt: &KeyEvent, skip_lock_sync: bool) {
+    if EXITING.load(Ordering::SeqCst) {
+        return;
+    }
+
+    #[cfg(target_os = "linux")]
+    super::uinput::prepare_layout(evt);
+
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    let _lock_mode_handler = if skip_lock_sync {
+        None
+    } else {
+        create_lock_mode_handler(evt)
+    };
+    #[cfg(any(target_os = "android", target_os = "ios"))]
+    let _ = skip_lock_sync;
 
     match evt.mode.enum_value() {
         Ok(KeyboardMode::Map) => {

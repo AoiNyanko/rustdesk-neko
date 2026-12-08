@@ -30,12 +30,21 @@ const String kPlatformAdditionsHasFileClipboard = "has_file_clipboard";
 const String kPlatformAdditionsSupportedPrivacyModeImpl =
     "supported_privacy_mode_impl";
 const String kPlatformAdditionsGameMouseVhidStatus = "game_mouse_vhid_status";
+const String kPlatformAdditionsGameMouseBackend = "game_mouse_backend";
+const String kPlatformAdditionsInputBackends = "input_backends";
 
 const String kGameMouseVhidReady = 'ready';
 const String kGameMouseVhidDisabled = 'disabled';
 const String kGameMouseVhidDriverMissing = 'driver_missing';
 const String kGameMouseVhidAccessError = 'access_error';
 const String kGameMouseVhidUnsupportedPlatform = 'unsupported_platform';
+
+const String kGameMouseBackendAuto = 'auto';
+const String kGameMouseBackendZako = 'zako';
+const String kGameMouseBackendGvInput = 'gvinput';
+const String kGameMouseBackendUuycInput = 'uuycinput';
+const String kGameMouseBackendSendInput = 'sendinput';
+const String kGameMouseBackendNone = 'none';
 
 const String kPrivacyModeImplMag = 'privacy_mode_impl_mag';
 const String kPrivacyModeImplExcludeFromCapture =
@@ -201,6 +210,21 @@ const String kOptionAllowMonitorSwitchMainToolbar = "allow-monitor-switch-main-t
 const String kOptionAllowMonitorSwitchMinToolbar = "allow-monitor-switch-min-toolbar";
 const String kOptionEnableShowTerminalExtraKeys = "enable-show-terminal-extra-keys";
 const String kOptionShowTerminalCtrlKeys = "show-terminal-extra-ctrl-keys";
+const String kOptionTouchInjectionBackend = "touch-injection-backend";
+const String kOptionVirtualMouseBackend = "virtual-mouse-backend";
+const String kOptionVirtualKeyboardBackend = "virtual-keyboard-backend";
+const String kOptionEnableZakoVmouse = "enable-zako-vmouse";
+const String kOptionExternalInputPipe = "external-input-pipe";
+const String kOptionEnableGamepadHost = "enable-gamepad-host";
+const String kOptionGamepadVirtualType = "gamepad-virtual-type";
+const String kOptionDefaultNativeTouchMode = "default-native-touch-mode";
+const String kOptionControllerGameMouseBackend =
+    "controller-game-mouse-backend";
+const String kOptionControllerGameKeyboardBackend =
+    "controller-game-keyboard-backend";
+const String kOptionPeerNativeTouchMode = "native-touch-mode";
+const String kOptionPeerGameMouseBackend = "game-mouse-backend";
+const String kOptionPeerGameKeyboardBackend = "game-keyboard-backend";
 
 // network options
 const String kOptionAllowWebSocket = "allow-websocket";

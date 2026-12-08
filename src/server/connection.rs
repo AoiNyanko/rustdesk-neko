@@ -1590,6 +1590,7 @@ impl Connection {
                     MessageInput::ResetGameMouse(conn) => {
                         clear_relative_mouse_active(conn);
                         super::portable_service::client::reset_game_mouse(Some(conn));
+                        crate::platform::windows::gamepad_vigem::reset_conn(conn);
                     }
                     MessageInput::Mouse(mouse_input) => {
                         handle_mouse(
@@ -2557,10 +2558,16 @@ impl Connection {
                 "supported_privacy_mode_impl".into(),
                 json!(privacy_mode::get_supported_privacy_mode_impl()),
             );
+            let input_backends = crate::platform::windows::game_mouse::probe_all_backends();
             platform_additions.insert(
                 "game_mouse_vhid_status".into(),
-                json!(crate::platform::windows::game_mouse::status().as_str()),
+                json!(input_backends.vhid_status),
             );
+            platform_additions.insert(
+                "game_mouse_backend".into(),
+                json!(input_backends.active_mouse_backend),
+            );
+            platform_additions.insert("input_backends".into(), json!(input_backends));
         }
         #[cfg(target_os = "linux")]
         {
@@ -2675,6 +2682,8 @@ impl Connection {
         }
         pi.username = username;
         pi.sas_enabled = sas_enabled;
+        #[cfg(windows)]
+        let touch_cap = crate::platform::windows::touch_injection::capabilities();
         pi.features = Some(Features {
             privacy_mode: privacy_mode::is_privacy_mode_supported(),
             #[cfg(not(any(target_os = "android", target_os = "ios")))]
@@ -2685,6 +2694,15 @@ impl Connection {
                 kcp: true,
                 quic: true,
                 telemetry: true,
+                #[cfg(windows)]
+                multi_touch: touch_cap.multi_touch,
+                #[cfg(windows)]
+                pen: touch_cap.pen,
+                #[cfg(windows)]
+                gamepad: crate::platform::windows::gamepad_vigem::host_enabled()
+                    && crate::platform::windows::gamepad_vigem::is_vigem_bus_ready(),
+                #[cfg(windows)]
+                max_touch_contacts: touch_cap.max_contacts,
                 ..Default::default()
             })
             .into(),
@@ -3994,6 +4012,35 @@ impl Connection {
                     if self.peer_keyboard_enabled() {
                         MOUSE_MOVE_TIME.store(get_time(), Ordering::SeqCst);
                         self.input_pointer(pde, self.inner.id());
+                    }
+                    self.update_auto_disconnect_timer();
+                }
+                #[cfg(windows)]
+                Some(message::Union::GamepadEvent(ge)) => {
+                    if self.is_authed_view_camera_conn() {
+                        return true;
+                    }
+                    if self.peer_keyboard_enabled() {
+                        MOUSE_MOVE_TIME.store(get_time(), Ordering::SeqCst);
+                        if matches!(
+                            ge.union,
+                            Some(base::message_proto::gamepad_event::Union::Arrival(_))
+                        ) {
+                            if let Some(tx) = self.inner.tx.clone() {
+                                crate::platform::windows::gamepad_vigem::register_feedback_callback(
+                                    self.inner.id(),
+                                    Arc::new(move |fb| {
+                                        let mut msg = Message::new();
+                                        msg.set_gamepad_feedback(fb);
+                                        let _ = tx.send((Instant::now(), Arc::new(msg)));
+                                    }),
+                                );
+                            }
+                        }
+                        crate::platform::windows::gamepad_vigem::handle_gamepad_event(
+                            &ge,
+                            self.inner.id(),
+                        );
                     }
                     self.update_auto_disconnect_timer();
                 }
@@ -6146,7 +6193,10 @@ impl Connection {
         }
         self.closed = true;
         #[cfg(windows)]
-        self.privacy_preparation.take();
+        {
+            self.privacy_preparation.take();
+            crate::platform::windows::gamepad_vigem::reset_conn(self.inner.id());
+        }
         // If voice A,B -> C, and A,B has voice call
         // B disconnects, C will reset the voice call input.
         //

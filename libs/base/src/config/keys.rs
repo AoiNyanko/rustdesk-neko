@@ -187,6 +187,14 @@ pub const OPTION_KEEP_AWAKE_DURING_OUTGOING_SESSIONS: &str = "keep-awake-during-
 pub const OPTION_DISABLE_GROUP_PANEL: &str = "disable-group-panel";
 pub const OPTION_DISABLE_DISCOVERY_PANEL: &str = "disable-discovery-panel";
 pub const OPTION_PRE_ELEVATE_SERVICE: &str = "pre-elevate-service";
+// Multi-backend touch, VHID mouse/keyboard, and gamepad host options.
+pub const OPTION_TOUCH_INJECTION_BACKEND: &str = "touch-injection-backend";
+pub const OPTION_VIRTUAL_MOUSE_BACKEND: &str = "virtual-mouse-backend";
+pub const OPTION_VIRTUAL_KEYBOARD_BACKEND: &str = "virtual-keyboard-backend";
+pub const OPTION_ENABLE_ZAKO_VMOUSE: &str = "enable-zako-vmouse";
+pub const OPTION_EXTERNAL_INPUT_PIPE: &str = "external-input-pipe";
+pub const OPTION_ENABLE_GAMEPAD_HOST: &str = "enable-gamepad-host";
+pub const OPTION_GAMEPAD_VIRTUAL_TYPE: &str = "gamepad-virtual-type";
 
 // DEFAULT_DISPLAY_SETTINGS, OVERWRITE_DISPLAY_SETTINGS
 pub const KEYS_DISPLAY_SETTINGS: &[&str] = &[

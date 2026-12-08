@@ -190,9 +190,58 @@ message TouchEvent {
   }
 }
 
+enum TouchPhase {
+  TOUCH_PHASE_UNKNOWN = 0;
+  TOUCH_PHASE_DOWN = 1;
+  TOUCH_PHASE_MOVE = 2;
+  TOUCH_PHASE_UP = 3;
+  TOUCH_PHASE_CANCEL = 4;
+  TOUCH_PHASE_HOVER = 5;
+}
+
+message TouchContact {
+  uint32 id = 1;
+  TouchPhase phase = 2;
+  // Normalized 0.0..1.0 within the target display.
+  float x = 3;
+  float y = 4;
+  // Contact ellipse size in normalized display units (0 if unknown).
+  float contact_width = 5;
+  float contact_height = 6;
+  // Normalized pressure 0.0..1.0 (0 if unknown).
+  float pressure = 7;
+  // Orientation angle in degrees 0..359 (-1 if unknown).
+  int32 orientation = 8;
+}
+
+message MultiTouchFrame {
+  int32 display = 1;
+  repeated TouchContact contacts = 2;
+  bool cancel_all = 3;
+  uint64 timestamp_us = 4;
+}
+
+// Protocol reservation for native Pen / Stylus input.
+message PenEvent {
+  int32 display = 1;
+  TouchPhase phase = 2;
+  // Normalized 0.0..1.0 within the target display.
+  float x = 3;
+  float y = 4;
+  float pressure = 5;
+  int32 tilt_x = 6;
+  int32 tilt_y = 7;
+  int32 rotation = 8;
+  // Bitmask: bit 0 = barrel button, bit 1 = eraser, bit 2 = inverted.
+  uint32 buttons = 9;
+  bool in_range = 10;
+}
+
 message PointerDeviceEvent {
   oneof union {
     TouchEvent touch_event = 1;
+    MultiTouchFrame multi_touch = 3;
+    PenEvent pen_event = 4;
   }
   repeated ControlKey modifiers = 2;
 }
@@ -919,6 +968,10 @@ message StreamCapabilities {
   bool kcp = 3;
   bool quic = 4;
   bool telemetry = 5;
+  bool multi_touch = 6;
+  bool pen = 7;
+  bool gamepad = 8;
+  uint32 max_touch_contacts = 9;
 }
 
 message StreamConfig {
@@ -1095,6 +1148,106 @@ message PortForwardChannel {
   }
 }
 
+enum GamepadKind {
+  GAMEPAD_KIND_AUTO = 0;
+  GAMEPAD_KIND_XBOX360 = 1;
+  GAMEPAD_KIND_DS4 = 2;
+  // Reserved for future DualSense / USB-IP virtual bus integration.
+  GAMEPAD_KIND_DS5 = 3;
+}
+
+enum GamepadMotionType {
+  GAMEPAD_MOTION_UNKNOWN = 0;
+  GAMEPAD_MOTION_ACCEL = 1;
+  GAMEPAD_MOTION_GYRO = 2;
+}
+
+message GamepadArrival {
+  uint32 slot = 1;
+  GamepadKind kind = 2;
+  // Bitmask: bit0=rumble, bit1=trigger_rumble, bit2=gyro, bit3=accel, bit4=touchpad, bit5=rgb_led
+  uint32 capabilities = 3;
+  string name = 4;
+  uint32 vendor_id = 5;
+  uint32 product_id = 6;
+}
+
+message GamepadState {
+  uint32 slot = 1;
+  // Unified button bitmask (matches XInput / Moonlight standard layout + Share/Touchpad/Misc).
+  uint32 buttons = 2;
+  uint32 left_trigger = 3;
+  uint32 right_trigger = 4;
+  sint32 left_stick_x = 5;
+  sint32 left_stick_y = 6;
+  sint32 right_stick_x = 7;
+  sint32 right_stick_y = 8;
+}
+
+message GamepadRemove {
+  uint32 slot = 1;
+  bool remove_all = 2;
+}
+
+message GamepadTouch {
+  uint32 slot = 1;
+  uint32 pointer_id = 2;
+  TouchPhase phase = 3;
+  float x = 4;
+  float y = 5;
+  float pressure = 6;
+}
+
+message GamepadMotion {
+  uint32 slot = 1;
+  GamepadMotionType motion_type = 2;
+  float x = 3;
+  float y = 4;
+  float z = 5;
+  uint64 timestamp_us = 6;
+}
+
+message GamepadEvent {
+  oneof union {
+    GamepadArrival arrival = 1;
+    GamepadState state = 2;
+    GamepadRemove remove = 3;
+    GamepadTouch touch = 4;
+    GamepadMotion motion = 5;
+  }
+}
+
+message GamepadRumble {
+  uint32 slot = 1;
+  uint32 low_freq = 2;
+  uint32 high_freq = 3;
+  // Reserved for impulse/adaptive trigger feedback.
+  uint32 left_trigger = 4;
+  uint32 right_trigger = 5;
+}
+
+message GamepadRgbLed {
+  uint32 slot = 1;
+  uint32 r = 2;
+  uint32 g = 3;
+  uint32 b = 4;
+}
+
+message GamepadStatus {
+  uint32 slot = 1;
+  bool ready = 2;
+  GamepadKind virtual_kind = 3;
+  string error = 4;
+}
+
+message GamepadFeedback {
+  oneof union {
+    GamepadRumble rumble = 1;
+    GamepadRgbLed rgb_led = 2;
+    GamepadStatus status = 3;
+  }
+}
+
 message Message {
   oneof union {
     SignedId signed_id = 3;
@@ -1130,5 +1283,7 @@ message Message {
     PortForwardChannel port_forward_channel = 33;
     // Auto Login: the peer types the password only if it is at its logon or lock screen.
     OSLogin os_login = 34;
+    GamepadEvent gamepad_event = 35;
+    GamepadFeedback gamepad_feedback = 36;
   }
 }

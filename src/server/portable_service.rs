@@ -786,8 +786,10 @@ pub mod server {
                                         if let Some(conn) = conn {
                                             crate::input_service::clear_relative_mouse_active(conn);
                                             crate::platform::windows::game_mouse::reset(conn);
+                                            crate::platform::windows::touch_injection::reset_conn(conn);
                                         } else {
                                             crate::platform::windows::game_mouse::reset_all();
+                                            crate::platform::windows::touch_injection::reset_all();
                                         }
                                     }
                                     Mouse((v, conn, username, argb, simulate, show_cursor)) => {
@@ -841,6 +843,7 @@ pub mod server {
         }
 
         crate::platform::windows::game_mouse::reset_all();
+        crate::platform::windows::touch_injection::reset_all();
         *EXIT.lock().unwrap() = true;
     }
 }
@@ -1605,8 +1608,10 @@ pub mod client {
         if let Some(conn) = conn {
             crate::input_service::clear_relative_mouse_active(conn);
             crate::platform::windows::game_mouse::reset(conn);
+            crate::platform::windows::touch_injection::reset_conn(conn);
         } else {
             crate::platform::windows::game_mouse::reset_all();
+            crate::platform::windows::touch_injection::reset_all();
         }
         if forward && RUNNING.lock().unwrap().clone() {
             if let Err(error) = ipc_send(Data::DataPortableService(DataPortableService::ResetGameMouse(conn))) {

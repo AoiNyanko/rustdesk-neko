@@ -1457,6 +1457,21 @@ List<TToggleMenu> toolbarKeyboardToggles(FFI ffi) {
         child: Text(translate('Swap control-command key'))));
   }
 
+  // Native multi-touch passthrough (placed directly above Relative mouse mode).
+  if (isDefaultConn &&
+      !isWeb &&
+      ffiModel.keyboard &&
+      !ffiModel.viewOnly &&
+      ffi.inputModel.isNativeMultiTouchSupported) {
+    v.add(TToggleMenu(
+        value: ffi.inputModel.nativeMultiTouchMode.value,
+        onChanged: (value) {
+          if (value == null) return;
+          ffi.inputModel.setNativeMultiTouchMode(value, persist: true);
+        },
+        child: Text(translate('Native touch mode'))));
+  }
+
   // Relative mouse mode (gaming mode).
   // Only show when server supports MOUSE_TYPE_MOVE_RELATIVE (version >= 1.4.5)
   // Note: This feature is only available in Flutter client. Sciter client does not support this.

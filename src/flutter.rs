@@ -257,6 +257,9 @@ pub struct FlutterHandler {
     display_rgbas: Arc<RwLock<HashMap<usize, RgbaData>>>,
     peer_info: Arc<RwLock<PeerInfo>>,
     use_texture_render: Arc<AtomicBool>,
+    #[cfg(windows)]
+    gamepad_capture:
+        Arc<std::sync::Mutex<Option<crate::platform::windows::gamepad_capture::SessionGamepadCapture>>>,
 }
 
 impl Default for FlutterHandler {
@@ -268,6 +271,8 @@ impl Default for FlutterHandler {
             use_texture_render: Arc::new(
                 AtomicBool::new(crate::ui_interface::use_texture_render()),
             ),
+            #[cfg(windows)]
+            gamepad_capture: Default::default(),
         }
     }
 }
@@ -975,6 +980,11 @@ impl InvokeUiSession for FlutterHandler {
         let mut features: HashMap<&str, bool> = Default::default();
         for ref f in pi.features.iter() {
             features.insert("privacy_mode", f.privacy_mode);
+            if let Some(sc) = f.stream_capabilities.as_ref() {
+                features.insert("multi_touch", sc.multi_touch);
+                features.insert("pen", sc.pen);
+                features.insert("gamepad", sc.gamepad);
+            }
         }
         // compatible with 1.1.9
         if get_version_number(&pi.version) < get_version_number("1.2.0") {
@@ -1276,9 +1286,67 @@ impl InvokeUiSession for FlutterHandler {
             }
         }
     }
+
+    fn handle_gamepad_feedback(&self, fb: GamepadFeedback) {
+        #[cfg(windows)]
+        if let Some(cap) = self.gamepad_capture.lock().unwrap().as_ref() {
+            cap.apply_feedback(&fb);
+        }
+        use base::message_proto::gamepad_feedback::Union;
+        match fb.union {
+            Some(Union::Rumble(r)) => {
+                self.push_event_(
+                    "gamepad_feedback",
+                    &[
+                        ("type", json!("rumble")),
+                        ("slot", json!(r.slot)),
+                        ("low_freq", json!(r.low_freq)),
+                        ("high_freq", json!(r.high_freq)),
+                    ],
+                    &[],
+                    &[],
+                );
+            }
+            Some(Union::RgbLed(l)) => {
+                self.push_event_(
+                    "gamepad_feedback",
+                    &[
+                        ("type", json!("rgb_led")),
+                        ("slot", json!(l.slot)),
+                        ("r", json!(l.r)),
+                        ("g", json!(l.g)),
+                        ("b", json!(l.b)),
+                    ],
+                    &[],
+                    &[],
+                );
+            }
+            Some(Union::Status(s)) => {
+                self.push_event_(
+                    "gamepad_feedback",
+                    &[
+                        ("type", json!("status")),
+                        ("slot", json!(s.slot)),
+                        ("ready", json!(s.ready)),
+                        ("error", json!(s.error)),
+                    ],
+                    &[],
+                    &[],
+                );
+            }
+            _ => {}
+        }
+    }
 }
 
 impl FlutterHandler {
+    pub fn stop_gamepad_capture(&self) {
+        #[cfg(windows)]
+        {
+            self.gamepad_capture.lock().unwrap().take();
+        }
+    }
+
     #[inline]
     fn on_rgba_soft_render(&self, display: usize, rgba: &mut scrap::ImageRgb) {
         // If the current rgba is not fetched by flutter, i.e., is valid.
@@ -2022,6 +2090,231 @@ fn session_send_touch_event(
     }
 }
 
+fn parse_touch_phase(raw: &str) -> base::message_proto::TouchPhase {
+    use base::message_proto::TouchPhase;
+    match raw {
+        "down" => TouchPhase::TOUCH_PHASE_DOWN,
+        "move" => TouchPhase::TOUCH_PHASE_MOVE,
+        "up" => TouchPhase::TOUCH_PHASE_UP,
+        "cancel" => TouchPhase::TOUCH_PHASE_CANCEL,
+        "hover" => TouchPhase::TOUCH_PHASE_HOVER,
+        _ => TouchPhase::TOUCH_PHASE_UNKNOWN,
+    }
+}
+
+fn session_send_multi_touch_event(
+    session_id: SessionID,
+    v: &serde_json::Value,
+    alt: bool,
+    ctrl: bool,
+    shift: bool,
+    command: bool,
+) {
+    let Some(session) = sessions::get_session_by_session_id(&session_id) else {
+        return;
+    };
+    let display = v.get("display").and_then(|d| d.as_i64()).unwrap_or(0) as i32;
+    let cancel_all = v
+        .get("cancel_all")
+        .and_then(|b| b.as_bool())
+        .unwrap_or(false);
+    let timestamp_us = v.get("timestamp_us").and_then(|t| t.as_u64()).unwrap_or(0);
+    let mut contacts = Vec::new();
+    if let Some(arr) = v.get("contacts").and_then(|c| c.as_array()) {
+        for item in arr {
+            let Some(id) = item.get("id").and_then(|x| x.as_u64()) else {
+                continue;
+            };
+            let phase = item
+                .get("phase")
+                .and_then(|p| p.as_str())
+                .map(parse_touch_phase)
+                .unwrap_or(base::message_proto::TouchPhase::TOUCH_PHASE_UNKNOWN);
+            contacts.push(base::message_proto::TouchContact {
+                id: id as u32,
+                phase: phase.into(),
+                x: item.get("x").and_then(|f| f.as_f64()).unwrap_or(0.0) as f32,
+                y: item.get("y").and_then(|f| f.as_f64()).unwrap_or(0.0) as f32,
+                contact_width: item.get("w").and_then(|f| f.as_f64()).unwrap_or(0.0) as f32,
+                contact_height: item.get("h").and_then(|f| f.as_f64()).unwrap_or(0.0) as f32,
+                pressure: item.get("p").and_then(|f| f.as_f64()).unwrap_or(0.0) as f32,
+                orientation: item.get("o").and_then(|o| o.as_i64()).unwrap_or(-1) as i32,
+                ..Default::default()
+            });
+        }
+    }
+    let frame = base::message_proto::MultiTouchFrame {
+        display,
+        contacts,
+        cancel_all,
+        timestamp_us,
+        ..Default::default()
+    };
+    session.send_multi_touch_frame(frame, alt, ctrl, shift, command);
+}
+
+fn session_send_pen_event(
+    session_id: SessionID,
+    v: &serde_json::Value,
+    alt: bool,
+    ctrl: bool,
+    shift: bool,
+    command: bool,
+) {
+    let Some(session) = sessions::get_session_by_session_id(&session_id) else {
+        return;
+    };
+    let phase = v
+        .get("phase")
+        .and_then(|p| p.as_str())
+        .map(parse_touch_phase)
+        .unwrap_or(base::message_proto::TouchPhase::TOUCH_PHASE_UNKNOWN);
+    let pen = base::message_proto::PenEvent {
+        display: v.get("display").and_then(|d| d.as_i64()).unwrap_or(0) as i32,
+        phase: phase.into(),
+        x: v.get("x").and_then(|f| f.as_f64()).unwrap_or(0.0) as f32,
+        y: v.get("y").and_then(|f| f.as_f64()).unwrap_or(0.0) as f32,
+        pressure: v.get("p").and_then(|f| f.as_f64()).unwrap_or(0.0) as f32,
+        tilt_x: v.get("tilt_x").and_then(|n| n.as_i64()).unwrap_or(0) as i32,
+        tilt_y: v.get("tilt_y").and_then(|n| n.as_i64()).unwrap_or(0) as i32,
+        rotation: v.get("rotation").and_then(|n| n.as_i64()).unwrap_or(-1) as i32,
+        buttons: v.get("buttons").and_then(|n| n.as_u64()).unwrap_or(0) as u32,
+        in_range: v.get("in_range").and_then(|b| b.as_bool()).unwrap_or(false),
+        ..Default::default()
+    };
+    session.send_pen_event(pen, alt, ctrl, shift, command);
+}
+
+fn session_set_gamepad_capture(session_id: SessionID, v: &serde_json::Value) {
+    #[cfg(windows)]
+    {
+        let Some(session) = sessions::get_session_by_session_id(&session_id) else {
+            return;
+        };
+        let mut guard = session.gamepad_capture.lock().unwrap();
+        if let Some(enabled) = v.get("enabled").and_then(|b| b.as_bool()) {
+            if enabled {
+                if guard.is_none() {
+                    let s = session.clone();
+                    *guard =
+                        crate::platform::windows::gamepad_capture::SessionGamepadCapture::start(
+                            move |evt| {
+                                s.send_gamepad_event(evt);
+                            },
+                        );
+                }
+            } else {
+                guard.take();
+            }
+        }
+        if let Some(paused) = v.get("paused").and_then(|b| b.as_bool()) {
+            if let Some(cap) = guard.as_ref() {
+                cap.set_paused(paused);
+            }
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (session_id, v);
+    }
+}
+
+fn parse_gamepad_kind(s: &str) -> base::message_proto::GamepadKind {
+    match s.to_ascii_lowercase().as_str() {
+        "xbox360" | "x360" => base::message_proto::GamepadKind::GAMEPAD_KIND_XBOX360,
+        "ds4" | "ps4" => base::message_proto::GamepadKind::GAMEPAD_KIND_DS4,
+        "ds5" | "ps5" | "dualsense" => base::message_proto::GamepadKind::GAMEPAD_KIND_DS5,
+        _ => base::message_proto::GamepadKind::GAMEPAD_KIND_AUTO,
+    }
+}
+
+fn session_send_gamepad_event(session_id: SessionID, v: &serde_json::Value) {
+    let Some(session) = sessions::get_session_by_session_id(&session_id) else {
+        return;
+    };
+    let slot = v.get("slot").and_then(|n| n.as_u64()).unwrap_or(0) as u32;
+    let Some(op) = v.get("op").and_then(|s| s.as_str()) else {
+        return;
+    };
+    let mut evt = base::message_proto::GamepadEvent::new();
+    match op {
+        "arrival" => {
+            let kind = v
+                .get("kind")
+                .and_then(|s| s.as_str())
+                .map(parse_gamepad_kind)
+                .unwrap_or(base::message_proto::GamepadKind::GAMEPAD_KIND_AUTO);
+            evt.set_arrival(base::message_proto::GamepadArrival {
+                slot,
+                kind: kind.into(),
+                capabilities: v.get("capabilities").and_then(|n| n.as_u64()).unwrap_or(0) as u32,
+                name: v
+                    .get("name")
+                    .and_then(|s| s.as_str())
+                    .unwrap_or_default()
+                    .to_owned(),
+                ..Default::default()
+            });
+        }
+        "state" => {
+            evt.set_state(base::message_proto::GamepadState {
+                slot,
+                buttons: v.get("buttons").and_then(|n| n.as_u64()).unwrap_or(0) as u32,
+                left_trigger: v.get("lt").and_then(|n| n.as_u64()).unwrap_or(0) as u32,
+                right_trigger: v.get("rt").and_then(|n| n.as_u64()).unwrap_or(0) as u32,
+                left_stick_x: v.get("lx").and_then(|n| n.as_i64()).unwrap_or(0) as i32,
+                left_stick_y: v.get("ly").and_then(|n| n.as_i64()).unwrap_or(0) as i32,
+                right_stick_x: v.get("rx").and_then(|n| n.as_i64()).unwrap_or(0) as i32,
+                right_stick_y: v.get("ry").and_then(|n| n.as_i64()).unwrap_or(0) as i32,
+                ..Default::default()
+            });
+        }
+        "remove" => {
+            evt.set_remove(base::message_proto::GamepadRemove {
+                slot,
+                remove_all: v
+                    .get("remove_all")
+                    .and_then(|b| b.as_bool())
+                    .unwrap_or(false),
+                ..Default::default()
+            });
+        }
+        "touch" => {
+            let phase = v
+                .get("phase")
+                .and_then(|s| s.as_str())
+                .map(parse_touch_phase)
+                .unwrap_or(base::message_proto::TouchPhase::TOUCH_PHASE_UNKNOWN);
+            evt.set_touch(base::message_proto::GamepadTouch {
+                slot,
+                pointer_id: v.get("pointer_id").and_then(|n| n.as_u64()).unwrap_or(0) as u32,
+                phase: phase.into(),
+                x: v.get("x").and_then(|f| f.as_f64()).unwrap_or(0.0) as f32,
+                y: v.get("y").and_then(|f| f.as_f64()).unwrap_or(0.0) as f32,
+                pressure: v.get("p").and_then(|f| f.as_f64()).unwrap_or(0.0) as f32,
+                ..Default::default()
+            });
+        }
+        "motion" => {
+            let mtype = match v.get("motion_type").and_then(|s| s.as_str()).unwrap_or("") {
+                "gyro" => base::message_proto::GamepadMotionType::GAMEPAD_MOTION_GYRO,
+                "accel" => base::message_proto::GamepadMotionType::GAMEPAD_MOTION_ACCEL,
+                _ => base::message_proto::GamepadMotionType::GAMEPAD_MOTION_UNKNOWN,
+            };
+            evt.set_motion(base::message_proto::GamepadMotion {
+                slot,
+                motion_type: mtype.into(),
+                x: v.get("x").and_then(|f| f.as_f64()).unwrap_or(0.0) as f32,
+                y: v.get("y").and_then(|f| f.as_f64()).unwrap_or(0.0) as f32,
+                z: v.get("z").and_then(|f| f.as_f64()).unwrap_or(0.0) as f32,
+                ..Default::default()
+            });
+        }
+        _ => return,
+    }
+    session.send_gamepad_event(evt);
+}
+
 pub fn session_send_pointer(session_id: SessionID, msg: String) {
     if let Ok(m) = serde_json::from_str::<HashMap<String, serde_json::Value>>(&msg) {
         let alt = m.get("alt").is_some();
@@ -2031,6 +2324,12 @@ pub fn session_send_pointer(session_id: SessionID, msg: String) {
         match (m.get("k"), m.get("v")) {
             (Some(k), Some(v)) => match k.as_str() {
                 Some("touch") => session_send_touch_event(session_id, v, alt, ctrl, shift, command),
+                Some("multi_touch") => {
+                    session_send_multi_touch_event(session_id, v, alt, ctrl, shift, command)
+                }
+                Some("pen") => session_send_pen_event(session_id, v, alt, ctrl, shift, command),
+                Some("gamepad_capture") => session_set_gamepad_capture(session_id, v),
+                Some("gamepad") => session_send_gamepad_event(session_id, v),
                 _ => {}
             },
             _ => {}

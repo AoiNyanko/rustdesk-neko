@@ -350,6 +350,42 @@ pub fn core_main() -> Option<CoreMainAction> {
                     log::info!("Remote printer uninstalled");
                 }
                 return None;
+            } else if args[0] == "--install-steam-audio" {
+                #[cfg(windows)]
+                {
+                    let res = crate::platform::windows::wasapi_audio::install_or_enable_steam_streaming_speakers();
+                    if res.ok {
+                        log::info!("Steam Streaming Speakers setup succeeded: {}", res.message);
+                    } else {
+                        log::error!("Steam Streaming Speakers setup failed: {}", res.message);
+                        std::process::exit(1);
+                    }
+                }
+                return None;
+            } else if args[0] == "--install-zako-vmouse" {
+                #[cfg(windows)]
+                {
+                    let res = crate::platform::windows::zako_vmouse::install_zako_vmouse();
+                    if res.ok {
+                        log::info!("ZakoVirtualMouse setup succeeded: {}", res.message);
+                    } else {
+                        log::error!("ZakoVirtualMouse setup failed: {}", res.message);
+                        std::process::exit(1);
+                    }
+                }
+                return None;
+            } else if args[0] == "--install-vigembus" {
+                #[cfg(windows)]
+                {
+                    let res = crate::platform::windows::gamepad_vigem::install_vigembus();
+                    if res.ok {
+                        log::info!("ViGEmBus setup succeeded: {}", res.message);
+                    } else {
+                        log::error!("ViGEmBus setup failed: {}", res.message);
+                        std::process::exit(1);
+                    }
+                }
+                return None;
             }
         }
         #[cfg(target_os = "macos")]

@@ -472,9 +472,16 @@ class InputModel {
   // Applies only to fast, non-smooth bursts to preserve single-step scrolling.
   // Flutter uses microseconds for dt, so velocity is in delta/us.
 
-  // Relative mouse mode (original SendInput) and Game mouse mode (Windows Raw Input + gvinput VHID).
+  // Relative mouse mode (original SendInput) and Game mouse mode (Windows Raw Input + VHID).
   final relativeMouseMode = false.obs;
   final gameMouseMode = false.obs;
+  // Native multi-touch / pen passthrough mode (falls back to mouse emulation when off/unsupported).
+  final nativeMultiTouchMode = false.obs;
+  // Physical gamepad capture & forwarding (Windows XInput -> remote ViGEmBus).
+  final gamepadForwarding = false.obs;
+  final Map<int, Map<String, dynamic>> _activeTouchContacts = {};
+  int _lastTouchDisplayIdx = 0;
+  String? _lastProcessedTouchKey;
   late final RelativeMouseModel _relativeMouse;
   // Callback to cancel external throttle timer when relative mouse mode is disabled.
   VoidCallback? onRelativeMouseModeDisabled;
@@ -507,6 +514,12 @@ class InputModel {
 
   /// Check if the connected server supports relative mouse mode.
   bool get isRelativeMouseModeSupported => _relativeMouse.isSupported;
+
+  bool get isNativeMultiTouchSupported =>
+      parent.target?.ffiModel.pi.features.multiTouch == true;
+  bool get isPenSupported => parent.target?.ffiModel.pi.features.pen == true;
+  bool get isGamepadSupported =>
+      parent.target?.ffiModel.pi.features.gamepad == true;
 
   InputModel(this.parent) {
     initSideButtonChannel();
@@ -1548,8 +1561,17 @@ class InputModel {
     _relativeMouse.toggleGameMouseMode();
   }
 
-  bool setGameMouseMode(bool enabled) {
-    return _relativeMouse.setRelativeMouseMode(enabled, useGameMode: true);
+  bool setGameMouseMode(
+    bool enabled, {
+    String? mouseBackend,
+    String? keyboardBackend,
+  }) {
+    return _relativeMouse.setRelativeMouseMode(
+      enabled,
+      useGameMode: true,
+      mouseBackend: mouseBackend,
+      keyboardBackend: keyboardBackend,
+    );
   }
 
   /// Exit relative mouse mode and release all modifier keys to the remote.
@@ -1594,6 +1616,10 @@ class InputModel {
   }
 
   void disposeRelativeMouseMode() {
+    cancelAllNativeTouch();
+    if (gamepadForwarding.value) {
+      setGamepadForwarding(false);
+    }
     _relativeMouse.dispose();
     onRelativeMouseModeDisabled = null;
     // Cancel the relative mouse mode observer and clean up global state.
@@ -1605,11 +1631,304 @@ class InputModel {
     }
   }
 
+  bool setNativeMultiTouchMode(bool enabled, {bool persist = false}) {
+    if (enabled && !isNativeMultiTouchSupported) {
+      nativeMultiTouchMode.value = false;
+      return false;
+    }
+    if (!enabled) {
+      cancelAllNativeTouch();
+    }
+    nativeMultiTouchMode.value = enabled;
+    if (persist) {
+      bind.sessionPeerOption(
+        sessionId: sessionId,
+        name: kOptionPeerNativeTouchMode,
+        value: enabled ? 'Y' : 'N',
+      );
+    }
+    return true;
+  }
+
+  /// Applies the remembered per-peer native touch choice (if any), falling back
+  /// to the controller global default in `Settings -> General -> Other`.
+  Future<void> syncNativeMultiTouchMode() async {
+    if (isWeb || !isNativeMultiTouchSupported || !keyboardPerm || isViewOnly) {
+      if (nativeMultiTouchMode.value) {
+        setNativeMultiTouchMode(false);
+      }
+      return;
+    }
+    final peerSaved = (await bind.sessionGetOption(
+              sessionId: sessionId,
+              arg: kOptionPeerNativeTouchMode,
+            ) ??
+            '')
+        .trim()
+        .toUpperCase();
+    final bool desired;
+    if (peerSaved == 'Y' || peerSaved == '1' || peerSaved == 'TRUE') {
+      desired = true;
+    } else if (peerSaved == 'N' || peerSaved == '0' || peerSaved == 'FALSE') {
+      desired = false;
+    } else {
+      desired = mainGetLocalBoolOptionSync(kOptionDefaultNativeTouchMode);
+    }
+    setNativeMultiTouchMode(desired);
+  }
+
+  void cancelAllNativeTouch() {
+    if (_activeTouchContacts.isEmpty) {
+      return;
+    }
+    _activeTouchContacts.clear();
+    bind.sessionSendPointer(
+      sessionId: sessionId,
+      msg: json.encode(modify({
+        'k': 'multi_touch',
+        'v': {
+          'display': _lastTouchDisplayIdx,
+          'cancel_all': true,
+          'contacts': const [],
+        },
+      })),
+    );
+  }
+
+  bool setGamepadForwarding(bool enabled) {
+    if (enabled && (!isWindows || !isGamepadSupported || !keyboardPerm)) {
+      gamepadForwarding.value = false;
+      return false;
+    }
+    if (gamepadForwarding.value == enabled) {
+      return enabled;
+    }
+    gamepadForwarding.value = enabled;
+    bind.sessionSendPointer(
+      sessionId: sessionId,
+      msg: json.encode({
+        'k': 'gamepad_capture',
+        'v': {'enabled': enabled},
+      }),
+    );
+    return true;
+  }
+
+  /// Automatically enable Windows XInput gamepad capture whenever the peer
+  /// advertises gamepad support and mouse/keyboard control is active (even
+  /// outside Game Mouse Mode). Stops cleanly when view-only or permission is lost.
+  void syncAutoGamepadForwarding() {
+    if (!isWindows || isWeb) {
+      return;
+    }
+    final shouldRun =
+        isGamepadSupported && keyboardPerm && !isViewOnly && !isViewCamera;
+    setGamepadForwarding(shouldRun);
+  }
+
+  bool handleRawTouchPointerEvent(PointerEvent e, String phase) {
+    if (!nativeMultiTouchMode.value || !isNativeMultiTouchSupported) {
+      return false;
+    }
+    if (isViewOnly || isViewCamera || !keyboardPerm) {
+      return false;
+    }
+    final isTouch = e.kind == ui.PointerDeviceKind.touch;
+    final isPen = e.kind == ui.PointerDeviceKind.stylus ||
+        e.kind == ui.PointerDeviceKind.invertedStylus;
+    if (!isTouch && !(isPen && isPenSupported)) {
+      return false;
+    }
+
+    // Deduplicate when both RawTouchGestureDetectorRegion and RawPointerMouseRegion are mounted.
+    final dedupKey = '${e.pointer}:$phase:${e.timeStamp.inMicroseconds}';
+    if (_lastProcessedTouchKey == dedupKey) {
+      return true;
+    }
+    _lastProcessedTouchKey = dedupKey;
+
+    final canvasPos = _pointerPositionForRemoteCanvas(e);
+    final pos = handlePointerDevicePos(
+      kPointerEventKindTouch,
+      canvasPos.dx,
+      canvasPos.dy,
+      false,
+      '',
+      moveCanvas: false,
+    );
+    if (pos == null) {
+      if (phase == 'up' || phase == 'cancel') {
+        final prev = _activeTouchContacts.remove(e.pointer);
+        if (prev != null) {
+          final contacts = <Map<String, dynamic>>[
+            ..._activeTouchContacts.values
+                .map((c) => {...c, 'phase': 'move'}),
+            {...prev, 'phase': phase},
+          ];
+          bind.sessionSendPointer(
+            sessionId: sessionId,
+            msg: json.encode(modify({
+              'k': 'multi_touch',
+              'v': {
+                'display': _lastTouchDisplayIdx,
+                'cancel_all': false,
+                'timestamp_us': e.timeStamp.inMicroseconds,
+                'contacts': contacts,
+              },
+            })),
+          );
+        }
+      }
+      return true;
+    }
+
+    final peerInfo = parent.target?.ffiModel.pi;
+    Display? targetDisp;
+    int targetIdx = 0;
+    if (peerInfo != null && peerInfo.displays.isNotEmpty) {
+      if (peerInfo.currentDisplay == kAllDisplayValue) {
+        for (var i = 0; i < peerInfo.displays.length; i++) {
+          final d = peerInfo.displays[i];
+          if (pos.x >= d.x &&
+              pos.x <= d.x + d.width &&
+              pos.y >= d.y &&
+              pos.y <= d.y + d.height) {
+            targetDisp = d;
+            targetIdx = i;
+            break;
+          }
+        }
+      }
+      targetDisp ??= peerInfo.tryGetDisplay();
+      if (peerInfo.currentDisplay != kAllDisplayValue &&
+          peerInfo.currentDisplay >= 0 &&
+          peerInfo.currentDisplay < peerInfo.displays.length) {
+        targetIdx = peerInfo.currentDisplay;
+      }
+    }
+    if (targetDisp == null || targetDisp.width <= 0 || targetDisp.height <= 0) {
+      return true;
+    }
+    _lastTouchDisplayIdx = targetIdx;
+
+    final normX = ((pos.x - targetDisp.x) / targetDisp.width).clamp(0.0, 1.0);
+    final normY = ((pos.y - targetDisp.y) / targetDisp.height).clamp(0.0, 1.0);
+    final pressureRange = e.pressureMax - e.pressureMin;
+    final normPressure = pressureRange > 0
+        ? ((e.pressure - e.pressureMin) / pressureRange).clamp(0.0, 1.0)
+        : (e.pressure > 0 ? e.pressure.clamp(0.0, 1.0) : 0.5);
+
+    if (isPen && isPenSupported) {
+      final tiltRad = e.tilt;
+      final orientRad = e.orientation;
+      final tiltX = (tiltRad * cos(orientRad) * 180.0 / pi).round().clamp(-90, 90);
+      final tiltY = (tiltRad * sin(orientRad) * 180.0 / pi).round().clamp(-90, 90);
+      int penButtons = 0;
+      if ((e.buttons & kSecondaryStylusButton) != 0 ||
+          (e.buttons & kPrimaryStylusButton) != 0) {
+        penButtons |= 1; // barrel
+      }
+      if (e.kind == ui.PointerDeviceKind.invertedStylus) {
+        penButtons |= 2 | 4; // inverted + eraser
+      }
+      bind.sessionSendPointer(
+        sessionId: sessionId,
+        msg: json.encode(modify({
+          'k': 'pen',
+          'v': {
+            'display': targetIdx,
+            'phase': phase,
+            'x': normX,
+            'y': normY,
+            'p': normPressure,
+            'tilt_x': tiltX,
+            'tilt_y': tiltY,
+            'rotation': -1,
+            'buttons': penButtons,
+            'in_range': phase != 'up' && phase != 'cancel',
+          },
+        })),
+      );
+      return true;
+    }
+
+    final normW = e.radiusMajor > 0
+        ? ((e.radiusMajor * 2.0) / targetDisp.width).clamp(0.0, 0.25)
+        : 0.0;
+    final normH = e.radiusMinor > 0
+        ? ((e.radiusMinor * 2.0) / targetDisp.height).clamp(0.0, 0.25)
+        : normW;
+    final orientationDeg = e.orientation != 0.0
+        ? (((e.orientation * 180.0 / pi).round() % 360) + 360) % 360
+        : -1;
+
+    final contact = <String, dynamic>{
+      'id': e.pointer,
+      'phase': phase,
+      'x': normX,
+      'y': normY,
+      'w': normW,
+      'h': normH,
+      'p': normPressure,
+      'o': orientationDeg,
+    };
+
+    final frameContacts = <Map<String, dynamic>>[];
+    for (final entry in _activeTouchContacts.entries) {
+      if (entry.key == e.pointer) continue;
+      frameContacts.add({...entry.value, 'phase': 'move'});
+    }
+    frameContacts.add(contact);
+
+    if (phase == 'up' || phase == 'cancel') {
+      _activeTouchContacts.remove(e.pointer);
+    } else {
+      _activeTouchContacts[e.pointer] = contact;
+    }
+
+    bind.sessionSendPointer(
+      sessionId: sessionId,
+      msg: json.encode(modify({
+        'k': 'multi_touch',
+        'v': {
+          'display': targetIdx,
+          'cancel_all': false,
+          'timestamp_us': e.timeStamp.inMicroseconds,
+          'contacts': frameContacts,
+        },
+      })),
+    );
+    return true;
+  }
+
+  void onPointCancelImage(PointerCancelEvent e) {
+    handleRawTouchPointerEvent(e, 'cancel');
+  }
+
   void onWindowBlur() {
+    cancelAllNativeTouch();
+    if (gamepadForwarding.value) {
+      bind.sessionSendPointer(
+        sessionId: sessionId,
+        msg: json.encode({
+          'k': 'gamepad_capture',
+          'v': {'paused': true},
+        }),
+      );
+    }
     _relativeMouse.onWindowBlur();
   }
 
   void onWindowFocus() {
+    if (gamepadForwarding.value) {
+      bind.sessionSendPointer(
+        sessionId: sessionId,
+        msg: json.encode({
+          'k': 'gamepad_capture',
+          'v': {'paused': false},
+        }),
+      );
+    }
     _relativeMouse.onWindowFocus();
   }
 
@@ -1848,6 +2167,7 @@ class InputModel {
     _windowRect = null;
     if (isViewOnly && !showMyCursor) return;
     if (isViewCamera) return;
+    if (handleRawTouchPointerEvent(e, 'down')) return;
 
     // Track mouse down events for duplicate detection on iOS.
     final nowMs = DateTime.now().millisecondsSinceEpoch;
@@ -1889,6 +2209,7 @@ class InputModel {
     if (isDesktop) _queryOtherWindowCoords = false;
     if (isViewOnly && !showMyCursor) return;
     if (isViewCamera) return;
+    if (handleRawTouchPointerEvent(e, 'up')) return;
 
     if (_relativeMouse.enabled.value) {
       _relativeMouse.updatePointerRegionTopLeftGlobal(e);
@@ -1911,6 +2232,7 @@ class InputModel {
   void onPointMoveImage(PointerMoveEvent e) {
     if (isViewOnly && !showMyCursor) return;
     if (isViewCamera) return;
+    if (handleRawTouchPointerEvent(e, 'move')) return;
     if (e.kind != ui.PointerDeviceKind.mouse) return;
 
     if (_relativeMouse.enabled.value) {

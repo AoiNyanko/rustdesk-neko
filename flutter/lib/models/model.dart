@@ -239,7 +239,14 @@ class FfiModel with ChangeNotifier {
         inputModel.setRelativeMouseMode(false);
         showToast(translate('rel-mouse-permission-lost-tip'));
       }
+      if (inputModel != null) {
+        if (inputModel.nativeMultiTouchMode.value) {
+          inputModel.setNativeMultiTouchMode(false);
+        }
+      }
     }
+    parent.target?.inputModel.syncAutoGamepadForwarding();
+    parent.target?.inputModel.syncNativeMultiTouchMode();
 
     debugPrint('updatePermission: $_permissions');
     notifyListeners();
@@ -1462,6 +1469,9 @@ class FfiModel with ChangeNotifier {
       }
       Map<String, dynamic> features = json.decode(evt['features']);
       _pi.features.privacyMode = features['privacy_mode'] == true;
+      _pi.features.multiTouch = features['multi_touch'] == true;
+      _pi.features.pen = features['pen'] == true;
+      _pi.features.gamepad = features['gamepad'] == true;
       if (!isCache) {
         handleResolutions(peerId, evt["resolutions"]);
       }
@@ -1488,6 +1498,8 @@ class FfiModel with ChangeNotifier {
 
     _pi.isSet.value = true;
     stateGlobal.resetLastResolutionGroupValues(peerId);
+    parent.target?.inputModel.syncAutoGamepadForwarding();
+    parent.target?.inputModel.syncNativeMultiTouchMode();
 
     if (isDesktop || isWebDesktop) {
       // checkDesktopKeyboardMode may change the keyboard mode if the current
@@ -1839,6 +1851,8 @@ class FfiModel with ChangeNotifier {
     }
     if (_viewOnly != value) {
       _viewOnly = value;
+      parent.target?.inputModel.syncAutoGamepadForwarding();
+      parent.target?.inputModel.syncNativeMultiTouchMode();
       notifyListeners();
     }
   }
@@ -4620,6 +4634,9 @@ class Resolution {
 
 class Features {
   bool privacyMode = false;
+  bool multiTouch = false;
+  bool pen = false;
+  bool gamepad = false;
 }
 
 const kInvalidDisplayIndex = -1;
@@ -4662,6 +4679,13 @@ class PeerInfo with ChangeNotifier {
       platformAdditions[kPlatformAdditionsIddImpl] == 'amyuni_idd';
   String? get gameMouseVhidStatus =>
       platformAdditions[kPlatformAdditionsGameMouseVhidStatus]?.toString();
+  String? get gameMouseBackend =>
+      platformAdditions[kPlatformAdditionsGameMouseBackend]?.toString();
+  RemoteInputBackends? get inputBackends => RemoteInputBackends.tryFromPeer(
+        raw: platformAdditions[kPlatformAdditionsInputBackends],
+        legacyVhidStatus: gameMouseVhidStatus,
+        legacyBackend: gameMouseBackend,
+      );
 
   Display? tryGetDisplay({int? display}) {
     if (displays.isEmpty) {
@@ -4777,4 +4801,140 @@ Future<void> initializeCursorAndCanvas(FFI ffi) async {
 
 clearWaitingForImage(OverlayDialogManager? dialogManager, SessionID sessionId) {
   dialogManager?.dismissByTag('$sessionId-waiting-for-image');
+}
+
+/// Structured host virtual input backend status parsed from
+/// `platform_additions["input_backends"]` (with graceful fallback for older
+/// peers that only advertise `game_mouse_vhid_status` + `game_mouse_backend`).
+class RemoteInputBackends {
+  final String zako;
+  final String gvinput;
+  final String uuycinput;
+  final String sendinput;
+  final String hostMousePref;
+  final String hostKeyboardPref;
+  final String activeMouseBackend;
+  final String activeKeyboardBackend;
+  final String vhidStatus;
+  final bool hasStructuredSnapshot;
+
+  const RemoteInputBackends({
+    required this.zako,
+    required this.gvinput,
+    required this.uuycinput,
+    required this.sendinput,
+    required this.hostMousePref,
+    required this.hostKeyboardPref,
+    required this.activeMouseBackend,
+    required this.activeKeyboardBackend,
+    required this.vhidStatus,
+    required this.hasStructuredSnapshot,
+  });
+
+  bool get zakoReady => zako == 'ready';
+  bool get gvinputReady => gvinput == 'ready';
+  bool get uuycinputReady => uuycinput == 'ready';
+
+  bool isMouseBackendReady(String backend) {
+    switch (backend) {
+      case kGameMouseBackendZako:
+        return zakoReady;
+      case kGameMouseBackendGvInput:
+        return gvinputReady;
+      case kGameMouseBackendUuycInput:
+        return uuycinputReady;
+      case kGameMouseBackendSendInput:
+        return true;
+      default:
+        return false;
+    }
+  }
+
+  bool isKeyboardBackendReady(String backend) {
+    switch (backend) {
+      case kGameMouseBackendGvInput:
+        return gvinputReady;
+      case kGameMouseBackendUuycInput:
+        return uuycinputReady;
+      case kGameMouseBackendSendInput:
+        return true;
+      default:
+        return false;
+    }
+  }
+
+  String statusFor(String backend) {
+    switch (backend) {
+      case kGameMouseBackendZako:
+        return zako;
+      case kGameMouseBackendGvInput:
+        return gvinput;
+      case kGameMouseBackendUuycInput:
+        return uuycinput;
+      case kGameMouseBackendSendInput:
+        return sendinput;
+      default:
+        return 'driver_missing';
+    }
+  }
+
+  static RemoteInputBackends? tryFromPeer({
+    required dynamic raw,
+    required String? legacyVhidStatus,
+    required String? legacyBackend,
+  }) {
+    if (raw is Map) {
+      String str(String k, String def) {
+        final v = raw[k]?.toString().trim().toLowerCase() ?? '';
+        return v.isEmpty ? def : v;
+      }
+
+      return RemoteInputBackends(
+        zako: str('zako', 'driver_missing'),
+        gvinput: str('gvinput', 'driver_missing'),
+        uuycinput: str('uuycinput', 'not_ready'),
+        sendinput: str('sendinput', 'ready'),
+        hostMousePref: str('host_mouse_pref', kGameMouseBackendAuto),
+        hostKeyboardPref: str('host_keyboard_pref', kGameMouseBackendAuto),
+        activeMouseBackend:
+            str('active_mouse_backend', kGameMouseBackendSendInput),
+        activeKeyboardBackend:
+            str('active_keyboard_backend', kGameMouseBackendSendInput),
+        vhidStatus: str('vhid_status', legacyVhidStatus ?? ''),
+        hasStructuredSnapshot: true,
+      );
+    }
+    if (legacyVhidStatus == null && legacyBackend == null) {
+      return null;
+    }
+    final ready = legacyVhidStatus == kGameMouseVhidReady;
+    final b = (legacyBackend ?? '').trim().toLowerCase();
+    final isZako = ready && b == kGameMouseBackendZako;
+    final isUuyc = ready && b == kGameMouseBackendUuycInput;
+    final isGv = ready && (b == kGameMouseBackendGvInput || (!isZako && !isUuyc));
+    return RemoteInputBackends(
+      zako: isZako ? 'ready' : 'driver_missing',
+      gvinput: isGv ? 'ready' : 'driver_missing',
+      uuycinput: isUuyc ? 'ready' : 'not_ready',
+      sendinput: 'ready',
+      hostMousePref: kGameMouseBackendAuto,
+      hostKeyboardPref: kGameMouseBackendAuto,
+      activeMouseBackend: ready
+          ? (isUuyc
+              ? kGameMouseBackendUuycInput
+              : isZako
+                  ? kGameMouseBackendZako
+                  : kGameMouseBackendGvInput)
+          : kGameMouseBackendSendInput,
+      activeKeyboardBackend: ready
+          ? (isUuyc
+              ? kGameMouseBackendUuycInput
+              : isGv
+                  ? kGameMouseBackendGvInput
+                  : kGameMouseBackendSendInput)
+          : kGameMouseBackendSendInput,
+      vhidStatus: legacyVhidStatus ?? '',
+      hasStructuredSnapshot: false,
+    );
+  }
 }

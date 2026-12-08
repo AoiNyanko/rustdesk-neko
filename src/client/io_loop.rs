@@ -2708,6 +2708,9 @@ impl<T: InvokeUiSession> Remote<T> {
                 Some(message::Union::CursorPosition(cp)) => {
                     self.handler.set_cursor_position(cp);
                 }
+                Some(message::Union::GamepadFeedback(fb)) => {
+                    self.handler.handle_gamepad_feedback(fb);
+                }
                 Some(message::Union::Clipboard(cb)) => {
                     let clipboard_allowed = {
                         let lc = self.handler.lc.read().unwrap();

@@ -376,6 +376,14 @@ pub fn get_sound_inputs() -> Vec<String> {
     {
         fn get_sound_inputs_() -> Vec<String> {
             let mut out = Vec::new();
+            #[cfg(windows)]
+            {
+                for label in crate::platform::windows::wasapi_audio::list_active_render_loopback_labels() {
+                    if !out.contains(&label) {
+                        out.push(label);
+                    }
+                }
+            }
             use cpal::traits::{DeviceTrait, HostTrait};
             // Do not use `cpal::host_from_id(cpal::HostId::ScreenCaptureKit)` for feature = "screencapturekit"
             // Because we explicitly handle the "System Sound" device.
@@ -386,7 +394,9 @@ pub fn get_sound_inputs() -> Vec<String> {
                         continue;
                     }
                     if let Ok(name) = device.name() {
-                        out.push(name);
+                        if !out.contains(&name) {
+                            out.push(name);
+                        }
                     }
                 }
             }

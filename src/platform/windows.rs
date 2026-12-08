@@ -1,5 +1,11 @@
+pub mod external_input_pipe;
 pub(crate) mod game_mouse;
+pub mod gamepad_capture;
+pub mod gamepad_vigem;
 mod gvinput_device;
+pub mod touch_injection;
+pub mod wasapi_audio;
+pub mod zako_vmouse;
 
 use super::{validate_install_app_name, CursorData, ResultType};
 use crate::{

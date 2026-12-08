@@ -1256,6 +1256,41 @@ impl<T: InvokeUiSession> Session<T> {
         send_pointer_device_event(evt, alt, ctrl, shift, command, self);
     }
 
+    pub fn send_multi_touch_frame(
+        &self,
+        frame: MultiTouchFrame,
+        alt: bool,
+        ctrl: bool,
+        shift: bool,
+        command: bool,
+    ) {
+        let mut evt = PointerDeviceEvent::new();
+        evt.set_multi_touch(frame);
+        send_pointer_device_event(evt, alt, ctrl, shift, command, self);
+    }
+
+    pub fn send_pen_event(
+        &self,
+        pen: PenEvent,
+        alt: bool,
+        ctrl: bool,
+        shift: bool,
+        command: bool,
+    ) {
+        let mut evt = PointerDeviceEvent::new();
+        evt.set_pen_event(pen);
+        send_pointer_device_event(evt, alt, ctrl, shift, command, self);
+    }
+
+    pub fn send_gamepad_event(&self, evt: GamepadEvent) {
+        if self.lc.read().unwrap().view_only.v {
+            return;
+        }
+        let mut msg_out = Message::new();
+        msg_out.set_gamepad_event(evt);
+        self.send(Data::Message(msg_out));
+    }
+
     #[inline]
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
     fn is_scroll_reverse_mode(&self) -> bool {
@@ -1801,6 +1836,7 @@ pub trait InvokeUiSession: Send + Sync + Clone + 'static + Sized + Default {
     fn printer_request(&self, id: i32, path: String);
     fn handle_screenshot_resp(&self, sid: String, msg: String);
     fn handle_terminal_response(&self, response: TerminalResponse);
+    fn handle_gamepad_feedback(&self, _fb: GamepadFeedback) {}
 }
 
 impl<T: InvokeUiSession> Deref for Session<T> {

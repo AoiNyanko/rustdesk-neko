@@ -308,6 +308,7 @@ pub fn will_session_close_close_session(session_id: SessionID) -> SyncReturn<boo
 pub fn session_close(session_id: SessionID) {
     if let Some(session) = sessions::remove_session_by_session_id(&session_id) {
         crate::keyboard::shortcuts::clear_session_state(&session_id);
+        session.stop_gamepad_capture();
         // `release_remote_keys` is not required for mobile platforms in common cases.
         // But we still call it to make the code more stable.
         #[cfg(any(target_os = "android", target_os = "ios"))]
@@ -2058,8 +2059,33 @@ pub fn session_send_mouse(session_id: SessionID, msg: String) {
                 .map(|v| matches!(v.as_str(), "1" | "Y" | "on"))
                 .unwrap_or(false);
             if game_mode {
+                let backend_to_wire = |raw: &str| -> i32 {
+                    match raw.trim().to_ascii_lowercase().as_str() {
+                        "zako" | "zako_vmouse" => 1,
+                        "gvinput" | "gameviewer" => 2,
+                        "uuycinput" | "uuyc" | "external_pipe" | "pipe" => 3,
+                        "sendinput" | "disabled" | "off" | "none" => 4,
+                        _ => 0,
+                    }
+                };
+                let mouse_code = m
+                    .get("game_mouse_backend")
+                    .map(|v| backend_to_wire(v))
+                    .unwrap_or(0);
+                let kb_code = m
+                    .get("game_keyboard_backend")
+                    .map(|v| backend_to_wire(v))
+                    .unwrap_or(0);
                 if let Some(session) = sessions::get_session_by_session_id(&session_id) {
-                    session.send_mouse(MOUSE_TYPE_GAME_MODE_START, 0, 0, false, false, false, false);
+                    session.send_mouse(
+                        MOUSE_TYPE_GAME_MODE_START,
+                        mouse_code,
+                        kb_code,
+                        false,
+                        false,
+                        false,
+                        false,
+                    );
                 }
                 return;
             }
@@ -2847,6 +2873,75 @@ pub fn main_get_common(key: String) -> String {
         }
         return serde_json::to_string(&scrap::gpu_affinity::build_affinity_snapshot())
             .unwrap_or_default();
+    } else if key == "audio-host-status" {
+        #[cfg(windows)]
+        {
+            return serde_json::to_string(
+                &crate::platform::windows::wasapi_audio::inspect_audio_host(),
+            )
+            .unwrap_or_default();
+        }
+        #[cfg(not(windows))]
+        return String::new();
+    } else if key == "audio-install-steam-driver" {
+        #[cfg(windows)]
+        {
+            let res =
+                crate::platform::windows::wasapi_audio::trigger_steam_audio_install_from_ui();
+            return serde_json::to_string(&res).unwrap_or_default();
+        }
+        #[cfg(not(windows))]
+        return String::new();
+    } else if key == "touch-injection-status" {
+        #[cfg(windows)]
+        {
+            return serde_json::to_string(
+                &crate::platform::windows::touch_injection::capabilities(),
+            )
+            .unwrap_or_default();
+        }
+        #[cfg(not(windows))]
+        return String::new();
+    } else if key == "virtual-mouse-status" {
+        #[cfg(windows)]
+        {
+            return serde_json::to_string(
+                &crate::platform::windows::game_mouse::host_status_snapshot(),
+            )
+            .unwrap_or_default();
+        }
+        #[cfg(not(windows))]
+        return String::new();
+    } else if key == "virtual-mouse-install-zako" {
+        #[cfg(windows)]
+        {
+            return serde_json::to_string(
+                &crate::platform::windows::zako_vmouse::trigger_zako_vmouse_install_from_ui(),
+            )
+            .unwrap_or_default();
+        }
+        #[cfg(not(windows))]
+        return String::new();
+    } else if key == "gamepad-host-status" {
+        #[cfg(windows)]
+        {
+            return serde_json::to_string(
+                &crate::platform::windows::gamepad_vigem::host_status_snapshot(),
+            )
+            .unwrap_or_default();
+        }
+        #[cfg(not(windows))]
+        return String::new();
+    } else if key == "gamepad-install-vigembus" {
+        #[cfg(windows)]
+        {
+            return serde_json::to_string(
+                &crate::platform::windows::gamepad_vigem::trigger_vigembus_install_from_ui(),
+            )
+            .unwrap_or_default();
+        }
+        #[cfg(not(windows))]
+        return String::new();
     } else {
         if key.starts_with("download-data-") {
             let id = key.replace("download-data-", "");

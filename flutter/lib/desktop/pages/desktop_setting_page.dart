@@ -14,7 +14,8 @@ import 'package:flutter_hbb/common/widgets/keyboard_shortcuts/page_body.dart';
 import 'package:flutter_hbb/desktop/pages/desktop_keyboard_shortcuts_page.dart';
 import 'package:flutter_hbb/desktop/pages/desktop_tab_page.dart';
 import 'package:flutter_hbb/desktop/widgets/remote_toolbar.dart';
-import 'package:flutter_hbb/desktop/widgets/gameviewer_vhid_setting.dart';
+import 'package:flutter_hbb/desktop/widgets/audio_host_status_section.dart';
+import 'package:flutter_hbb/desktop/widgets/input_drivers_setting_section.dart';
 import 'package:flutter_hbb/desktop/widgets/hwcodec_affinity_setting.dart';
 import 'package:flutter_hbb/mobile/widgets/dialog.dart';
 import 'package:flutter_hbb/models/platform_model.dart';
@@ -717,6 +718,123 @@ class _GeneralState extends State<_General> {
         ).marginOnly(left: _kCheckBoxLeftMargin * 3),
       ));
     }
+    children.add(_OptionCheckBox(
+      context,
+      'Native touch mode',
+      kOptionDefaultNativeTouchMode,
+      isServer: false,
+      update: (_) {
+        if (mounted) setState(() {});
+      },
+    ));
+    final ctrlMousePref = () {
+      final v = bind
+          .mainGetLocalOption(key: kOptionControllerGameMouseBackend)
+          .trim()
+          .toLowerCase();
+      return const ['zako', 'gvinput', 'uuycinput', 'sendinput'].contains(v)
+          ? v
+          : 'auto';
+    }();
+    final ctrlKbPref = () {
+      final v = bind
+          .mainGetLocalOption(key: kOptionControllerGameKeyboardBackend)
+          .trim()
+          .toLowerCase();
+      return const ['gvinput', 'uuycinput', 'sendinput'].contains(v)
+          ? v
+          : 'auto';
+    }();
+    children.add(Padding(
+      padding: const EdgeInsets.fromLTRB(16, 8, 16, 4),
+      child: Row(
+        children: [
+          Expanded(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text(
+                  translate('Default game mouse backend'),
+                  style: const TextStyle(fontSize: 13),
+                ),
+                const SizedBox(height: 4),
+                DropdownButtonFormField<String>(
+                  value: ctrlMousePref,
+                  isExpanded: true,
+                  decoration: const InputDecoration(
+                    isDense: true,
+                    contentPadding:
+                        EdgeInsets.symmetric(horizontal: 10, vertical: 8),
+                    border: OutlineInputBorder(),
+                  ),
+                  items: [
+                    DropdownMenuItem(
+                        value: 'auto', child: Text(translate('Auto'))),
+                    const DropdownMenuItem(
+                        value: 'zako', child: Text('ZakoVirtualMouse')),
+                    const DropdownMenuItem(
+                        value: 'gvinput', child: Text('GvInput')),
+                    const DropdownMenuItem(
+                        value: 'uuycinput', child: Text('UUYCInput')),
+                    const DropdownMenuItem(
+                        value: 'sendinput', child: Text('SendInput')),
+                  ],
+                  onChanged: (v) async {
+                    if (v == null) return;
+                    await bind.mainSetLocalOption(
+                      key: kOptionControllerGameMouseBackend,
+                      value: v == 'auto' ? '' : v,
+                    );
+                    if (mounted) setState(() {});
+                  },
+                ),
+              ],
+            ),
+          ),
+          const SizedBox(width: 12),
+          Expanded(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text(
+                  translate('Default game keyboard backend'),
+                  style: const TextStyle(fontSize: 13),
+                ),
+                const SizedBox(height: 4),
+                DropdownButtonFormField<String>(
+                  value: ctrlKbPref,
+                  isExpanded: true,
+                  decoration: const InputDecoration(
+                    isDense: true,
+                    contentPadding:
+                        EdgeInsets.symmetric(horizontal: 10, vertical: 8),
+                    border: OutlineInputBorder(),
+                  ),
+                  items: [
+                    DropdownMenuItem(
+                        value: 'auto', child: Text(translate('Auto'))),
+                    const DropdownMenuItem(
+                        value: 'gvinput', child: Text('GvInput')),
+                    const DropdownMenuItem(
+                        value: 'uuycinput', child: Text('UUYCInput')),
+                    const DropdownMenuItem(
+                        value: 'sendinput', child: Text('SendInput')),
+                  ],
+                  onChanged: (v) async {
+                    if (v == null) return;
+                    await bind.mainSetLocalOption(
+                      key: kOptionControllerGameKeyboardBackend,
+                      value: v == 'auto' ? '' : v,
+                    );
+                    if (mounted) setState(() {});
+                  },
+                ),
+              ],
+            ),
+          ),
+        ],
+      ),
+    ));
     return _Card(title: 'Other', children: children);
   }
 
@@ -801,7 +919,14 @@ class _GeneralState extends State<_General> {
           setState(() {});
         },
       ).marginOnly(left: _kContentHMargin);
-      return _Card(title: 'Audio Input Device', children: [child]);
+      return _Card(title: 'Audio Input Device', children: [
+        child,
+        if (isWindows)
+          AudioHostStatusSection(
+            horizontalMargin: _kContentHMargin,
+            onDevicesChanged: () => setState(() {}),
+          ),
+      ]);
     }
 
     return AudioInput(builder: builder, isCm: false, isVoiceCall: false);
@@ -1050,6 +1175,13 @@ class _SafetyState extends State<_Safety> with AutomaticKeepAliveClientMixin {
               block: locked,
               child: Column(children: [
                 permissions(context),
+                if (isWindows)
+                  _Card(title: 'Input Settings', children: [
+                    InputDriversSettingSection(
+                      enabled: !locked,
+                      horizontalMargin: _kContentHMargin,
+                    ),
+                  ]),
                 password(context),
                 _Card(title: '2FA', children: [tfa()]),
                 if (!isChangeIdDisabled())
@@ -1264,21 +1396,6 @@ class _SafetyState extends State<_Safety> with AutomaticKeepAliveClientMixin {
             _OptionCheckBox(
                 context, 'Enable keyboard/mouse', kOptionEnableKeyboard,
                 enabled: enabled, fakeValue: fakeValue),
-            if (isWindows)
-              _OptionCheckBox(context, 'Prefer GameViewer VHID for game mouse',
-                  kGameViewerVhidOption,
-                  enabled: enabled,
-                  optGetter: () =>
-                      bind.mainGetOptionSync(key: kGameViewerVhidOption) == 'Y',
-                  optSetter: (key, value) async {
-                    if (value && !await confirmGameViewerVhid(context)) return;
-                    await bind.mainSetOption(
-                        key: key, value: value ? 'Y' : 'N');
-                  },
-                  trailing: Tooltip(
-                    message: translate('gameviewer-vhid-risk-tip'),
-                    child: const Icon(Icons.info_outline, size: 16),
-                  )),
             if (isWindows)
               _OptionCheckBox(
                   context, 'Enable remote printer', kOptionEnableRemotePrinter,

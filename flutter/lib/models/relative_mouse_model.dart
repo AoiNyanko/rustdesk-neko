@@ -418,10 +418,29 @@ class RelativeMouseModel {
     }
   }
 
-  bool setRelativeMouseMode(bool value, {bool useGameMode = false}) {
+  // Active negotiated backends for Game Mouse Mode (encoded into MOUSE_TYPE_GAME_MODE_START).
+  String _gameMouseBackend = kGameMouseBackendAuto;
+  String _gameKeyboardBackend = kGameMouseBackendAuto;
+
+  bool setRelativeMouseMode(
+    bool value, {
+    bool useGameMode = false,
+    String? mouseBackend,
+    String? keyboardBackend,
+  }) {
     if (_disposed) return false;
-    if (value && enabled.value && gameMode.value != useGameMode) {
-      // Cleanly exit the previous mode before entering the newly requested mode.
+    final nextMouse = (mouseBackend != null && mouseBackend.isNotEmpty)
+        ? mouseBackend
+        : kGameMouseBackendAuto;
+    final nextKb = (keyboardBackend != null && keyboardBackend.isNotEmpty)
+        ? keyboardBackend
+        : kGameMouseBackendAuto;
+    final backendChanged = useGameMode &&
+        enabled.value &&
+        gameMode.value &&
+        (_gameMouseBackend != nextMouse || _gameKeyboardBackend != nextKb);
+    if (value && enabled.value && (gameMode.value != useGameMode || backendChanged)) {
+      // Cleanly exit the previous mode/backend before entering the newly requested one.
       setRelativeMouseMode(false);
     }
     if (isWindows &&
@@ -455,6 +474,13 @@ class RelativeMouseModel {
     if (value) {
       try {
         gameMode.value = useGameMode;
+        if (useGameMode) {
+          _gameMouseBackend = nextMouse;
+          _gameKeyboardBackend = nextKb;
+        } else {
+          _gameMouseBackend = kGameMouseBackendAuto;
+          _gameKeyboardBackend = kGameMouseBackendAuto;
+        }
         if (isDesktop) {
           final requestId = ++_enableRequestId;
           if (isMacOS) {
@@ -578,6 +604,8 @@ class RelativeMouseModel {
       {
         'relative_mouse_mode': '1',
         if (gameMode.value) 'game_mode': '1',
+        if (gameMode.value) 'game_mouse_backend': _gameMouseBackend,
+        if (gameMode.value) 'game_keyboard_backend': _gameKeyboardBackend,
         'type': 'move_relative',
         'x': '0',
         'y': '0',

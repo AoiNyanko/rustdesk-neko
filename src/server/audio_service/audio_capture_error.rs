@@ -43,6 +43,13 @@ impl CaptureErrorHandler {
     pub(super) fn needs_restart(&self) -> bool {
         self.interrupted.load(Ordering::Relaxed)
     }
+
+    #[cfg(windows)]
+    pub(super) fn request_restart(&self, reason: &str) {
+        if !self.interrupted.swap(true, Ordering::AcqRel) {
+            hbb_common::log::info!("Requesting audio capture stream restart: {reason}");
+        }
+    }
 }
 
 #[cfg(test)]

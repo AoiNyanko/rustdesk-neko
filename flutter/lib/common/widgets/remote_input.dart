@@ -4,6 +4,7 @@ import 'dart:math';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter/gestures.dart';
+import 'package:get/get.dart';
 
 import 'package:flutter_hbb/models/platform_model.dart';
 import 'package:flutter_hbb/common.dart';
@@ -119,10 +120,24 @@ class _RawTouchGestureDetectorRegionState
 
   @override
   Widget build(BuildContext context) {
-    return RawGestureDetector(
-      child: widget.child,
-      gestures: makeGestures(context),
-    );
+    return Obx(() {
+      if (inputModel.nativeMultiTouchMode.value &&
+          inputModel.isNativeMultiTouchSupported) {
+        return Listener(
+          behavior: HitTestBehavior.translucent,
+          onPointerDown: (e) => inputModel.handleRawTouchPointerEvent(e, 'down'),
+          onPointerMove: (e) => inputModel.handleRawTouchPointerEvent(e, 'move'),
+          onPointerUp: (e) => inputModel.handleRawTouchPointerEvent(e, 'up'),
+          onPointerCancel: (e) =>
+              inputModel.handleRawTouchPointerEvent(e, 'cancel'),
+          child: widget.child,
+        );
+      }
+      return RawGestureDetector(
+        child: widget.child,
+        gestures: makeGestures(context),
+      );
+    });
   }
 
   bool isNotTouchBasedDevice() {
@@ -623,6 +638,7 @@ class RawPointerMouseRegion extends StatelessWidget {
         inputModel.onPointUpImage(evt);
       },
       onPointerMove: inputModel.onPointMoveImage,
+      onPointerCancel: inputModel.onPointCancelImage,
       onPointerSignal: inputModel.onPointerSignalImage,
       onPointerPanZoomStart: inputModel.onPointerPanZoomStart,
       onPointerPanZoomUpdate: inputModel.onPointerPanZoomUpdate,

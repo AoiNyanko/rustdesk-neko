@@ -222,8 +222,15 @@ mod cpal_impl {
         stream: Option<ActiveCaptureStream>,
     }
 
+    #[allow(dead_code)]
+    enum ActiveStreamHandle {
+        Cpal(Box<dyn StreamTrait>),
+        #[cfg(windows)]
+        WasapiLoopback(crate::platform::windows::wasapi_audio::WasapiLoopbackStream),
+    }
+
     struct ActiveCaptureStream {
-        stream: Option<Box<dyn StreamTrait>>,
+        stream: Option<ActiveStreamHandle>,
         format: Arc<Message>,
         _encoder_worker: audio_capture_queue::CaptureEncoderWorker,
         errors: CaptureErrorHandler,
@@ -472,6 +479,13 @@ mod cpal_impl {
     }
 
     fn play(sp: &GenericService) -> ResultType<ActiveCaptureStream> {
+        #[cfg(windows)]
+        {
+            let audio_input = super::get_audio_input();
+            if crate::platform::windows::wasapi_audio::should_use_wasapi_loopback(&audio_input) {
+                return play_windows_wasapi_loopback(sp, audio_input);
+            }
+        }
         use cpal::SampleFormat::*;
         let (device, config) = get_device()?;
         let sp = sp.clone();
@@ -520,7 +534,96 @@ mod cpal_impl {
         #[cfg(target_os = "macos")]
         log::info!("Audio capture start call succeeded");
         Ok(ActiveCaptureStream {
-            stream: Some(Box::new(stream)),
+            stream: Some(ActiveStreamHandle::Cpal(Box::new(stream))),
+            format: Arc::new(create_format_msg(sample_rate, ch as _)),
+            _encoder_worker: encoder_worker,
+            errors,
+        })
+    }
+
+    #[cfg(windows)]
+    fn play_windows_wasapi_loopback(
+        sp: &GenericService,
+        audio_input: String,
+    ) -> ResultType<ActiveCaptureStream> {
+        use crate::platform::windows::wasapi_audio::WasapiLoopbackStream;
+
+        let errors = CaptureErrorHandler::default();
+        let restart_errors = errors.clone();
+        let processor_errors = errors.clone();
+
+        // Start capture with a lazy pipeline initialized on the first format-known state.
+        // We probe/initialize WASAPI first via a small channel handshake inside `start`.
+        let sp_clone = sp.clone();
+        // We need the format before creating the encoder worker, so use a oneshot-buffered
+        // sample bridge only until the stream starts, or create encoder once `start` returns.
+        // Even cleaner: queue samples into a mutex-protected Option<Pipeline> set right after
+        // `WasapiLoopbackStream::start` returns (the first 10 ms packet arrives after start).
+        struct WasapiPipeline {
+            frame: audio_capture::CaptureFrameBuffer,
+            processor: CaptureFrameProcessor,
+        }
+        let pipeline_slot: Arc<Mutex<Option<WasapiPipeline>>> = Arc::new(Mutex::new(None));
+        let pipeline_cb = pipeline_slot.clone();
+
+        let stream = WasapiLoopbackStream::start(
+            audio_input,
+            move |samples: &[f32]| {
+                if processor_errors.needs_restart() {
+                    return;
+                }
+                if let Ok(mut guard) = pipeline_cb.lock() {
+                    if let Some(pipe) = guard.as_mut() {
+                        pipe.frame.process(samples.iter().copied(), |frame| {
+                            processor_errors.process_frame(|| pipe.processor.process(frame));
+                        });
+                    }
+                }
+            },
+            move |reason: &str| {
+                restart_errors.request_restart(reason);
+            },
+        )?;
+
+        let fmt = stream.format();
+        let sample_rate_0 = fmt.sample_rate;
+        let sample_rate = if sample_rate_0 < 12000 {
+            8000
+        } else if sample_rate_0 < 16000 {
+            12000
+        } else if sample_rate_0 < 24000 {
+            16000
+        } else if sample_rate_0 < 48000 {
+            24000
+        } else {
+            48000
+        };
+        let ch = if fmt.channels > 1 { Stereo } else { Mono };
+        let max_channels = fmt.channels.max(ch as u16);
+        let (_, max_packet_samples) = capture_packet_layout(sample_rate, max_channels)?;
+        let encoder_config = audio_capture_queue::CaptureEncoderConfig {
+            sample_rate,
+            encode_channel: ch,
+            max_packet_samples,
+        };
+        let (sender, encoder_worker) =
+            audio_capture_queue::start_capture_encoder(encoder_config, sp_clone)?;
+
+        let (_, capture_frame_samples) = capture_packet_layout(sample_rate_0, fmt.channels)?;
+        let frame = audio_capture::CaptureFrameBuffer::new(capture_frame_samples)?;
+        let processor = CaptureFrameProcessor::new(
+            CaptureFrameProcessorConfig {
+                input_rate: sample_rate_0,
+                output_rate: sample_rate,
+                device_channel: fmt.channels,
+                encode_channel: ch as u16,
+            },
+            sender,
+        )?;
+        *pipeline_slot.lock().unwrap() = Some(WasapiPipeline { frame, processor });
+
+        Ok(ActiveCaptureStream {
+            stream: Some(ActiveStreamHandle::WasapiLoopback(stream)),
             format: Arc::new(create_format_msg(sample_rate, ch as _)),
             _encoder_worker: encoder_worker,
             errors,

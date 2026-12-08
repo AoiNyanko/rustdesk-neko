@@ -1349,6 +1349,19 @@ void showOptions(
             child: Text(translate('Lock canvas')),
             value: gFFI.canvasModel.locked,
             onChanged: (value) => gFFI.canvasModel.setLocked(value == true)));
+    if (gFFI.ffiModel.pi.features.multiTouch &&
+        gFFI.ffiModel.keyboard &&
+        !gFFI.ffiModel.viewOnly) {
+      displayToggles.insert(
+          1,
+          TToggleMenu(
+              child: Text(translate('Native multi-touch')),
+              value: gFFI.inputModel.nativeMultiTouchMode.value,
+              onChanged: (value) {
+                gFFI.inputModel
+                    .setNativeMultiTouchMode(value == true, persist: true);
+              }));
+    }
   }
 
   List<TToggleMenu> privacyModeList = [];
