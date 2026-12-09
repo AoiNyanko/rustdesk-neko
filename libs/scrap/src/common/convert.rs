@@ -297,6 +297,11 @@ pub fn scale_i420(
     let src_u = unsafe { src.as_ptr().add(src_fmt.u) };
     let dst_y_ptr = dst.as_mut_ptr();
     let dst_u_ptr = unsafe { dst.as_mut_ptr().add(dst_u) };
+    let filter = if dst_w < src_fmt.w || dst_h < src_fmt.h {
+        FilterMode::kFilterBox
+    } else {
+        FilterMode::kFilterBilinear
+    };
     match src_fmt.pixfmt {
         crate::Pixfmt::I420 => {
             let src_v = unsafe { src.as_ptr().add(src_fmt.v) };
@@ -318,7 +323,7 @@ pub fn scale_i420(
                 dst_stride_uv as _,
                 dst_w as _,
                 dst_h as _,
-                FilterMode::kFilterBilinear,
+                filter,
             ));
         }
         crate::Pixfmt::I444 => {
@@ -341,7 +346,7 @@ pub fn scale_i420(
                 dst_stride_uv as _,
                 dst_w as _,
                 dst_h as _,
-                FilterMode::kFilterBilinear,
+                filter,
             ));
         }
         crate::Pixfmt::NV12 => {
@@ -358,7 +363,7 @@ pub fn scale_i420(
                 dst_stride_uv as _,
                 dst_w as _,
                 dst_h as _,
-                FilterMode::kFilterBilinear,
+                filter,
             ));
         }
         _ => unreachable!("validated YUV format"),
@@ -408,6 +413,11 @@ pub fn scale_bgra(
         .checked_mul(dst_height)
         .ok_or_else(|| hbb_common::anyhow::anyhow!("BGRA destination size overflow"))?;
     destination.resize(dst_len, 0);
+    let filter = if dst_width < src_width || dst_height < src_height {
+        FilterMode::kFilterBox
+    } else {
+        FilterMode::kFilterBilinear
+    };
     call_yuv!(ARGBScale(
         source.as_ptr(),
         src_stride as _,
@@ -417,7 +427,7 @@ pub fn scale_bgra(
         dst_stride as _,
         dst_width as _,
         dst_height as _,
-        FilterMode::kFilterBilinear,
+        filter,
     ));
     Ok(())
 }

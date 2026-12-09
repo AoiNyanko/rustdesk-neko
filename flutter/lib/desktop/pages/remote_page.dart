@@ -1349,11 +1349,18 @@ class _ImagePaintState extends State<ImagePaint> {
           width: displays[i].width * sizeScale,
           height: displays[i].height * sizeScale,
           child: _trackCursorDisplay(
-            Obx(() => Texture(
-                  textureId: textureId.value,
-                  filterQuality:
-                      isViewOriginal ? FilterQuality.none : FilterQuality.low,
-                )),
+            AnimatedBuilder(
+              animation: widget.ffi.qualityMonitorModel,
+              builder: (_, __) {
+                final scaled = !isViewOriginal ||
+                    widget.ffi.qualityMonitorModel.isStreamScaled;
+                return Obx(() => Texture(
+                      textureId: textureId.value,
+                      filterQuality:
+                          scaled ? FilterQuality.high : FilterQuality.none,
+                    ));
+              },
+            ),
             displays[i],
           ),
         ));

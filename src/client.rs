@@ -56,7 +56,7 @@ use hbb_common::{
     rand,
     rendezvous_proto::*,
     sha2::{Digest, Sha256},
-    socket_client::{connect_tcp, connect_tcp_local, ipv4_to_ipv6, new_direct_udp_for_unverified},
+    socket_client::{connect_tcp, connect_tcp_local, ipv4_to_ipv6},
     sodiumoxide::{base64, crypto::sign},
     timeout,
     tokio::{
@@ -519,7 +519,7 @@ impl Client {
             && policy.allow_ipv4()
             && policy.allow_udp_direct()
         {
-            if let Ok((socket, addr)) = new_direct_udp_for_unverified(&rendezvous_server).await {
+            if let Ok((socket, addr)) = new_direct_udp_v4_for_unverified(&rendezvous_server).await {
                 let udp_port = Arc::new(Mutex::new(0));
                 let up_cloned = udp_port.clone();
                 let socket_cloned = socket.clone();
@@ -6448,6 +6448,19 @@ pub mod peer_online {
             assert!(!Client::is_expected_webrtc_ice_candidate(&ice, "session-b"));
         }
     }
+}
+
+async fn new_direct_udp_v4_for_unverified(
+    target: &str,
+) -> ResultType<(Arc<UdpSocket>, SocketAddr)> {
+    let addrs = hbb_common::timeout(1000, tokio::net::lookup_host(target)).await??;
+    let peer_addr = addrs
+        .into_iter()
+        .find(|a| a.is_ipv4())
+        .ok_or_else(|| anyhow!("no IPv4 address for {target}"))?;
+    let local_addr = Config::get_any_listen_addr(true);
+    let socket = UdpSocket::bind(local_addr).await?;
+    Ok((Arc::new(socket), peer_addr))
 }
 
 async fn test_udp_uat(

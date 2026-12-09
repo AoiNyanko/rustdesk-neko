@@ -1596,7 +1596,7 @@ impl Connection<'_> {
                 0,
                 None,
             ));
-            let stream = std::mem::replace(&mut conn.stream, dummy_stream);
+            let stream = std::mem::replace(&mut *conn.stream, dummy_stream);
             let media_datagrams = conn.media_datagrams.take();
             if tx
                 .send(MigratedTransport {
@@ -1616,7 +1616,7 @@ impl Connection<'_> {
                 // Keep caller-owned KCP/UDP transport alive until the adopting session drops it.
                 let _ = keepalive_rx.await;
             }
-            return;
+            return (None, None);
         }
         clear_pending_transport_migrations_for(conn.inner.id());
         video_service::notify_video_frame_fetched_by_conn_id(id, None);
@@ -1813,7 +1813,7 @@ impl Connection<'_> {
         });
         // Keep the old transport alive briefly after adopting the new one so a fast old-path
         // FIN / QUIC CONNECTION_CLOSE never races ahead of our ACK on a slower new path.
-        let old_stream = std::mem::replace(&mut self.stream, migrated.stream);
+        let old_stream = std::mem::replace(&mut *self.stream, migrated.stream);
         let old_media = std::mem::replace(&mut self.media_datagrams, new_media);
         let old_keepalive = self._migrated_keepalive.replace(migrated._keepalive);
         tokio::spawn(async move {
@@ -2364,6 +2364,17 @@ impl Connection<'_> {
                             // for storage, so it is retried rather than dropped.
                             if text.trim().is_empty() {
                                 return Ok(text);
+                            }
+                            if let Ok(v) = serde_json::from_str::<Value>(&text) {
+                                // Community rustdesk-api returns {"code":0,"message":"success",...}.
+                                if v.get("code").and_then(|c| c.as_i64()) == Some(0)
+                                    && v.get("error")
+                                        .and_then(|e| e.as_str())
+                                        .map(|s| s.is_empty())
+                                        .unwrap_or(true)
+                                {
+                                    return Ok(text);
+                                }
                             }
                             let server_err = serde_json::from_str::<Value>(&text)
                                 .ok()

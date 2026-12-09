@@ -832,7 +832,7 @@ pub static ref T: std::collections::HashMap<&'static str, &'static str> =
         ("Target bitrate (kb/s)", ""),
         ("Reference bitrate (kb/s)", ""),
         ("Minimum FPS", ""),
-        ("custom-policy-legacy-host-tip", ""),    ].iter().cloned().collect();
+        ("custom-policy-legacy-host-tip", ""),
         ("Use DRM screen capture", "Usa cattura schermo DRM"),
         ("drm-capture-tip", "Cattura lo schermo direttamente dalla scheda grafica tramite il servizio RustDesk, senza il prompt di condivisione dello schermo Wayland, anche al login schermo. Potrebbe non funzionare con tutti i dispositivi; se le connessioni chiedono ancora di condividere lo schermo, disabilita questa opzione o usa X11. La modifica di questa opzione disconnetterà le sessioni attuali."),
         ("wayland-drm-tip", "Per l'accesso non presidiato in Wayland, prova 'Cattura schermo DRM', o se non funziona usa X11."),

@@ -832,7 +832,7 @@ pub static ref T: std::collections::HashMap<&'static str, &'static str> =
         ("Target bitrate (kb/s)", ""),
         ("Reference bitrate (kb/s)", ""),
         ("Minimum FPS", ""),
-        ("custom-policy-legacy-host-tip", ""),    ].iter().cloned().collect();
+        ("custom-policy-legacy-host-tip", ""),
         ("Use DRM screen capture", ""),
         ("drm-capture-tip", ""),
         ("wayland-drm-tip", ""),

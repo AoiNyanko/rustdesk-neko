@@ -1080,7 +1080,7 @@ fn create_scale_pipeline(
     ComPtr<ID3D11VideoProcessorOutputView>,
 )> {
     unsafe {
-        let content_desc = D3D11_VIDEO_PROCESSOR_CONTENT_DESC {
+        let mut content_desc = D3D11_VIDEO_PROCESSOR_CONTENT_DESC {
             InputFrameFormat: D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE,
             InputFrameRate: DXGI_RATIONAL {
                 Numerator: 60,
@@ -1094,13 +1094,21 @@ fn create_scale_pipeline(
             },
             OutputWidth: output_width as u32,
             OutputHeight: output_height as u32,
-            Usage: D3D11_VIDEO_USAGE_PLAYBACK_NORMAL,
+            Usage: D3D11_VIDEO_USAGE_OPTIMAL_QUALITY,
         };
         let mut enumerator: *mut ID3D11VideoProcessorEnumerator = ptr::null_mut();
-        wrap_hresult((*video_device.0).CreateVideoProcessorEnumerator(
+        if wrap_hresult((*video_device.0).CreateVideoProcessorEnumerator(
             &content_desc,
             &mut enumerator,
-        ))?;
+        ))
+        .is_err()
+        {
+            content_desc.Usage = D3D11_VIDEO_USAGE_PLAYBACK_NORMAL;
+            wrap_hresult((*video_device.0).CreateVideoProcessorEnumerator(
+                &content_desc,
+                &mut enumerator,
+            ))?;
+        }
         let enumerator = ComPtr(enumerator);
         let mut processor: *mut ID3D11VideoProcessor = ptr::null_mut();
         wrap_hresult((*video_device.0).CreateVideoProcessor(

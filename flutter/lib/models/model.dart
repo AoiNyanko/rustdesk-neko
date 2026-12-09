@@ -3968,6 +3968,10 @@ class QualityMonitorModel with ChangeNotifier {
 
   bool get show => _show;
   QualityMonitorData get data => _data;
+  bool get isStreamScaled =>
+      _data.encodedSize != null &&
+      _data.desktopSize != null &&
+      _data.encodedSize != _data.desktopSize;
   String get hotSwitchState => _hotSwitchState;
   String get hotSwitchTarget => _hotSwitchTarget;
   String get hotSwitchDetail => _hotSwitchDetail;

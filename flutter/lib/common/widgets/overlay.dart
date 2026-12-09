@@ -631,6 +631,7 @@ class QualityMonitor extends StatelessWidget {
         final data = qualityMonitorModel.data;
         final showMore =
             bind.mainGetLocalOption(key: kOptionShowQualityMonitorMore) == 'Y';
+        final isQuic = (data.transport ?? '').toLowerCase() == 'quic';
         return Container(
           constraints: const BoxConstraints(maxWidth: 280),
           padding: const EdgeInsets.all(8),
@@ -663,13 +664,13 @@ class QualityMonitor extends StatelessWidget {
                   rightColor: Colors.green),
               if (showMore)
                 _row("Net", "${data.rtt ?? '-'} / ${data.jitter ?? '-'} ms"),
-              if (showMore && data.loss != null)
+              if (showMore && isQuic && data.loss != null)
                 _row("Raw loss", "${data.loss}%",
                     rightColor: _lossColor(data.loss)),
-              if (showMore && data.repairedLoss != null)
+              if (showMore && isQuic && data.repairedLoss != null)
                 _row("Repaired loss", "${data.repairedLoss}%",
                     rightColor: _lossColor(data.repairedLoss)),
-              if (showMore && data.applicationDrop != null)
+              if (showMore && isQuic && data.applicationDrop != null)
                 _row("Application drop", "${data.applicationDrop}%",
                     rightColor: _lossColor(data.applicationDrop)),
               if (showMore)
