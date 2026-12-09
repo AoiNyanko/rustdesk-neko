@@ -1643,10 +1643,10 @@ pub fn handle_key_for_conn_(evt: &KeyEvent, conn: i32) {
     if EXITING.load(Ordering::SeqCst) {
         return;
     }
-    let _lock_mode_handler = create_lock_mode_handler(evt);
     if crate::platform::windows::game_mouse::handle_key(evt, conn) {
         return;
     }
+    let _lock_mode_handler = create_lock_mode_handler(evt);
     handle_key_inner(evt, true);
 }
 

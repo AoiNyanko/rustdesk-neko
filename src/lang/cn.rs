@@ -944,6 +944,7 @@ pub static ref T: std::collections::HashMap<&'static str, &'static str> =
         ("Reference bitrate (kb/s)", "参考码率（kb/s）"),
         ("Minimum FPS", "最低帧率"),
         ("Maximum FPS", "最高帧率"),
+        ("Advanced", "高级选项"),
         ("custom-policy-legacy-host-tip", "被控端仍使用旧版百分比画质与帧率限制。升级被控端后可使用目标码率、参考码率与 5–240 FPS 协商。"),
         ("custom-policy-units-tip", "参考码率是清晰度基线，目标码率是峰值上限；自适应只调整当前上限，不改变固定输出尺寸。"),    ].iter().cloned().collect();
 }

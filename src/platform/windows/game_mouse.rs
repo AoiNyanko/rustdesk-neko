@@ -16,7 +16,12 @@ use base::{
 };
 use hbb_common::config::Config;
 use serde::{Deserialize, Serialize};
-use std::{collections::HashMap, sync::Mutex};
+use std::{
+    collections::HashMap,
+    sync::Mutex,
+    time::{Duration, Instant},
+};
+use winapi::um::winuser::{GetKeyState, VK_CAPITAL, VK_NUMLOCK};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum HidKey {
@@ -826,6 +831,53 @@ pub fn host_status_snapshot() -> VirtualMouseHostStatus {
     }
 }
 
+const HID_USAGE_CAPS_LOCK: u8 = 0x39;
+const HID_USAGE_NUM_LOCK: u8 = 0x53;
+const LOCK_SYNC_DEBOUNCE: Duration = Duration::from_millis(120);
+
+fn is_numlock_sensitive_usage(usage: u8) -> bool {
+    (0x59..=0x63).contains(&usage)
+}
+
+fn is_capslock_sensitive_usage(usage: u8) -> bool {
+    (0x04..=0x1D).contains(&usage)
+}
+
+fn key_event_has_modifier(evt: &KeyEvent, target: ControlKey) -> bool {
+    evt.modifiers
+        .iter()
+        .any(|m| m.enum_value().ok() == Some(target))
+}
+
+fn host_vk_toggled(vk: i32) -> bool {
+    unsafe { (GetKeyState(vk) & 1) != 0 }
+}
+
+fn should_toggle_lock_state(
+    desired: bool,
+    os_state: bool,
+    cached: Option<(bool, Instant)>,
+    now: Instant,
+) -> bool {
+    let effective = match cached {
+        Some((expected, at)) if now.saturating_duration_since(at) < LOCK_SYNC_DEBOUNCE => expected,
+        _ => os_state,
+    };
+    effective != desired
+}
+
+fn keys_with_usage(mut keys: [u8; 6], usage: u8) -> [u8; 6] {
+    if usage == 0 || keys.contains(&usage) {
+        return keys;
+    }
+    if let Some(slot) = keys.iter_mut().find(|k| **k == 0) {
+        *slot = usage;
+    } else {
+        keys[5] = usage;
+    }
+    keys
+}
+
 #[derive(Default)]
 struct Peer {
     relative: bool,
@@ -841,6 +893,8 @@ struct Peer {
     hid_keys: Vec<u8>,
     released_modifiers: u8,
     released_keys: Vec<u8>,
+    expected_numlock: Option<(bool, Instant)>,
+    expected_capslock: Option<(bool, Instant)>,
 }
 
 #[derive(Default)]
@@ -1015,6 +1069,108 @@ impl Manager {
         }
     }
 
+    fn tap_lock_key(&mut self, backend: ActiveBackend, lock_usage: u8) -> bool {
+        if !self
+            .pool
+            .supports_keyboard_usage(backend, HidKey::Usage(lock_usage))
+        {
+            return false;
+        }
+        let (modifiers, keys) = held_keyboard_for(&self.peers, backend);
+        let keys_down = keys_with_usage(keys, lock_usage);
+        match backend {
+            ActiveBackend::UuycInput => {
+                if let Err(error) = self
+                    .pool
+                    .send_key_edge(backend, lock_usage, true, modifiers, keys_down)
+                    .and_then(|_| {
+                        self.pool
+                            .send_key_edge(backend, lock_usage, false, modifiers, keys)
+                    })
+                {
+                    hbb_common::throttled_log!(
+                        Duration::from_secs(60),
+                        warn,
+                        "External pipe lock-key sync (0x{:02X}) failed: {}",
+                        lock_usage,
+                        error
+                    );
+                    self.mark_backend_failed(ActiveBackend::UuycInput);
+                    return false;
+                }
+                true
+            }
+            ActiveBackend::GvInput => {
+                if let Err(error) = self
+                    .pool
+                    .send_keyboard(backend, modifiers, keys_down)
+                    .and_then(|_| self.pool.send_keyboard(backend, modifiers, keys))
+                {
+                    hbb_common::throttled_log!(
+                        Duration::from_secs(60),
+                        warn,
+                        "Virtual HID lock-key sync (0x{:02X}) failed: {}",
+                        lock_usage,
+                        error
+                    );
+                    self.mark_backend_failed(backend);
+                    return false;
+                }
+                true
+            }
+            ActiveBackend::Zako => false,
+        }
+    }
+
+    fn sync_lock_state_for_key(
+        &mut self,
+        conn: i32,
+        backend: ActiveBackend,
+        evt: &KeyEvent,
+        hid_key: HidKey,
+    ) {
+        let HidKey::Usage(usage) = hid_key else {
+            return;
+        };
+        if usage == HID_USAGE_NUM_LOCK {
+            if let Some(peer) = self.peers.get_mut(&conn) {
+                peer.expected_numlock = None;
+            }
+            return;
+        }
+        if usage == HID_USAGE_CAPS_LOCK {
+            if let Some(peer) = self.peers.get_mut(&conn) {
+                peer.expected_capslock = None;
+            }
+            return;
+        }
+        if !evt.down {
+            return;
+        }
+        let now = Instant::now();
+        if is_numlock_sensitive_usage(usage) {
+            let desired = key_event_has_modifier(evt, ControlKey::NumLock);
+            let cached = self.peers.get(&conn).and_then(|p| p.expected_numlock);
+            if should_toggle_lock_state(desired, host_vk_toggled(VK_NUMLOCK), cached, now) {
+                if self.tap_lock_key(backend, HID_USAGE_NUM_LOCK) {
+                    if let Some(peer) = self.peers.get_mut(&conn) {
+                        peer.expected_numlock = Some((desired, now));
+                    }
+                }
+            }
+        } else if is_capslock_sensitive_usage(usage) {
+            let desired = key_event_has_modifier(evt, ControlKey::CapsLock);
+            let cached = self.peers.get(&conn).and_then(|p| p.expected_capslock);
+            if should_toggle_lock_state(desired, host_vk_toggled(VK_CAPITAL), cached, now) {
+                if self.tap_lock_key(backend, HID_USAGE_CAPS_LOCK) {
+                    if let Some(peer) = self.peers.get_mut(&conn) {
+                        peer.expected_capslock = Some((desired, now));
+                    }
+                }
+            }
+        }
+    }
+
     fn end(&mut self, conn: i32) {
         let (prev_mouse, prev_kb, had_buttons, had_keys) =
             if let Some(peer) = self.peers.get_mut(&conn) {
@@ -1028,6 +1184,8 @@ impl Manager {
                 peer.game_mode = false;
                 peer.mouse_failed = false;
                 peer.kb_failed = false;
+                peer.expected_numlock = None;
+                peer.expected_capslock = None;
                 (prev_mouse, prev_kb, had_buttons, had_keys)
             } else {
                 (None, None, false, false)
@@ -1220,7 +1378,13 @@ impl Manager {
             return true;
         }
 
-        let peer = self.peers.get_mut(&conn).unwrap();
+        self.sync_lock_state_for_key(conn, kb_backend, evt, hid_key);
+        let Some(peer) = self.peers.get_mut(&conn) else {
+            return true;
+        };
+        if peer.kb_failed {
+            return true;
+        }
         let changed = match hid_key {
             HidKey::Modifier(bit) => {
                 let prev = peer.hid_modifiers;
@@ -1621,5 +1785,46 @@ mod tests {
         assert_eq!(key_event_to_hid(&make_translate(0x2C, 0x37)), Some(HidKey::Usage(0x46))); // PrintScreen
         // F24 maps to 0x73 (usable on UUYCInput; gracefully falls back on gvinput's 0x65 cap)
         assert_eq!(key_event_to_hid(&make_translate(0x87, 0x76)), Some(HidKey::Usage(0x73)));
+    }
+
+    #[test]
+    fn hid_lock_sync_identifies_sensitive_usages_and_debounces_rapid_repeats() {
+        assert!(is_numlock_sensitive_usage(0x59)); // Kp1
+        assert!(is_numlock_sensitive_usage(0x62)); // Kp0
+        assert!(is_numlock_sensitive_usage(0x63)); // KpDecimal
+        assert!(!is_numlock_sensitive_usage(0x53)); // NumLock itself
+        assert!(!is_numlock_sensitive_usage(0x54)); // KpDivide
+        assert!(!is_numlock_sensitive_usage(0x58)); // KpEnter
+        assert!(is_capslock_sensitive_usage(0x04)); // A
+        assert!(is_capslock_sensitive_usage(0x1D)); // Z
+        assert!(!is_capslock_sensitive_usage(0x1E)); // 1
+
+        let t0 = Instant::now();
+        // Host NumLock ON, controller NumLock OFF -> needs one persistent toggle.
+        assert!(should_toggle_lock_state(false, true, None, t0));
+        // Rapid repeat 30ms later while OS GetKeyState still reads true -> debounced!
+        assert!(!should_toggle_lock_state(
+            false,
+            true,
+            Some((false, t0)),
+            t0 + Duration::from_millis(30)
+        ));
+        // After OS updates to false (or after debounce expires), stays aligned with zero toggle.
+        assert!(!should_toggle_lock_state(
+            false,
+            false,
+            Some((false, t0)),
+            t0 + Duration::from_millis(200)
+        ));
+        // Mid-session controller turns NumLock ON while host is OFF -> toggles once to ON.
+        assert!(should_toggle_lock_state(
+            true,
+            false,
+            Some((false, t0)),
+            t0 + Duration::from_millis(200)
+        ));
+        // Both ON or both OFF -> no-op.
+        assert!(!should_toggle_lock_state(true, true, None, t0));
+        assert!(!should_toggle_lock_state(false, false, None, t0));
     }
 }

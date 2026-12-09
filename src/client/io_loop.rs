@@ -3393,6 +3393,17 @@ impl<T: InvokeUiSession> Remote<T> {
                     }
                     Some(misc::Union::StreamTelemetry(status)) => {
                         let has_transport_sample = status.transport_epoch > 0;
+                        let reference_bitrate_kbps = if status.reference_bitrate_kbps > 0 {
+                            Some(status.reference_bitrate_kbps)
+                        } else if status.quality_ratio_x1000 >= 100_000_u32 {
+                            Some(status.quality_ratio_x1000 % 100_000)
+                        } else {
+                            None
+                        };
+                        let adaptive_bitrate_kbps = (status.adaptive_bitrate_kbps > 0)
+                            .then_some(status.adaptive_bitrate_kbps);
+                        let is_explicit_policy = reference_bitrate_kbps.is_some()
+                            || adaptive_bitrate_kbps.is_some();
                         self.handler.update_quality_status(QualityStatus {
                             fps: if status.rendered_fps_x100 > 0 {
                                 HashMap::from([(
@@ -3407,8 +3418,10 @@ impl<T: InvokeUiSession> Remote<T> {
                                 .or_else(|| {
                                     (status.bitrate_kbps > 0).then_some(status.bitrate_kbps as i32)
                                 }),
-                            reference_bitrate_kbps: (status.quality_ratio_x1000 >= 100_000_u32)
-                                .then_some(status.quality_ratio_x1000 % 100_000),
+                            reference_bitrate_kbps,
+                            adaptive_bitrate_kbps,
+                            budget_source: is_explicit_policy.then(|| "target".to_owned()),
+                            rate_control: is_explicit_policy.then(|| "constrained VBR".to_owned()),
                             delay: (status.rtt_ms > 0).then_some(status.rtt_ms as i32),
                             loss: (has_transport_sample || status.raw_loss_ppm > 0)
                                 .then_some(status.raw_loss_ppm as f64 / 10_000.0),
@@ -3450,7 +3463,9 @@ impl<T: InvokeUiSession> Remote<T> {
                                 _ => None,
                             },
                             chroma: (!status.chroma.is_empty()).then(|| status.chroma.clone()),
-                            quality_ratio_x1000: (status.quality_ratio_x1000 > 0)
+                            quality_ratio_x1000: (!is_explicit_policy
+                                && status.quality_ratio_x1000 > 0
+                                && status.quality_ratio_x1000 < 100_000_u32)
                                 .then_some(status.quality_ratio_x1000),
                             ..Default::default()
                         });

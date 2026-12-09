@@ -320,10 +320,10 @@ const double kMaxFps = 240;
 
 const int kMinCustomBitrateKbps = 200;
 const int kMaxCustomBitrateKbps = 100000;
-const int kDefaultCustomBitrateKbps = 5000;
-const int kDefaultReferenceBitrateKbps = 5000;
+const int kDefaultCustomBitrateKbps = 6000;
+const int kDefaultReferenceBitrateKbps = 3600;
 const int kMinCustomFps = 5;
-const int kDefaultCustomMinFps = 15;
+const int kDefaultCustomMinFps = 5;
 const int kDefaultCustomMaxFps = 60;
 const int kMaxCustomFps = 240;
 const String kOptionCustomVideoPolicy = 'custom-video-policy';

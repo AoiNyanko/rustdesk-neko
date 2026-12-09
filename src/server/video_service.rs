@@ -549,6 +549,7 @@ struct ProfiledEncoder {
     sampler: StreamRateSampler,
     produced_frame: bool,
     encode_failures: u8,
+    missed_keyframe_requests: u8,
     force_ram: bool,
     #[cfg(windows)]
     scaler: Option<scrap::TextureScaler>,
@@ -579,6 +580,7 @@ impl ProfiledEncoder {
             sampler: StreamRateSampler::new(),
             produced_frame: false,
             encode_failures: 0,
+            missed_keyframe_requests: 0,
             force_ram,
             #[cfg(windows)]
             scaler: None,
@@ -1087,6 +1089,7 @@ fn run(vs: VideoService) -> ResultType<()> {
     let mut repeat_encode_counter = 0;
     let repeat_encode_max = 10;
     let mut encode_fail_counter = 0;
+    let mut shared_missed_keyframe_requests: u8 = 0;
     let mut first_frame = true;
     // Set once the encoder emits its first packet; until then it may legitimately return nothing.
     let mut encoder_warmed_up = false;
@@ -1236,6 +1239,7 @@ fn run(vs: VideoService) -> ResultType<()> {
                     );
                     repeat_encode_counter = 0;
                     encode_fail_counter = 0;
+                    shared_missed_keyframe_requests = 0;
                     first_frame = true;
                     encoder_warmed_up = false;
                     refresh_waiting_frame_since = Some(Instant::now());
@@ -1250,13 +1254,15 @@ fn run(vs: VideoService) -> ResultType<()> {
         let time = now - start;
         let ms = (time.as_secs() * 1000 + time.subsec_millis() as u64) as i64;
         #[cfg(windows)]
-        let effective_spf = if c.is_gdi() {
+        let is_gdi = c.is_gdi();
+        #[cfg(windows)]
+        let mut effective_spf = if is_gdi {
             spf.max(GDI_POLL_MIN_SPF)
         } else {
             spf
         };
         #[cfg(not(windows))]
-        let effective_spf = spf;
+        let mut effective_spf = spf;
         let res = match c.frame(effective_spf) {
             Ok(frame) => {
                 repeat_encode_counter = 0;
@@ -1508,13 +1514,16 @@ fn run(vs: VideoService) -> ResultType<()> {
                             profiled.encoder.set_fps(profile.fps);
                             profiled.fps = profile.fps;
                         }
-                        if take_keyframe_requested(key.conn_id, vs.source, display_idx) {
+                        let profiled_keyframe_requested =
+                            take_keyframe_requested(key.conn_id, vs.source, display_idx);
+                        if profiled_keyframe_requested {
                             profiled.encoder.request_keyframe();
                         }
-                        if profiled
-                            .next_frame_at
-                            .map(|next| now < next)
-                            .unwrap_or(false)
+                        if !profiled_keyframe_requested
+                            && profiled
+                                .next_frame_at
+                                .map(|next| now < next)
+                                .unwrap_or(false)
                         {
                             if profiled.produced_frame {
                                 profiled_handled_ids.insert(key.conn_id);
@@ -1710,6 +1719,28 @@ fn run(vs: VideoService) -> ResultType<()> {
                                 }
                                 profiled.produced_frame = true;
                                 profiled.encode_failures = 0;
+                                let frame_is_key = video_frame_is_keyframe(&frame);
+                                if profiled_keyframe_requested {
+                                    if frame_is_key {
+                                        profiled.missed_keyframe_requests = 0;
+                                    } else {
+                                        profiled.missed_keyframe_requests =
+                                            profiled.missed_keyframe_requests.saturating_add(1);
+                                        if profiled.missed_keyframe_requests >= 2 {
+                                            log::warn!(
+                                                "profiled encoder ignored {} consecutive in-place keyframe requests for connection {} display {}, forcing encoder recreate",
+                                                profiled.missed_keyframe_requests,
+                                                key.conn_id,
+                                                key.display
+                                            );
+                                            profiled.missed_keyframe_requests = 0;
+                                            profiled.generation =
+                                                profiled.generation.wrapping_sub(1);
+                                        }
+                                    }
+                                } else if frame_is_key {
+                                    profiled.missed_keyframe_requests = 0;
+                                }
                                 frame.display = display_idx as _;
                                 frame.encoded_width = target_width as _;
                                 frame.encoded_height = target_height as _;
@@ -1836,14 +1867,30 @@ fn run(vs: VideoService) -> ResultType<()> {
                                 }
                             }
                             if let Some(fps) = eff_fps {
+                                let explicit_spf =
+                                    Duration::from_secs_f32(1.0 / fps.max(1) as f32);
                                 if target_fps != fps {
                                     target_fps = fps;
-                                    spf = Duration::from_secs_f32(1.0 / fps.max(1) as f32);
                                     encoder.set_fps(fps);
+                                }
+                                spf = explicit_spf;
+                                #[cfg(windows)]
+                                {
+                                    effective_spf = if is_gdi {
+                                        spf.max(GDI_POLL_MIN_SPF)
+                                    } else {
+                                        spf
+                                    };
+                                }
+                                #[cfg(not(windows))]
+                                {
+                                    effective_spf = spf;
                                 }
                             }
                         }
-                        if take_any_keyframe_requested(&remaining, vs.source, display_idx) {
+                        let shared_keyframe_requested =
+                            take_any_keyframe_requested(&remaining, vs.source, display_idx);
+                        if shared_keyframe_requested {
                             encoder.request_keyframe();
                         }
                         let shared_encode_started = Instant::now();
@@ -1867,6 +1914,25 @@ fn run(vs: VideoService) -> ResultType<()> {
                             capture_height,
                             &profiled_handled_ids,
                         )?;
+                        if shared_keyframe_requested {
+                            if result.is_keyframe {
+                                shared_missed_keyframe_requests = 0;
+                            } else if !result.send_conn_ids.is_empty() {
+                                shared_missed_keyframe_requests =
+                                    shared_missed_keyframe_requests.saturating_add(1);
+                                if shared_missed_keyframe_requests >= 2 {
+                                    log::warn!(
+                                        "shared encoder ignored {} consecutive in-place keyframe requests on display {}, triggering encoder refresh",
+                                        shared_missed_keyframe_requests,
+                                        display_idx
+                                    );
+                                    shared_missed_keyframe_requests = 0;
+                                    sp.set_option_bool(OPTION_REFRESH, true);
+                                }
+                            }
+                        } else if result.is_keyframe {
+                            shared_missed_keyframe_requests = 0;
+                        }
                         if shared_explicit_info.is_some() && !result.send_conn_ids.is_empty() {
                             let elapsed = shared_encode_started.elapsed();
                             let mut budgets = SESSION_BUDGETS.lock().unwrap();
@@ -1994,6 +2060,24 @@ fn run(vs: VideoService) -> ResultType<()> {
                         profiled.encoder.request_keyframe();
                         if let Ok(mut frame) = profiled.encoder.encode_to_message(input, ms) {
                             if frame.union.is_some() {
+                                let frame_is_key = video_frame_is_keyframe(&frame);
+                                if frame_is_key {
+                                    profiled.missed_keyframe_requests = 0;
+                                } else {
+                                    profiled.missed_keyframe_requests =
+                                        profiled.missed_keyframe_requests.saturating_add(1);
+                                    if profiled.missed_keyframe_requests >= 2 {
+                                        log::warn!(
+                                            "profiled encoder ignored {} consecutive static keyframe requests for connection {} display {}, forcing recreate",
+                                            profiled.missed_keyframe_requests,
+                                            key.conn_id,
+                                            key.display
+                                        );
+                                        profiled.missed_keyframe_requests = 0;
+                                        profiled.generation =
+                                            profiled.generation.wrapping_sub(1);
+                                    }
+                                }
                                 frame.display = display_idx as _;
                                 frame.encoded_width = profiled.width as _;
                                 frame.encoded_height = profiled.height as _;
@@ -2040,6 +2124,21 @@ fn run(vs: VideoService) -> ResultType<()> {
                             capture_height,
                             &active_profiled_ids,
                         ) {
+                            if result.is_keyframe {
+                                shared_missed_keyframe_requests = 0;
+                            } else if !result.send_conn_ids.is_empty() {
+                                shared_missed_keyframe_requests =
+                                    shared_missed_keyframe_requests.saturating_add(1);
+                                if shared_missed_keyframe_requests >= 2 {
+                                    log::warn!(
+                                        "shared encoder ignored {} consecutive static keyframe requests on display {}, triggering encoder refresh",
+                                        shared_missed_keyframe_requests,
+                                        display_idx
+                                    );
+                                    shared_missed_keyframe_requests = 0;
+                                    sp.set_option_bool(OPTION_REFRESH, true);
+                                }
+                            }
                             if !result.send_conn_ids.is_empty() {
                                 frame_controller.set_send(now, result.send_conn_ids);
                                 send_counter += 1;
@@ -2717,10 +2816,16 @@ fn build_stream_telemetry_message(
     telemetry.target_fps_x100 = target_fps.saturating_mul(100);
     telemetry.bitrate_kbps = sampler.measured_bitrate_kbps;
     telemetry.target_bitrate_kbps = target_bitrate_kbps;
-    telemetry.quality_ratio_x1000 = match budget_details {
-        Some((reference, _)) => 100_000_u32.saturating_add(reference),
-        None => (quality.max(0.0) * 1000.0) as u32,
-    };
+    match budget_details {
+        Some((reference, adaptive)) => {
+            telemetry.reference_bitrate_kbps = reference;
+            telemetry.adaptive_bitrate_kbps = adaptive;
+            telemetry.quality_ratio_x1000 = 0;
+        }
+        None => {
+            telemetry.quality_ratio_x1000 = (quality.max(0.0) * 1000.0) as u32;
+        }
+    }
     telemetry.codec = format!("{:?}", codec_format).to_lowercase();
     telemetry.chroma = if use_i444 {
         "4:4:4".to_owned()
@@ -2908,6 +3013,18 @@ fn handle_one_frame(
     )
 }
 
+fn video_frame_is_keyframe(vf: &VideoFrame) -> bool {
+    match &vf.union {
+        Some(video_frame::Union::Vp8s(frames))
+        | Some(video_frame::Union::Vp9s(frames))
+        | Some(video_frame::Union::H264s(frames))
+        | Some(video_frame::Union::H265s(frames))
+        | Some(video_frame::Union::Av1s(frames)) => frames.frames.iter().any(|frame| frame.key),
+        Some(video_frame::Union::Rgb(_)) | Some(video_frame::Union::Yuv(_)) => true,
+        _ => false,
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn handle_one_frame_without(
     display: usize,
@@ -2926,6 +3043,7 @@ fn handle_one_frame_without(
     let mut send_conn_ids: HashSet<i32> = Default::default();
     let mut vpx_no_output = false;
     let mut encoded_bytes = 0u64;
+    let mut is_keyframe = false;
     let first = *first_frame;
     *first_frame = false;
     let encoded = encoder.encode_to_message(frame, ms);
@@ -2933,6 +3051,7 @@ fn handle_one_frame_without(
         Ok(mut vf) => {
             *encode_fail_counter = 0;
             *encoder_warmed_up = true;
+            is_keyframe = video_frame_is_keyframe(&vf);
             vf.display = display as _;
             vf.encoded_width = width as _;
             vf.encoded_height = height as _;
@@ -2984,6 +3103,7 @@ fn handle_one_frame_without(
         send_conn_ids,
         vpx_no_output,
         encoded_bytes,
+        is_keyframe,
     })
 }
 
@@ -3265,10 +3385,9 @@ pub fn set_custom_video_policy(
             }
             drop(budgets);
             drop(profiles);
-            VIDEO_QOS
-                .lock()
-                .unwrap()
-                .set_user_explicit_policy(conn_id, true);
+            let mut qos = VIDEO_QOS.lock().unwrap();
+            qos.user_custom_fps(conn_id, policy.max_fps);
+            qos.set_user_explicit_policy(conn_id, true);
         }
         None => {
             // Legacy percentage/FPS change must not keep the structured budget active. Clear it

@@ -82,6 +82,7 @@ bool set_lantency_free(void *priv_data, const std::string &name) {
     av_opt_set(priv_data, "preset", "p4", 0);
     av_opt_set(priv_data, "multipass", "qres", 0);
     av_opt_set_int(priv_data, "zerolatency", 1, 0);
+    av_opt_set_int(priv_data, "forced-idr", 1, 0);
   }
   if (name.find("amf") != std::string::npos) {
     if ((ret = av_opt_set(priv_data, "query_timeout", "1000", 0)) < 0) {
@@ -93,6 +94,7 @@ bool set_lantency_free(void *priv_data, const std::string &name) {
     }
     av_opt_set(priv_data, "quality", "balanced", 0);
     av_opt_set(priv_data, "usage", "lowlatency", 0);
+    av_opt_set(priv_data, "header_insertion_mode", "idr", 0);
   }
   if (name.find("qsv") != std::string::npos) {
     if ((ret = av_opt_set(priv_data, "async_depth", "1", 0)) < 0) {

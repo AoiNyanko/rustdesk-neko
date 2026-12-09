@@ -1070,6 +1070,8 @@ message StreamTelemetry {
   uint32 queue_frames = 26;
   uint32 sample_window_ms = 27;
   uint32 transport_epoch = 28;
+  uint32 reference_bitrate_kbps = 29;
+  uint32 adaptive_bitrate_kbps = 30;
 }
 
 message VoiceCallRequest {

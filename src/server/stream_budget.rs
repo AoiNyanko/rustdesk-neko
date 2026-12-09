@@ -9,9 +9,6 @@ const HEALTHY_LOSS_PPM: u32 = 5_000;
 const MODERATE_RTT_INFLATION_MS: u32 = 60;
 const SEVERE_RTT_INFLATION_MS: u32 = 120;
 const SEVERE_QUEUE_FRAMES: u32 = 7;
-const ENCODE_BUDGET_UTILIZATION: f64 = 0.65;
-const ENCODE_OVERLOAD_STREAK: u8 = 5;
-const ENCODE_RECOVERY_STREAK: u8 = 15;
 const FLOOR_MODERATE_HOLD_WINDOWS: u8 = 3;
 
 #[allow(dead_code)]
@@ -495,41 +492,15 @@ impl SessionBudgetController {
         }
     }
 
-    /// Protects against sustained GPU/CPU encoder overload by stepping down effective FPS rather
-    /// than multiplying bitrate into visual mush (Foundation-Sunshine frame budget principle).
-    pub fn observe_encode_duration(&mut self, encode_time: Duration) {
-        let fps = self.effective_fps().max(1);
-        let budget_ms = (1000.0 / fps as f64) * ENCODE_BUDGET_UTILIZATION;
-        let encode_ms = encode_time.as_secs_f64() * 1000.0;
-        if encode_ms > budget_ms {
-            self.encode_healthy_streak = 0;
-            self.encode_overload_streak = self.encode_overload_streak.saturating_add(1);
-            if self.encode_overload_streak >= ENCODE_OVERLOAD_STREAK {
-                self.encode_overload_streak = 0;
-                let reduced = ((self.encode_fps_cap as u64 * 90) / 100)
-                    .min(self.encode_fps_cap.saturating_sub(1) as u64) as u32;
-                let clamped = reduced.max(self.policy.min_fps);
-                if clamped < self.encode_fps_cap {
-                    self.encode_fps_cap = clamped;
-                    self.state = BudgetCongestionState::EncodeLimited;
-                }
-            }
-        } else if encode_ms <= budget_ms * 0.5 && self.encode_fps_cap < self.policy.max_fps {
-            self.encode_overload_streak = 0;
-            self.encode_healthy_streak = self.encode_healthy_streak.saturating_add(1);
-            if self.encode_healthy_streak >= ENCODE_RECOVERY_STREAK {
-                self.encode_healthy_streak = 0;
-                let raised = ((self.encode_fps_cap as u64 * 115) / 100)
-                    .max(self.encode_fps_cap as u64 + 2) as u32;
-                self.encode_fps_cap = raised.min(self.policy.max_fps);
-                if self.encode_fps_cap >= self.policy.max_fps
-                    && self.state == BudgetCongestionState::EncodeLimited
-                {
-                    self.state = BudgetCongestionState::Normal;
-                }
-            }
-        } else {
-            self.encode_overload_streak = 0;
+    /// Hardware encode latency naturally bounds actual output FPS when GPU/CPU is busy; do not
+    /// artificially slash `encode_fps_cap` here, otherwise transient window drags strand high-FPS
+    /// targets (e.g. 200 FPS) at ~50 FPS once the desktop becomes static again.
+    pub fn observe_encode_duration(&mut self, _encode_time: Duration) {
+        self.encode_overload_streak = 0;
+        self.encode_healthy_streak = 0;
+        self.encode_fps_cap = self.policy.max_fps;
+        if self.state == BudgetCongestionState::EncodeLimited {
+            self.state = BudgetCongestionState::Normal;
         }
     }
 }
@@ -592,17 +563,16 @@ mod tests {
     }
 
     #[test]
-    fn encode_overload_reduces_fps_without_slashing_bitrate() {
-        let policy = CustomVideoPolicy::parse("8000", "3000", "15", "60").unwrap();
+    fn encode_duration_never_strands_high_fps_target_or_bitrate() {
+        let policy = CustomVideoPolicy::parse("8000", "3000", "15", "200").unwrap();
         let mut ctrl = SessionBudgetController::new(policy);
         let initial_kbps = ctrl.adaptive_total_kbps();
-        for _ in 0..ENCODE_OVERLOAD_STREAK {
-            ctrl.observe_encode_duration(Duration::from_millis(20));
+        for _ in 0..20 {
+            ctrl.observe_encode_duration(Duration::from_millis(12));
         }
         assert_eq!(ctrl.adaptive_total_kbps(), initial_kbps);
-        assert!(ctrl.effective_fps() < 60);
-        assert!(ctrl.effective_fps() >= 15);
-        assert_eq!(ctrl.state(), BudgetCongestionState::EncodeLimited);
+        assert_eq!(ctrl.effective_fps(), 200);
+        assert_eq!(ctrl.state(), BudgetCongestionState::Normal);
     }
 
     #[test]

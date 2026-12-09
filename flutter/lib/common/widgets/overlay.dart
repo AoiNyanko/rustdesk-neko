@@ -645,13 +645,15 @@ class QualityMonitor extends StatelessWidget {
                               "${qualityMonitorModel.data.encodedSize ?? '-'}"),
                       _row("Speed", qualityMonitorModel.data.speed ?? '-'),
                       _row(
-                          "Bitrate (actual / target)",
+                          "Bitrate",
                           "${qualityMonitorModel.data.actualBitrate ?? '-'} / "
                               "${qualityMonitorModel.data.encoderBitrate ?? '-'} kb/s"),
-                      _row("Reference",
-                          "${qualityMonitorModel.data.referenceBitrate ?? '-'} kb/s"),
-                      _row("Network cap",
-                          "${qualityMonitorModel.data.networkBitrate ?? '-'} kb/s"),
+                      if (qualityMonitorModel.data.referenceBitrate != null)
+                        _row("Reference",
+                            "${qualityMonitorModel.data.referenceBitrate} kb/s"),
+                      if (qualityMonitorModel.data.networkBitrate != null)
+                        _row("Network cap",
+                            "${qualityMonitorModel.data.networkBitrate} kb/s"),
                       _row(
                           "Delay",
                           "${qualityMonitorModel.data.delay == null ? '-' : (qualityMonitorModel.data.fps ?? "").replaceAll(' ', '').replaceAll('0', '').isEmpty ? 0 : qualityMonitorModel.data.delay}ms",
@@ -699,12 +701,15 @@ class QualityMonitor extends StatelessWidget {
                       _row(
                           "Codec", qualityMonitorModel.data.codecFormat ?? '-'),
                       _row("Chroma", qualityMonitorModel.data.chroma ?? '-'),
-                      _row("Legacy quality",
-                          qualityMonitorModel.data.quality ?? '-'),
-                      _row(
-                          "Budget",
-                          "${qualityMonitorModel.data.budgetSource ?? '-'} / "
-                              "${qualityMonitorModel.data.rateControl ?? '-'}"),
+                      if (qualityMonitorModel.data.quality != null)
+                        _row("Legacy quality",
+                            qualityMonitorModel.data.quality!),
+                      if (qualityMonitorModel.data.budgetSource != null ||
+                          qualityMonitorModel.data.rateControl != null)
+                        _row(
+                            "Budget",
+                            "${qualityMonitorModel.data.budgetSource ?? '-'} / "
+                                "${qualityMonitorModel.data.rateControl ?? '-'}"),
                       _row(
                           "Generation",
                           "${qualityMonitorModel.data.generation ?? '-'} / "

@@ -8,39 +8,27 @@ import 'package:flutter_hbb/consts.dart';
 import 'package:flutter_hbb/models/platform_model.dart';
 import 'package:get/get.dart';
 
-double fpsSliderStep(double fps) {
-  if (fps < 10) return 1;
-  if (fps < 15) return 2;
-  if (fps < 30) return 1;
-  if (fps < 60) return 5;
-  if (fps < 120) return 10;
-  return 20;
+const int kNormalMaxBitrateKbps = 20000;
+const int kNormalMinBitrateSliderKbps = 500;
+const int kNormalBitrateStepKbps = 500;
+const int kMoreBitrateStepKbps = 2000;
+const int kNormalMaxFps = 120;
+const int kNormalFpsStep = 1;
+const int kMoreFpsStep = 5;
+
+int snapToStep(double value, int min, int max, int step) {
+  final safeStep = step <= 0 ? 1 : step;
+  final snapped = ((value / safeStep).round()) * safeStep;
+  return snapped.clamp(min, max);
 }
 
-double snapFpsValue(double value) {
-  final step = fpsSliderStep(value);
-  final snapped = (value / step).round() * step;
-  return snapped.clamp(kMinCustomFps, kMaxCustomFps).toDouble();
-}
+double fpsSliderStep(double fps) =>
+    fps > kNormalMaxFps ? kMoreFpsStep.toDouble() : kNormalFpsStep.toDouble();
 
-int fpsSliderDivisions(double min, double max) {
-  var count = 0;
-  var value = min;
-  while (value < max - 0.5 && count < 1000) {
-    value += fpsSliderStep(value);
-    count += 1;
-  }
-  return count;
-}
-
-int fpsRangeDivisions(int min, int max) {
-  var count = 0;
-  var value = min.toDouble();
-  while (value < max - 0.5 && count < 1000) {
-    value += fpsSliderStep(value);
-    count += 1;
-  }
-  return count;
+double snapFpsValue(double value, {bool more = false}) {
+  final maxFps = more ? kMaxCustomFps : kNormalMaxFps;
+  final step = more ? kMoreFpsStep : kNormalFpsStep;
+  return snapToStep(value, kMinCustomFps, maxFps, step).toDouble();
 }
 
 customImageQualityWidget(
@@ -61,6 +49,7 @@ customImageQualityWidget(
   final fpsValue = initFps.obs;
 
   final RxBool moreQualityChecked = RxBool(qualityValue.value > kMaxQuality);
+  final RxBool moreFpsChecked = RxBool(fpsValue.value > kNormalMaxFps);
   final debouncerQuality = Debouncer<double>(
     Duration(milliseconds: 1000),
     onChanged: setQuality,
@@ -79,6 +68,15 @@ customImageQualityWidget(
       qualityValue.value = 100;
     }
     debouncerQuality.value = qualityValue.value;
+  }
+
+  onMoreFpsChanged(bool? value) {
+    if (value == null) return;
+    moreFpsChecked.value = value;
+    if (!value && fpsValue.value > kNormalMaxFps) {
+      fpsValue.value = kNormalMaxFps.toDouble();
+      debouncerFps.value = fpsValue.value;
+    }
   }
 
   return Column(
@@ -155,16 +153,20 @@ customImageQualityWidget(
                   flex: 3,
                   child: Slider(
                     value: fpsValue.value
-                        .clamp(kMinCustomFps, kMaxCustomFps)
+                        .clamp(
+                          kMinCustomFps.toDouble(),
+                          (moreFpsChecked.value ? kMaxCustomFps : kNormalMaxFps)
+                              .toDouble(),
+                        )
                         .toDouble(),
                     min: kMinCustomFps.toDouble(),
-                    max: kMaxCustomFps.toDouble(),
-                    divisions: fpsSliderDivisions(
-                        kMinCustomFps.toDouble(), kMaxCustomFps.toDouble()),
+                    max: (moreFpsChecked.value ? kMaxCustomFps : kNormalMaxFps)
+                        .toDouble(),
                     onChanged: setFps == null
                         ? null
                         : (double value) async {
-                            final snapped = snapFpsValue(value);
+                            final snapped = snapFpsValue(value,
+                                more: moreFpsChecked.value);
                             fpsValue.value = snapped;
                             debouncerFps.value = snapped;
                           },
@@ -177,11 +179,26 @@ customImageQualityWidget(
                       style: const TextStyle(fontSize: 15),
                     )),
                 Expanded(
-                    flex: 2,
+                    flex: isMobile ? 2 : 1,
                     child: Text(
                       translate('FPS'),
                       style: const TextStyle(fontSize: 15),
-                    ))
+                    )),
+                if (!isMobile)
+                  Expanded(
+                    flex: 1,
+                    child: Row(
+                      children: [
+                        Checkbox(
+                          value: moreFpsChecked.value,
+                          onChanged: setFps == null ? null : onMoreFpsChanged,
+                        ),
+                        Expanded(
+                          child: Text(translate('More')),
+                        ),
+                      ],
+                    ),
+                  ),
               ],
             )),
     ],
@@ -533,192 +550,520 @@ class CustomVideoPolicy {
 Widget customVideoPolicyWidget(
   CustomVideoPolicy initial,
   ValueChanged<CustomVideoPolicy> onChanged, {
+  ValueChanged<CustomVideoPolicy>? onDraftChanged,
   String? error,
-}) {
-  var target = initial.targetBitrateKbps
-      .clamp(kMinCustomBitrateKbps, kMaxCustomBitrateKbps);
-  var reference =
-      initial.referenceBitrateKbps.clamp(kMinCustomBitrateKbps, target);
-  var minFps = initial.minFps;
-  var maxFps = initial.maxFps;
-
-  void notify() {
-    final next = CustomVideoPolicy(
-      targetBitrateKbps: target,
-      referenceBitrateKbps: reference,
-      minFps: minFps,
-      maxFps: maxFps,
+}) =>
+    CustomVideoPolicyEditor(
+      initial: initial,
+      onChanged: onChanged,
+      onDraftChanged: onDraftChanged,
+      error: error,
     );
+
+class CustomVideoPolicyEditor extends StatefulWidget {
+  final CustomVideoPolicy initial;
+  final ValueChanged<CustomVideoPolicy> onChanged;
+  final ValueChanged<CustomVideoPolicy>? onDraftChanged;
+  final String? error;
+
+  const CustomVideoPolicyEditor({
+    Key? key,
+    required this.initial,
+    required this.onChanged,
+    this.onDraftChanged,
+    this.error,
+  }) : super(key: key);
+
+  @override
+  State<CustomVideoPolicyEditor> createState() =>
+      _CustomVideoPolicyEditorState();
+}
+
+class _CustomVideoPolicyEditorState extends State<CustomVideoPolicyEditor> {
+  late int _target;
+  late int _reference;
+  late int _minFps;
+  late int _maxFps;
+  late bool _moreBitrate;
+  late bool _moreFps;
+  bool _manualReference = false;
+
+  late final TextEditingController _targetCtrl;
+  late final TextEditingController _refCtrl;
+  late final TextEditingController _maxFpsCtrl;
+  late final TextEditingController _minFpsCtrl;
+
+  late final FocusNode _targetFocus;
+  late final FocusNode _refFocus;
+  late final FocusNode _maxFpsFocus;
+  late final FocusNode _minFpsFocus;
+
+  @override
+  void initState() {
+    super.initState();
+    _target = widget.initial.targetBitrateKbps
+        .clamp(kMinCustomBitrateKbps, kMaxCustomBitrateKbps);
+    _reference = widget.initial.referenceBitrateKbps
+        .clamp(kMinCustomBitrateKbps, _target);
+    _maxFps = widget.initial.maxFps.clamp(kMinCustomFps, kMaxCustomFps);
+    _minFps = widget.initial.minFps.clamp(kMinCustomFps, _maxFps);
+    _moreBitrate = _target > kNormalMaxBitrateKbps;
+    _moreFps = _maxFps > kNormalMaxFps;
+
+    final autoRef = _defaultReferenceFor(_target);
+    _manualReference = (_reference - autoRef).abs() > 200;
+
+    _targetCtrl = TextEditingController(text: _target.toString());
+    _refCtrl = TextEditingController(text: _reference.toString());
+    _maxFpsCtrl = TextEditingController(text: _maxFps.toString());
+    _minFpsCtrl = TextEditingController(text: _minFps.toString());
+
+    _targetFocus = FocusNode()..addListener(_onTargetBlur);
+    _refFocus = FocusNode()..addListener(_onRefBlur);
+    _maxFpsFocus = FocusNode()..addListener(_onMaxFpsBlur);
+    _minFpsFocus = FocusNode()..addListener(_onMinFpsBlur);
+  }
+
+  @override
+  void dispose() {
+    _targetFocus.removeListener(_onTargetBlur);
+    _refFocus.removeListener(_onRefBlur);
+    _maxFpsFocus.removeListener(_onMaxFpsBlur);
+    _minFpsFocus.removeListener(_onMinFpsBlur);
+    _targetFocus.dispose();
+    _refFocus.dispose();
+    _maxFpsFocus.dispose();
+    _minFpsFocus.dispose();
+    _targetCtrl.dispose();
+    _refCtrl.dispose();
+    _maxFpsCtrl.dispose();
+    _minFpsCtrl.dispose();
+    super.dispose();
+  }
+
+  int _defaultReferenceFor(int targetKbps) {
+    final raw = (targetKbps * 0.6).round();
+    final step = raw < 1000 ? 50 : 100;
+    return snapToStep(raw.toDouble(), kMinCustomBitrateKbps, targetKbps, step);
+  }
+
+  CustomVideoPolicy _currentPolicy() => CustomVideoPolicy(
+        targetBitrateKbps: _target,
+        referenceBitrateKbps: _reference,
+        minFps: _minFps,
+        maxFps: _maxFps,
+      );
+
+  void _syncControllers() {
+    if (!_targetFocus.hasFocus) _targetCtrl.text = _target.toString();
+    if (!_refFocus.hasFocus) _refCtrl.text = _reference.toString();
+    if (!_maxFpsFocus.hasFocus) _maxFpsCtrl.text = _maxFps.toString();
+    if (!_minFpsFocus.hasFocus) _minFpsCtrl.text = _minFps.toString();
+  }
+
+  void _emitDraft() {
+    final next = _currentPolicy();
     if (next.validate() == null) {
-      onChanged(next);
+      widget.onDraftChanged?.call(next);
     }
   }
 
-  Widget sliderRow({
+  void _commit() {
+    final next = _currentPolicy();
+    if (next.validate() == null) {
+      widget.onDraftChanged?.call(next);
+      widget.onChanged(next);
+    }
+  }
+
+  void _setTarget(int next, {bool commit = false, bool fromText = false}) {
+    final clamped = next.clamp(kMinCustomBitrateKbps, kMaxCustomBitrateKbps);
+    setState(() {
+      _target = clamped;
+      if (_target > kNormalMaxBitrateKbps) {
+        _moreBitrate = true;
+      }
+      _reference = _manualReference
+          ? _reference.clamp(kMinCustomBitrateKbps, _target)
+          : _defaultReferenceFor(_target);
+      if (!fromText) _targetCtrl.text = _target.toString();
+      if (!_refFocus.hasFocus) _refCtrl.text = _reference.toString();
+    });
+    if (commit) {
+      _commit();
+    } else {
+      _emitDraft();
+    }
+  }
+
+  void _setReference(int next, {bool commit = false, bool fromText = false}) {
+    final clamped = next.clamp(kMinCustomBitrateKbps, _target);
+    setState(() {
+      _manualReference = true;
+      _reference = clamped;
+      if (!fromText) _refCtrl.text = _reference.toString();
+    });
+    if (commit) {
+      _commit();
+    } else {
+      _emitDraft();
+    }
+  }
+
+  void _setMaxFps(int next, {bool commit = false, bool fromText = false}) {
+    final clamped = next.clamp(kMinCustomFps, kMaxCustomFps);
+    setState(() {
+      _maxFps = clamped;
+      if (_maxFps > kNormalMaxFps) {
+        _moreFps = true;
+      }
+      if (_minFps > _maxFps) {
+        _minFps = _maxFps;
+      }
+      if (!fromText) _maxFpsCtrl.text = _maxFps.toString();
+      if (!_minFpsFocus.hasFocus) _minFpsCtrl.text = _minFps.toString();
+    });
+    if (commit) {
+      _commit();
+    } else {
+      _emitDraft();
+    }
+  }
+
+  void _setMinFps(int next, {bool commit = false, bool fromText = false}) {
+    final clamped = next.clamp(kMinCustomFps, _maxFps);
+    setState(() {
+      _minFps = clamped;
+      if (!fromText) _minFpsCtrl.text = _minFps.toString();
+    });
+    if (commit) {
+      _commit();
+    } else {
+      _emitDraft();
+    }
+  }
+
+  void _onTargetBlur() {
+    if (_targetFocus.hasFocus) return;
+    final parsed = int.tryParse(_targetCtrl.text.trim());
+    if (parsed != null) {
+      _setTarget(parsed, commit: true);
+    } else {
+      _syncControllers();
+    }
+  }
+
+  void _onRefBlur() {
+    if (_refFocus.hasFocus) return;
+    final parsed = int.tryParse(_refCtrl.text.trim());
+    if (parsed != null) {
+      _setReference(parsed, commit: true);
+    } else {
+      _syncControllers();
+    }
+  }
+
+  void _onMaxFpsBlur() {
+    if (_maxFpsFocus.hasFocus) return;
+    final parsed = int.tryParse(_maxFpsCtrl.text.trim());
+    if (parsed != null) {
+      _setMaxFps(parsed, commit: true);
+    } else {
+      _syncControllers();
+    }
+  }
+
+  void _onMinFpsBlur() {
+    if (_minFpsFocus.hasFocus) return;
+    final parsed = int.tryParse(_minFpsCtrl.text.trim());
+    if (parsed != null) {
+      _setMinFps(parsed, commit: true);
+    } else {
+      _syncControllers();
+    }
+  }
+
+  Widget _buildSliderControl({
     required String label,
-    required int value,
-    required int min,
-    required int max,
-    int? divisions,
-    required Future<void> Function(int) onValue,
-    required Future<void> Function(int) onSubmit,
+    String? badge,
+    required double sliderValue,
+    required double sliderMin,
+    required double sliderMax,
+    required ValueChanged<double> onSlide,
+    required ValueChanged<double> onSlideEnd,
+    required TextEditingController controller,
+    required FocusNode focusNode,
     required String suffix,
+    required double inputWidth,
+    required ValueChanged<int> onTextLive,
+    required ValueChanged<int> onTextCommit,
+    bool? moreChecked,
+    ValueChanged<bool>? onMoreChanged,
   }) {
-    return Column(
-      crossAxisAlignment: CrossAxisAlignment.start,
-      children: [
-        Text(translate(label), style: TextStyle(fontSize: 14)),
-        Row(
-          children: [
-            Expanded(
-              flex: 3,
-              child: Slider(
-                value: value.clamp(min, max).toDouble(),
-                min: min.toDouble(),
-                max: max.toDouble(),
-                divisions: divisions,
-                onChanged: (next) async {
-                  final rounded = snapCustomSliderValue(next, min, max);
-                  await onValue(rounded);
-                },
-                onChangeEnd: (next) async {
-                  final rounded = snapCustomSliderValue(next, min, max);
-                  await onSubmit(rounded);
-                },
-              ),
-            ),
-            SizedBox(
-              width: 130,
-              child: TextFormField(
-                key: ValueKey('$label-$value'),
-                initialValue: value.toString(),
-                keyboardType: TextInputType.number,
-                decoration: InputDecoration(
-                  isDense: true,
-                  suffixText: suffix,
-                  border: const OutlineInputBorder(),
+    final safeMax = sliderMax > sliderMin ? sliderMax : sliderMin + 1;
+    final clampedSlider = sliderValue.clamp(sliderMin, safeMax);
+    return Padding(
+      padding: const EdgeInsets.only(top: 10),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Row(
+            children: [
+              Text(translate(label), style: const TextStyle(fontSize: 14)),
+              if (badge != null) ...[
+                const SizedBox(width: 8),
+                Text(
+                  badge,
+                  style: TextStyle(
+                    fontSize: 12,
+                    color: Theme.of(context).hintColor,
+                  ),
                 ),
-                onFieldSubmitted: (text) async {
-                  final parsed = int.tryParse(text.trim());
-                  if (parsed != null) {
-                    await onSubmit(parsed.clamp(min, max));
-                  }
-                },
+              ],
+            ],
+          ),
+          const SizedBox(height: 4),
+          Row(
+            children: [
+              Expanded(
+                child: Slider(
+                  value: clampedSlider,
+                  min: sliderMin,
+                  max: safeMax,
+                  onChanged: sliderMax > sliderMin ? onSlide : null,
+                  onChangeEnd: sliderMax > sliderMin ? onSlideEnd : null,
+                ),
               ),
-            ),
-          ],
-        ),
-      ],
+              SizedBox(
+                width: inputWidth,
+                child: TextField(
+                  controller: controller,
+                  focusNode: focusNode,
+                  keyboardType: TextInputType.number,
+                  inputFormatters: [FilteringTextInputFormatter.digitsOnly],
+                  style: const TextStyle(fontSize: 13),
+                  decoration: InputDecoration(
+                    isDense: true,
+                    contentPadding:
+                        const EdgeInsets.symmetric(horizontal: 10, vertical: 9),
+                    suffixText: suffix,
+                    border: const OutlineInputBorder(),
+                  ),
+                  onChanged: (text) {
+                    final parsed = int.tryParse(text.trim());
+                    if (parsed != null) {
+                      onTextLive(parsed);
+                    }
+                  },
+                  onSubmitted: (text) {
+                    final parsed = int.tryParse(text.trim());
+                    if (parsed != null) {
+                      onTextCommit(parsed);
+                    } else {
+                      _syncControllers();
+                    }
+                  },
+                ),
+              ),
+              if (moreChecked != null && onMoreChanged != null) ...[
+                const SizedBox(width: 6),
+                InkWell(
+                  onTap: () => onMoreChanged(!moreChecked),
+                  borderRadius: BorderRadius.circular(4),
+                  child: Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      Checkbox(
+                        value: moreChecked,
+                        visualDensity: VisualDensity.compact,
+                        materialTapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                        onChanged: (v) {
+                          if (v != null) onMoreChanged(v);
+                        },
+                      ),
+                      Text(translate('More'),
+                          style: const TextStyle(fontSize: 13)),
+                    ],
+                  ),
+                ),
+              ],
+            ],
+          ),
+        ],
+      ),
     );
   }
 
-  return StatefulBuilder(
-    builder: (context, setState) => Column(
+  @override
+  Widget build(BuildContext context) {
+    final bitrateSliderMax =
+        (_moreBitrate ? kMaxCustomBitrateKbps : kNormalMaxBitrateKbps)
+            .toDouble();
+    final bitrateStep =
+        _moreBitrate ? kMoreBitrateStepKbps : kNormalBitrateStepKbps;
+    final fpsSliderMax =
+        (_moreFps ? kMaxCustomFps : kNormalMaxFps).toDouble();
+    final fpsStep = _moreFps ? kMoreFpsStep : kNormalFpsStep;
+
+    return Column(
       mainAxisSize: MainAxisSize.min,
+      crossAxisAlignment: CrossAxisAlignment.start,
       children: [
-        Builder(builder: (context) {
-          final hint =
-              predictVideoBudgetHint(reference, minFps, maxFps, target);
-          return Align(
-            alignment: Alignment.centerLeft,
-            child: Text(hint,
-                style: TextStyle(
-                    fontSize: 11, color: Theme.of(context).hintColor)),
-          );
-        }),
-        sliderRow(
+        _buildSliderControl(
           label: 'Target bitrate (kb/s)',
-          value: target,
-          min: kMinCustomBitrateKbps,
-          max: kMaxCustomBitrateKbps,
-          divisions: customSliderDivisions(
-              kMinCustomBitrateKbps, kMaxCustomBitrateKbps),
+          badge: _formatKbps(_target),
+          sliderValue: _target.toDouble(),
+          sliderMin: kNormalMinBitrateSliderKbps.toDouble(),
+          sliderMax: bitrateSliderMax,
+          onSlide: (v) => _setTarget(
+            snapToStep(
+              v,
+              kNormalMinBitrateSliderKbps,
+              bitrateSliderMax.round(),
+              bitrateStep,
+            ),
+          ),
+          onSlideEnd: (v) => _setTarget(
+            snapToStep(
+              v,
+              kNormalMinBitrateSliderKbps,
+              bitrateSliderMax.round(),
+              bitrateStep,
+            ),
+            commit: true,
+          ),
+          controller: _targetCtrl,
+          focusNode: _targetFocus,
           suffix: 'kb/s',
-          onValue: (next) async {
-            target = next;
-            reference = reference.clamp(kMinCustomBitrateKbps, target);
-            setState(() {});
+          inputWidth: 112,
+          onTextLive: (v) {
+            if (v >= kMinCustomBitrateKbps && v <= kMaxCustomBitrateKbps) {
+              _setTarget(v, fromText: true);
+            }
           },
-          onSubmit: (next) async {
-            target = next;
-            reference = reference.clamp(kMinCustomBitrateKbps, target);
-            notify();
-            setState(() {});
-          },
-        ),
-        sliderRow(
-          label: 'Reference bitrate (kb/s)',
-          value: reference,
-          min: kMinCustomBitrateKbps,
-          max: target,
-          divisions: customSliderDivisions(kMinCustomBitrateKbps, target),
-          suffix: 'kb/s',
-          onValue: (next) async {
-            reference = next;
-            setState(() {});
-          },
-          onSubmit: (next) async {
-            reference = next;
-            notify();
-            setState(() {});
+          onTextCommit: (v) => _setTarget(v, commit: true),
+          moreChecked: _moreBitrate,
+          onMoreChanged: (checked) {
+            setState(() {
+              _moreBitrate = checked;
+            });
+            if (!checked && _target > kNormalMaxBitrateKbps) {
+              _setTarget(kNormalMaxBitrateKbps, commit: true);
+            }
           },
         ),
-        sliderRow(
-          label: 'Minimum FPS',
-          value: minFps,
-          min: kMinCustomFps,
-          max: maxFps,
-          divisions: fpsRangeDivisions(kMinCustomFps, maxFps),
+        _buildSliderControl(
+          label: 'FPS',
+          badge: _moreFps ? '5–240 (×5)' : '5–120',
+          sliderValue: _maxFps.toDouble(),
+          sliderMin: kMinCustomFps.toDouble(),
+          sliderMax: fpsSliderMax,
+          onSlide: (v) => _setMaxFps(
+            snapToStep(v, kMinCustomFps, fpsSliderMax.round(), fpsStep),
+          ),
+          onSlideEnd: (v) => _setMaxFps(
+            snapToStep(v, kMinCustomFps, fpsSliderMax.round(), fpsStep),
+            commit: true,
+          ),
+          controller: _maxFpsCtrl,
+          focusNode: _maxFpsFocus,
           suffix: 'FPS',
-          onValue: (next) async {
-            minFps = next;
-            setState(() {});
+          inputWidth: 112,
+          onTextLive: (v) {
+            if (v >= kMinCustomFps && v <= kMaxCustomFps) {
+              _setMaxFps(v, fromText: true);
+            }
           },
-          onSubmit: (next) async {
-            minFps = next;
-            notify();
-            setState(() {});
-          },
-        ),
-        sliderRow(
-          label: 'Maximum FPS',
-          value: maxFps,
-          min: minFps,
-          max: kMaxCustomFps,
-          divisions: fpsRangeDivisions(minFps, kMaxCustomFps),
-          suffix: 'FPS',
-          onValue: (next) async {
-            maxFps = next;
-            setState(() {});
-          },
-          onSubmit: (next) async {
-            maxFps = next;
-            notify();
-            setState(() {});
+          onTextCommit: (v) => _setMaxFps(v, commit: true),
+          moreChecked: _moreFps,
+          onMoreChanged: (checked) {
+            setState(() {
+              _moreFps = checked;
+            });
+            if (!checked && _maxFps > kNormalMaxFps) {
+              _setMaxFps(kNormalMaxFps, commit: true);
+            }
           },
         ),
-        if (error != null && error.isNotEmpty)
-          Align(
-            alignment: Alignment.centerLeft,
-            child: Text(
-              error,
+        const SizedBox(height: 6),
+        Theme(
+          data: Theme.of(context).copyWith(dividerColor: Colors.transparent),
+          child: ExpansionTile(
+            tilePadding: EdgeInsets.zero,
+            childrenPadding: const EdgeInsets.only(bottom: 4),
+            dense: true,
+            title: Text(
+              '${translate('Advanced')}  (${_formatKbps(_reference)} · ≥$_minFps FPS)',
               style: TextStyle(
-                  fontSize: 12, color: Theme.of(context).colorScheme.error),
+                fontSize: 13,
+                color: Theme.of(context).hintColor,
+              ),
+            ),
+            children: [
+              _buildSliderControl(
+                label: 'Reference bitrate (kb/s)',
+                badge: _formatKbps(_reference),
+                sliderValue: _reference.toDouble(),
+                sliderMin: kMinCustomBitrateKbps.toDouble(),
+                sliderMax: _target.toDouble(),
+                onSlide: (v) => _setReference(
+                  snapCustomSliderValue(v, kMinCustomBitrateKbps, _target),
+                ),
+                onSlideEnd: (v) => _setReference(
+                  snapCustomSliderValue(v, kMinCustomBitrateKbps, _target),
+                  commit: true,
+                ),
+                controller: _refCtrl,
+                focusNode: _refFocus,
+                suffix: 'kb/s',
+                inputWidth: 112,
+                onTextLive: (v) {
+                  if (v >= kMinCustomBitrateKbps && v <= _target) {
+                    _setReference(v, fromText: true);
+                  }
+                },
+                onTextCommit: (v) => _setReference(v, commit: true),
+              ),
+              _buildSliderControl(
+                label: 'Minimum FPS',
+                sliderValue: _minFps.toDouble(),
+                sliderMin: kMinCustomFps.toDouble(),
+                sliderMax: _maxFps.toDouble(),
+                onSlide: (v) => _setMinFps(
+                  snapToStep(v, kMinCustomFps, _maxFps, 1),
+                ),
+                onSlideEnd: (v) => _setMinFps(
+                  snapToStep(v, kMinCustomFps, _maxFps, 1),
+                  commit: true,
+                ),
+                controller: _minFpsCtrl,
+                focusNode: _minFpsFocus,
+                suffix: 'FPS',
+                inputWidth: 112,
+                onTextLive: (v) {
+                  if (v >= kMinCustomFps && v <= _maxFps) {
+                    _setMinFps(v, fromText: true);
+                  }
+                },
+                onTextCommit: (v) => _setMinFps(v, commit: true),
+              ),
+            ],
+          ),
+        ),
+        if (widget.error != null && widget.error!.isNotEmpty)
+          Padding(
+            padding: const EdgeInsets.only(top: 6),
+            child: Text(
+              widget.error!,
+              style: TextStyle(
+                fontSize: 12,
+                color: Theme.of(context).colorScheme.error,
+              ),
             ),
           ),
       ],
-    ),
-  );
-}
-
-int customSliderDivisions(int min, int max) {
-  var count = 0;
-  var value = min;
-  while (value < max && count < 1000) {
-    value += customBitrateStep(value);
-    count += 1;
+    );
   }
-  return count;
 }
 
 int snapCustomSliderValue(double value, int min, int max) {
@@ -749,14 +1094,6 @@ int customBitrateStep(int kbps) {
   if (kbps < 10000) return 500;
   if (kbps < 30000) return 1000;
   return 2000;
-}
-
-String predictVideoBudgetHint(
-    int reference, int minFps, int maxFps, int target) {
-  final baseline = (reference * 0.75).round();
-  return 'Estimated clarity baseline ${_formatKbps(baseline)}. '
-      'Reference ${_formatKbps(reference)} for $minFps–$maxFps FPS, '
-      'target cap ${_formatKbps(target)}. This gray hint is an estimate.';
 }
 
 String _formatKbps(int kbps) =>

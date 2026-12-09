@@ -4094,7 +4094,15 @@ class QualityMonitorModel with ChangeNotifier {
       updateText(
           'reference_bitrate', (value) => _data.referenceBitrate = value);
       updateText('adaptive_bitrate', (value) => _data.networkBitrate = value);
-      updateText('budget_source', (value) => _data.budgetSource = value);
+      updateText('budget_source', (value) {
+        _data.budgetSource = value;
+        if (value == 'target' || value == 'reference' || value == 'adaptive') {
+          _data.quality = null;
+        } else if (value == 'legacy') {
+          _data.referenceBitrate = null;
+          _data.networkBitrate = null;
+        }
+      });
       updateText('rate_control', (value) => _data.rateControl = value);
       updateText('udp_relay_sent_datagrams',
           (value) => _data.udpRelaySentDatagrams = value);

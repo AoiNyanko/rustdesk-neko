@@ -1875,15 +1875,19 @@ customImageQualityDialog(SessionID sessionId, String id, FFI ffi) async {
     final content = StatefulBuilder(
       builder: (context, setState) => Column(
         mainAxisSize: MainAxisSize.min,
+        crossAxisAlignment: CrossAxisAlignment.start,
         children: [
           Text(translate('custom-policy-units-tip'),
               style:
-                  TextStyle(fontSize: 11, color: Theme.of(context).hintColor)),
+                  TextStyle(fontSize: 12, color: Theme.of(context).hintColor)),
           customVideoPolicyWidget(
             policy,
             (next) async {
               await onChanged(next);
               setState(() {});
+            },
+            onDraftChanged: (next) {
+              policy = next;
             },
             error: error,
           ),
