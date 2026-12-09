@@ -532,7 +532,6 @@ pub static ref T: std::collections::HashMap<&'static str, &'static str> =
         ("Open in new window", "Abrir em uma nova janela"),
         ("Show displays as individual windows", "Mostrar as telas como janelas individuais"),
         ("Use all my displays for the remote session", "Usar todas as telas na sessão remota"),
-        ("selinux_tip", "O SELinux está ativado em seu dispositivo, o que pode impedir que o RustDesk funcione corretamente como dispositivo controlado."),
         ("Change view", "Alterar visualização"),
         ("Big tiles", "Ícones grandes"),
         ("Small tiles", "Ícones pequenos"),
@@ -829,5 +828,13 @@ pub static ref T: std::collections::HashMap<&'static str, &'static str> =
         ("username-login-disabled-oidc-unavailable", "O login com nome de usuário e senha está desativado e não há métodos de login OIDC disponíveis."),
         ("Prefer GameViewer VHID for game mouse", ""),
         ("gameviewer-vhid-risk-tip", ""),
+        ("Use DRM screen capture", "Usar captura de tela DRM"),
+        ("drm-capture-tip", "Captura a tela diretamente da placa de vídeo pelo serviço do RustDesk, sem o pedido de compartilhamento de tela do Wayland, inclusive na tela de login. Pode não funcionar em todos os dispositivos; se as conexões continuarem pedindo para compartilhar a tela, desative isto ou use o X11. Alterar isto desconecta as sessões atuais."),
+        ("wayland-drm-tip", "Para acesso autônomo no Wayland, experimente a captura de tela DRM ou use o X11 se não funcionar."),
+        ("login-wayland-drm-tip", "Para acessar a tela de login do Wayland, experimente a captura de tela DRM ou mude-a para o X11."),
+        ("Keyboard mode", "Modo do teclado"),
+        ("Enable Unicode input", "Habilitar entrada Unicode"),
+        ("unicode-input-tip", "Captura texto Unicode enviado por ferramentas como o KeePassXC Auto-Type. Requer a fonte de entrada 1."),
+        ("Remote terminal access requires an active desktop session", "O acesso remoto ao terminal requer uma sessão ativa da área de trabalho"),
     ].iter().cloned().collect();
 }

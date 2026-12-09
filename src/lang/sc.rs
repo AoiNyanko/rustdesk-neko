@@ -532,7 +532,6 @@ pub static ref T: std::collections::HashMap<&'static str, &'static str> =
         ("Open in new window", "Aberi in una ventana noa"),
         ("Show displays as individual windows", "Mustra sos ischermos comente ventanas individuales"),
         ("Use all my displays for the remote session", "In sa sessione remota imprea totu sos ischermos"),
-        ("selinux_tip", "In custu dispositivu est abilitadu SELinux, chi diat pòdere su funtzionamentu curretu de RustDesk comente ala controllada."),
         ("Change view", "Modìfica vista"),
         ("Big tiles", "Iconas mannas"),
         ("Small tiles", "Iconas minores"),
@@ -829,5 +828,13 @@ pub static ref T: std::collections::HashMap<&'static str, &'static str> =
         ("username-login-disabled-oidc-unavailable", "S'atzessu cun su nùmene utente e sa crae est disabilitadu, e non b'at perunu mètodu de atzessu OIDC a disponimentu."),
         ("Prefer GameViewer VHID for game mouse", ""),
         ("gameviewer-vhid-risk-tip", ""),
+        ("Use DRM screen capture", ""),
+        ("drm-capture-tip", ""),
+        ("wayland-drm-tip", ""),
+        ("login-wayland-drm-tip", ""),
+        ("Keyboard mode", "Modalidade de tecladu"),
+        ("Enable Unicode input", "Abìlita s'intrada Unicode"),
+        ("unicode-input-tip", "Catura su testu Unicode imbiadu dae ainas comente KeePassXC Auto-Type. Bisòngiat sa mitza de intrada 1."),
+        ("Remote terminal access requires an active desktop session", "Pro acèdere a su terminale dae tesu serbit una sessione de iscrivania ativa"),
     ].iter().cloned().collect();
 }
