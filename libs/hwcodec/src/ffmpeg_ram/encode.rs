@@ -6,8 +6,8 @@ use crate::{
     ffmpeg::{init_av_log, AVPixelFormat},
     ffmpeg_ram::{
         ffmpeg_linesize_offset_length, ffmpeg_ram_encode, ffmpeg_ram_free_encoder,
-        ffmpeg_ram_new_encoder, ffmpeg_ram_set_bitrate, ffmpeg_ram_set_framerate, CodecInfo,
-        AV_NUM_DATA_POINTERS,
+        ffmpeg_ram_new_encoder, ffmpeg_ram_request_keyframe, ffmpeg_ram_set_bitrate,
+        ffmpeg_ram_set_framerate, CodecInfo, AV_NUM_DATA_POINTERS,
     },
 };
 use log::trace;
@@ -155,6 +155,15 @@ impl Encoder {
         let ret = unsafe { ffmpeg_ram_set_framerate(self.codec, fps) };
         if ret == 0 {
             self.ctx.fps = fps;
+            Ok(())
+        } else {
+            Err(())
+        }
+    }
+
+    pub fn request_keyframe(&mut self) -> Result<(), ()> {
+        let ret = unsafe { ffmpeg_ram_request_keyframe(self.codec) };
+        if ret == 0 {
             Ok(())
         } else {
             Err(())

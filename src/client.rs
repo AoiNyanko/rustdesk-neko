@@ -4781,8 +4781,8 @@ pub fn start_video_thread<F, T>(
         get_hwcodec_config();
         let mut video_handler = None;
         let mut reset_retried_formats: Vec<CodecFormat> = Vec::new();
-        let mut count = 0;
-        let mut duration = std::time::Duration::ZERO;
+        let mut decode_samples: std::collections::VecDeque<std::time::Duration> =
+            std::collections::VecDeque::with_capacity(8);
         let mut skip_beginning = 0;
         loop {
             if let Ok(data) = video_receiver.recv() {
@@ -4869,8 +4869,7 @@ pub fn start_video_thread<F, T>(
                                         &fps,
                                         format_changed,
                                         start.elapsed(),
-                                        &mut count,
-                                        &mut duration,
+                                        &mut decode_samples,
                                     );
                                 }
                                 Err(e) => {
@@ -4986,29 +4985,61 @@ fn fps_calculate(
     fps: &Arc<RwLock<Option<usize>>>,
     format_changed: bool,
     elapsed: std::time::Duration,
-    count: &mut usize,
-    duration: &mut std::time::Duration,
+    samples: &mut std::collections::VecDeque<std::time::Duration>,
 ) {
+    const WINDOW_LEN: usize = 8;
+    const MIN_SAMPLES: usize = 3;
     if format_changed {
-        *count = 0;
-        *duration = std::time::Duration::ZERO;
+        samples.clear();
         *skip_beginning = 0;
     }
-    // // The first frame will be very slow
+    // The first few frames include decoder init and shader warmup.
     if *skip_beginning < 3 {
         *skip_beginning += 1;
         return;
     }
-    *duration += elapsed;
-    *count += 1;
-    let ms = duration.as_millis();
-    if *count % 10 == 0 && ms > 0 {
-        *fps.write().unwrap() = Some((*count as usize) * 1000 / (ms as usize));
+    if samples.len() >= WINDOW_LEN {
+        samples.pop_front();
     }
-    // Clear to get real-time fps
-    if *count >= 30 {
-        *count = 0;
-        *duration = Duration::ZERO;
+    samples.push_back(elapsed);
+    if samples.len() < MIN_SAMPLES {
+        return;
+    }
+    let mut sorted: Vec<u128> = samples.iter().map(|d| d.as_micros()).collect();
+    sorted.sort_unstable();
+    let median_us = sorted[sorted.len() / 2].max(1);
+    let cap_fps = ((1_000_000u128 / median_us) as usize).clamp(1, 240);
+    *fps.write().unwrap() = Some(cap_fps);
+}
+
+#[cfg(test)]
+mod fps_calculate_tests {
+    use super::fps_calculate;
+    use std::{
+        collections::VecDeque,
+        sync::{Arc, RwLock},
+        time::Duration,
+    };
+
+    #[test]
+    fn single_warmup_spike_does_not_poison_decode_fps_to_five() {
+        let fps = Arc::new(RwLock::new(None));
+        let mut skip = 0;
+        let mut samples = VecDeque::with_capacity(8);
+        // 3 skipped warmup frames
+        for _ in 0..3 {
+            fps_calculate(&mut skip, &fps, false, Duration::from_millis(200), &mut samples);
+        }
+        // 1 huge 1500ms shader-compile hitch followed by normal 4ms frames
+        fps_calculate(&mut skip, &fps, false, Duration::from_millis(1500), &mut samples);
+        for _ in 0..4 {
+            fps_calculate(&mut skip, &fps, false, Duration::from_millis(4), &mut samples);
+        }
+        let measured = fps.read().unwrap().expect("decode fps should be populated");
+        assert!(
+            measured >= 200,
+            "single spike must not lock decode fps low, got {measured}"
+        );
     }
 }
 

@@ -406,18 +406,58 @@ impl ConnectionStreamProfile {
     }
 }
 
-
-
-#[derive(Clone, Debug)]
-struct SessionBudget {
-    policy: super::bitrate_policy::CustomVideoPolicy,
-    recovery: super::stream_budget::NetworkRecovery,
-}
-
 lazy_static::lazy_static! {
-    static ref SESSION_BUDGETS: Mutex<HashMap<i32, SessionBudget>> = Default::default();
+    static ref SESSION_BUDGETS: Mutex<HashMap<i32, super::stream_budget::SessionBudgetController>> = Default::default();
+    static ref PENDING_KEYFRAMES: Mutex<HashSet<(i32, VideoSource, usize)>> = Default::default();
 }
 const MAX_INDEPENDENT_ENCODERS: usize = 4;
+
+pub fn request_keyframe(conn_id: i32, source: VideoSource, display: usize) {
+    PENDING_KEYFRAMES
+        .lock()
+        .unwrap()
+        .insert((conn_id, source, display));
+}
+
+pub fn note_datagram_drop(conn_id: i32) {
+    if let Some(budget) = SESSION_BUDGETS.lock().unwrap().get_mut(&conn_id) {
+        budget.note_datagram_drop(Instant::now());
+    }
+}
+
+pub fn set_user_auto_fps_cap(conn_id: i32, cap: Option<u32>) {
+    if let Some(budget) = SESSION_BUDGETS.lock().unwrap().get_mut(&conn_id) {
+        budget.set_decoder_fps_cap(cap);
+    }
+}
+
+pub fn reset_congestion_state(conn_id: i32) {
+    if let Some(budget) = SESSION_BUDGETS.lock().unwrap().get_mut(&conn_id) {
+        budget.reset_congestion_state();
+    }
+}
+
+fn take_keyframe_requested(conn_id: i32, source: VideoSource, display: usize) -> bool {
+    PENDING_KEYFRAMES
+        .lock()
+        .unwrap()
+        .remove(&(conn_id, source, display))
+}
+
+fn take_any_keyframe_requested(
+    conn_ids: &HashSet<i32>,
+    source: VideoSource,
+    display: usize,
+) -> bool {
+    let mut pending = PENDING_KEYFRAMES.lock().unwrap();
+    let mut matched = false;
+    for &conn_id in conn_ids {
+        if pending.remove(&(conn_id, source, display)) {
+            matched = true;
+        }
+    }
+    matched
+}
 
 #[derive(Clone, Debug)]
 struct EncoderBudget {
@@ -1291,17 +1331,25 @@ fn run(vs: VideoService) -> ResultType<()> {
                         .filter(|(key, _)| key.source == vs.source && key.display == display_idx)
                         .map(|(key, profile)| {
                             let mut profile = profile.clone();
-                            let custom_budget = SESSION_BUDGETS.lock().unwrap().contains_key(&key.conn_id);
-                            if custom_budget {
-                                if let Some(policy) = SESSION_BUDGETS
-                                    .lock()
-                                    .unwrap()
-                                    .get(&key.conn_id)
-                                    .map(|budget| budget.policy.clone())
-                                {
-                                    profile.fps = profile.requested_fps.clamp(policy.min_fps, policy.max_fps);
-                                    profile.refresh_custom_budget(&policy);
-                                }
+                            let custom_snapshot = SESSION_BUDGETS
+                                .lock()
+                                .unwrap()
+                                .get(&key.conn_id)
+                                .map(|budget| {
+                                    (
+                                        budget.effective_fps(),
+                                        budget.clarity_floor_kbps(),
+                                        budget.effective_ceiling_kbps(),
+                                        budget.adaptive_total_kbps(),
+                                    )
+                                });
+                            if let Some((eff_fps, ref_kbps, target_kbps, adaptive_kbps)) =
+                                custom_snapshot
+                            {
+                                profile.fps = eff_fps;
+                                profile.reference_bitrate_kbps = ref_kbps;
+                                profile.target_bitrate_kbps = target_kbps;
+                                profile.abr_bitrate_kbps = Some(adaptive_kbps);
                             } else {
                                 let qos = VIDEO_QOS.lock().unwrap();
                                 profile.fps = profile
@@ -1405,41 +1453,32 @@ fn run(vs: VideoService) -> ResultType<()> {
                             }
                         }
                         let Some(profiled) = profiled_encoders.get_mut(key) else { continue; };
-                        let custom_budget = SESSION_BUDGETS
-                            .lock()
-                            .unwrap()
-                            .get(&key.conn_id)
-                            .map(|budget| budget.policy.clone());
-                        if let Some(policy) = custom_budget.as_ref() {
-                            profile.abr_bitrate_kbps = profile
-                                .abr_bitrate_kbps
-                                .map(|level| level.min(policy.target_bitrate_kbps));
-                        }
-                        let is_custom_budget = custom_budget.is_some();
-                        let effective_quality = if is_custom_budget {
-                            let reference_kbps = profile.reference_bitrate_kbps;
-                            let adaptive_kbps = profile.adaptive_budget_kbps();
-                            let encoder_kbps = super::stream_budget::encoder_target_kbps(
-                                adaptive_kbps,
-                                reference_kbps,
-                                profile.target_bitrate_kbps,
-                            );
-                            let encoder_kbps = crate::stream_fec::encoder_bitrate_for_fec(
-                                encoder_kbps,
-                                profile.fec_percentage,
-                            );
-                            let base = super::stream_budget::legacy_budget(
-                                1.0,
-                                target_width as u32,
-                                target_height as u32,
-                                profiled.codec_format,
-                            )
-                            .0
-                            .max(1);
-                            (encoder_kbps as f32 / base as f32).clamp(0.01, 200.0)
+                        let (is_custom_budget, pending_custom_kbps) = {
+                            let mut budgets = SESSION_BUDGETS.lock().unwrap();
+                            if let Some(budget) = budgets.get_mut(&key.conn_id) {
+                                (true, budget.take_pending_bitrate())
+                            } else {
+                                (false, None)
+                            }
+                        };
+                        if is_custom_budget {
+                            if let Some(kbps) = pending_custom_kbps {
+                                if let Ok(applied) = profiled.encoder.set_bitrate_kbps(kbps) {
+                                    if let Some(budget) =
+                                        SESSION_BUDGETS.lock().unwrap().get_mut(&key.conn_id)
+                                    {
+                                        budget.commit_applied_bitrate(applied);
+                                    }
+                                    if let Some(enc_budget) = profile.encoder_budget.as_mut() {
+                                        enc_budget.applied_kbps = applied;
+                                    }
+                                }
+                            }
                         } else {
                             let base_q = profile.quality.max(0.1);
-                            if let Some(abr_budget_kbps) = profile.abr_bitrate_kbps {
+                            let effective_quality = if let Some(abr_budget_kbps) =
+                                profile.abr_bitrate_kbps
+                            {
                                 let net_encoder_kbps = crate::stream_fec::encoder_bitrate_for_fec(
                                     abr_budget_kbps,
                                     profile.fec_percentage,
@@ -1450,31 +1489,27 @@ fn run(vs: VideoService) -> ResultType<()> {
                                 )
                                 .base_kbps
                                 .max(1);
-                                let ratio = (net_encoder_kbps as f32 / tier_base as f32).clamp(0.15, 1.0);
+                                let ratio =
+                                    (net_encoder_kbps as f32 / tier_base as f32).clamp(0.15, 1.0);
                                 (base_q * ratio).clamp(0.12, base_q)
                             } else if profile.fec_percentage > 0 {
-                                let factor = 100.0 / (100.0 + profile.fec_percentage.min(100) as f32);
+                                let factor =
+                                    100.0 / (100.0 + profile.fec_percentage.min(100) as f32);
                                 (base_q * factor).clamp(0.12, base_q)
                             } else {
                                 base_q
-                            }
-                        };
-
-                        if (profiled.quality - effective_quality).abs() >= 0.03
-                            || (is_custom_budget && (profiled.quality - effective_quality).abs() > f32::EPSILON)
-                        {
-                            allow_err!(profiled.encoder.set_quality(effective_quality));
-                            profiled.quality = effective_quality;
-                        }
-                        if is_custom_budget {
-                            let fec_encoder_kbps = profile.fec_encoder_kbps();
-                            if let Some(budget) = profile.encoder_budget.as_mut() {
-                                budget.applied_kbps = profiled.encoder.bitrate().min(fec_encoder_kbps);
+                            };
+                            if (profiled.quality - effective_quality).abs() >= 0.03 {
+                                allow_err!(profiled.encoder.set_quality(effective_quality));
+                                profiled.quality = effective_quality;
                             }
                         }
                         if profiled.fps != profile.fps {
                             profiled.encoder.set_fps(profile.fps);
                             profiled.fps = profile.fps;
+                        }
+                        if take_keyframe_requested(key.conn_id, vs.source, display_idx) {
+                            profiled.encoder.request_keyframe();
                         }
                         if profiled
                             .next_frame_at
@@ -1663,8 +1698,16 @@ fn run(vs: VideoService) -> ResultType<()> {
                         } else {
                             continue;
                         };
+                        let encode_started = Instant::now();
                         match profiled.encoder.encode_to_message(input, ms) {
                             Ok(mut frame) if frame.union.is_some() => {
+                                if is_custom_budget {
+                                    if let Some(budget) =
+                                        SESSION_BUDGETS.lock().unwrap().get_mut(&key.conn_id)
+                                    {
+                                        budget.observe_encode_duration(encode_started.elapsed());
+                                    }
+                                }
                                 profiled.produced_frame = true;
                                 profiled.encode_failures = 0;
                                 frame.display = display_idx as _;
@@ -1746,7 +1789,64 @@ fn run(vs: VideoService) -> ResultType<()> {
                         .copied()
                         .collect::<HashSet<_>>();
                     let mut all_sent_ids = profiled_sent_ids;
+                    let shared_explicit_info = if !remaining.is_empty() {
+                        let mut budgets = SESSION_BUDGETS.lock().unwrap();
+                        let mut min_pending: Option<u32> = None;
+                        let mut min_fps: Option<u32> = None;
+                        let mut min_ref: Option<u32> = None;
+                        let mut min_adaptive: Option<u32> = None;
+                        let mut all_explicit = true;
+                        for conn_id in &remaining {
+                            if let Some(budget) = budgets.get_mut(conn_id) {
+                                if let Some(kbps) = budget.take_pending_bitrate() {
+                                    min_pending =
+                                        Some(min_pending.map_or(kbps, |cur| cur.min(kbps)));
+                                }
+                                let fps = budget.effective_fps();
+                                min_fps = Some(min_fps.map_or(fps, |cur| cur.min(fps)));
+                                let ref_kbps = budget.clarity_floor_kbps();
+                                min_ref = Some(min_ref.map_or(ref_kbps, |cur| cur.min(ref_kbps)));
+                                let adaptive = budget.adaptive_total_kbps();
+                                min_adaptive =
+                                    Some(min_adaptive.map_or(adaptive, |cur| cur.min(adaptive)));
+                            } else {
+                                all_explicit = false;
+                            }
+                        }
+                        if all_explicit {
+                            Some((min_pending, min_fps, min_ref, min_adaptive))
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    };
+                    static_refresh.set_explicit_policy(shared_explicit_info.is_some());
                     if !remaining.is_empty() || profiled_handled_ids.is_empty() {
+                        if let Some((pending_kbps, eff_fps, _, _)) = shared_explicit_info {
+                            if let Some(kbps) = pending_kbps {
+                                if let Ok(applied) = encoder.set_bitrate_kbps(kbps) {
+                                    VIDEO_QOS.lock().unwrap().store_bitrate(applied);
+                                    let mut budgets = SESSION_BUDGETS.lock().unwrap();
+                                    for conn_id in &remaining {
+                                        if let Some(budget) = budgets.get_mut(conn_id) {
+                                            budget.commit_applied_bitrate(applied);
+                                        }
+                                    }
+                                }
+                            }
+                            if let Some(fps) = eff_fps {
+                                if target_fps != fps {
+                                    target_fps = fps;
+                                    spf = Duration::from_secs_f32(1.0 / fps.max(1) as f32);
+                                    encoder.set_fps(fps);
+                                }
+                            }
+                        }
+                        if take_any_keyframe_requested(&remaining, vs.source, display_idx) {
+                            encoder.request_keyframe();
+                        }
+                        let shared_encode_started = Instant::now();
                         let result = handle_one_frame_without(
                             display_idx,
                             &sp,
@@ -1767,11 +1867,26 @@ fn run(vs: VideoService) -> ResultType<()> {
                             capture_height,
                             &profiled_handled_ids,
                         )?;
+                        if shared_explicit_info.is_some() && !result.send_conn_ids.is_empty() {
+                            let elapsed = shared_encode_started.elapsed();
+                            let mut budgets = SESSION_BUDGETS.lock().unwrap();
+                            for conn_id in &result.send_conn_ids {
+                                if let Some(budget) = budgets.get_mut(conn_id) {
+                                    budget.observe_encode_duration(elapsed);
+                                }
+                            }
+                        }
                         static_refresh.on_frame_encoded(&result);
                         if !result.send_conn_ids.is_empty() {
                             shared_sampler.record_encoded(now, result.encoded_bytes);
                             if shared_sampler.should_send_telemetry(now) {
-                                let target_fps = VIDEO_QOS.lock().unwrap().fps();
+                                let tel_fps = shared_explicit_info
+                                    .and_then(|(_, fps, _, _)| fps)
+                                    .unwrap_or_else(|| VIDEO_QOS.lock().unwrap().fps());
+                                let budget_details = shared_explicit_info
+                                    .and_then(|(_, _, ref_kbps, adaptive)| {
+                                        Some((ref_kbps?, adaptive?))
+                                    });
                                 let telemetry_msg = build_stream_telemetry_message(
                                     display_idx,
                                     vs.source,
@@ -1779,14 +1894,14 @@ fn run(vs: VideoService) -> ResultType<()> {
                                     capture_height,
                                     capture_width,
                                     capture_height,
-                                    target_fps,
+                                    tel_fps,
                                     &shared_sampler,
                                     encoder.bitrate(),
                                     quality,
                                     codec_format,
                                     use_i444,
                                     0,
-                                    None,
+                                    budget_details,
                                 );
                                 for conn_id in &result.send_conn_ids {
                                     sp.send_to(telemetry_msg.clone(), *conn_id);
@@ -1856,6 +1971,84 @@ fn run(vs: VideoService) -> ResultType<()> {
                     .filter(|(_, p)| p.produced_frame)
                     .map(|(k, _)| k.conn_id)
                     .collect();
+                for (key, profiled) in profiled_encoders.iter_mut() {
+                    if !profiled.produced_frame
+                        || !take_keyframe_requested(key.conn_id, vs.source, display_idx)
+                    {
+                        continue;
+                    }
+                    let repeat_input = {
+                        #[cfg(all(windows, feature = "vram"))]
+                        let tex_repeat = encoder_inputs_texture(&profiled.encoder)
+                            .then_some(EncodeInput::Repeat);
+                        #[cfg(not(all(windows, feature = "vram")))]
+                        let tex_repeat: Option<EncodeInput<'_>> = None;
+                        tex_repeat.or_else(|| {
+                            (!yuv.is_empty()
+                                && profiled.width == capture_width
+                                && profiled.height == capture_height)
+                                .then_some(EncodeInput::YUV(&yuv))
+                        })
+                    };
+                    if let Some(input) = repeat_input {
+                        profiled.encoder.request_keyframe();
+                        if let Ok(mut frame) = profiled.encoder.encode_to_message(input, ms) {
+                            if frame.union.is_some() {
+                                frame.display = display_idx as _;
+                                frame.encoded_width = profiled.width as _;
+                                frame.encoded_height = profiled.height as _;
+                                let mut msg = Message::new();
+                                msg.set_video_frame(frame);
+                                sp.send_video_frame_to(msg, key.conn_id);
+                            }
+                        }
+                    } else {
+                        // Re-arm so the next live frame emits an in-place IDR.
+                        request_keyframe(key.conn_id, vs.source, display_idx);
+                    }
+                }
+                let shared_sub_ids: HashSet<i32> = sp
+                    .subscriber_ids()
+                    .difference(&active_profiled_ids)
+                    .copied()
+                    .collect();
+                if !shared_sub_ids.is_empty()
+                    && take_any_keyframe_requested(&shared_sub_ids, vs.source, display_idx)
+                {
+                    let repeat_input = {
+                        #[cfg(all(windows, feature = "vram"))]
+                        let tex_repeat =
+                            encoder.input_texture().then_some(EncodeInput::Repeat);
+                        #[cfg(not(all(windows, feature = "vram")))]
+                        let tex_repeat: Option<EncodeInput<'_>> = None;
+                        tex_repeat
+                            .or_else(|| (!yuv.is_empty()).then_some(EncodeInput::YUV(&yuv)))
+                    };
+                    if let Some(input) = repeat_input {
+                        encoder.request_keyframe();
+                        if let Ok(result) = handle_one_frame_without(
+                            display_idx,
+                            &sp,
+                            input,
+                            ms,
+                            &mut encoder,
+                            recorder.clone(),
+                            &mut encode_fail_counter,
+                            &mut first_frame,
+                            &mut encoder_warmed_up,
+                            capture_width,
+                            capture_height,
+                            &active_profiled_ids,
+                        ) {
+                            if !result.send_conn_ids.is_empty() {
+                                frame_controller.set_send(now, result.send_conn_ids);
+                                send_counter += 1;
+                            }
+                        }
+                    } else if let Some(&first_id) = shared_sub_ids.iter().next() {
+                        request_keyframe(first_id, vs.source, display_idx);
+                    }
+                }
                 if let Some(since) = refresh_waiting_frame_since {
                     #[cfg(feature = "vram")]
                     let input_texture = encoder.input_texture();
@@ -2378,7 +2571,7 @@ fn build_custom_video_reply(
     reply.accepted = accepted;
     reply.reason = reason;
     reply.source = if policy.is_some() {
-        VideoBudgetSource::VIDEO_BUDGET_SOURCE_REFERENCE
+        VideoBudgetSource::VIDEO_BUDGET_SOURCE_TARGET
     } else {
         VideoBudgetSource::VIDEO_BUDGET_SOURCE_LEGACY
     }
@@ -2389,6 +2582,8 @@ fn build_custom_video_reply(
         reply.reference_bitrate_kbps = policy.reference_bitrate_kbps;
         reply.min_fps = policy.min_fps;
         reply.max_fps = policy.max_fps;
+        reply.applied_bitrate_kbps = policy.target_bitrate_kbps;
+        reply.applied_fps = applied_fps.unwrap_or(policy.max_fps);
     } else if let Some(profile) = profile {
         reply.target_bitrate_kbps = profile.reference_bitrate_kbps;
         reply.reference_bitrate_kbps = profile.reference_bitrate_kbps;
@@ -2396,9 +2591,13 @@ fn build_custom_video_reply(
         reply.max_fps = 120;
     }
     if let Some(profile) = profile {
-        reply.applied_bitrate_kbps = profile.encoder_budget.as_ref().map_or(0, |budget| {
-            budget.applied_kbps
-        });
+        let profile_applied = profile
+            .encoder_budget
+            .as_ref()
+            .map_or(0, |budget| budget.applied_kbps);
+        if profile_applied > 0 {
+            reply.applied_bitrate_kbps = profile_applied;
+        }
         reply.applied_fps = applied_fps.unwrap_or(profile.fps);
     }
 
@@ -2447,22 +2646,23 @@ pub fn handle_custom_policy_request(
     let decoded = decode_custom_policy_request(request);
     let policy = match decoded {
         Ok((id, policy)) => {
-            set_custom_video_policy(conn_id, Some(policy.clone()), true);
+            set_custom_video_policy(conn_id, Some(policy.clone()), false);
+            let applied_fps = SESSION_BUDGETS
+                .lock()
+                .unwrap()
+                .get(&conn_id)
+                .map(|budget| budget.effective_fps());
             let mut profiles = STREAM_PROFILES.lock().unwrap();
             for (key, profile) in profiles.iter_mut() {
                 if key.conn_id == conn_id {
                     profile.refresh_custom_budget(&policy);
                     // Network adaptation controls a byte budget. It must not silently replace
                     // the explicit minimum FPS with the old automatic cap.
-                    profile.requested_fps = profile.requested_fps.max(policy.min_fps);
+                    profile.requested_fps = profile.requested_fps.clamp(policy.min_fps, policy.max_fps);
                     profile.encoder_budget = Some(EncoderBudget::new(profile.fec_encoder_kbps()));
-                    profile.quality = profile.ratio_for_custom_budget(
-                        profile.target_width as u32,
-                        profile.target_height as u32,
-                    );
-                    profile.generation = generation.unwrap_or_else(|| {
-                        profile.generation.saturating_add(1)
-                    });
+                    if let Some(gen) = generation {
+                        profile.generation = gen;
+                    }
                 }
             }
             let profile = profiles
@@ -2475,7 +2675,7 @@ pub fn handle_custom_policy_request(
                 "Applied on the host".to_owned(),
                 Some(&policy),
                 profile.as_ref(),
-                None,
+                applied_fps,
             ));
         }
         Err(error) => error.to_string(),
@@ -2909,16 +3109,34 @@ pub fn apply_stream_config(
 /// Propagates the active adaptive RS-FEC percentage from the transport layer so encoder
 /// bitrate automatically scales down to conserve total wire bandwidth.
 pub fn set_stream_fec_percentage(conn_id: i32, fec_percentage: u32) {
+    let clamped = fec_percentage.min(100);
+    if let Some(budget) = SESSION_BUDGETS.lock().unwrap().get_mut(&conn_id) {
+        budget.set_fec_percentage(clamped);
+    }
     let mut profiles = STREAM_PROFILES.lock().unwrap();
     for (key, profile) in profiles.iter_mut() {
         if key.conn_id == conn_id {
-            profile.fec_percentage = fec_percentage.min(100);
+            profile.fec_percentage = clamped;
         }
     }
 }
 
 /// Returns `(measured_kbps, target_kbps, fps)` for intra-frame video pacing on `conn_id`.
 pub fn stream_pacing_hint(conn_id: i32) -> (u32, u32, u32) {
+    if let Some(budget) = SESSION_BUDGETS.lock().unwrap().get(&conn_id) {
+        let measured = STREAM_PROFILES
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|(key, _)| key.conn_id == conn_id)
+            .map(|(_, profile)| profile.measured_bitrate_kbps)
+            .unwrap_or(0);
+        return (
+            measured,
+            budget.adaptive_total_kbps().max(1),
+            budget.effective_fps().max(1),
+        );
+    }
     let profiles = STREAM_PROFILES.lock().unwrap();
     for (key, profile) in profiles.iter() {
         if key.conn_id == conn_id {
@@ -2955,11 +3173,20 @@ pub fn observe_stream_telemetry(conn_id: i32, telemetry: StreamTelemetry) {
     if telemetry.display < 0 {
         return;
     }
-    let custom_budget = SESSION_BUDGETS
-        .lock()
-        .unwrap()
-        .get(&conn_id)
-        .map(|budget| budget.policy.clone());
+    let custom_adaptive = {
+        let mut budgets = SESSION_BUDGETS.lock().unwrap();
+        budgets.get_mut(&conn_id).map(|budget| {
+            budget.observe_network(super::stream_budget::NetworkObservation {
+                raw_loss_ppm: telemetry.raw_loss_ppm,
+                repaired_loss_ppm: telemetry.repaired_loss_ppm,
+                application_drop_ppm: telemetry.application_drop_ppm,
+                rtt_ms: telemetry.rtt_ms,
+                queue_frames: telemetry.queue_frames,
+                datagram_drops: 0,
+            });
+            budget.adaptive_total_kbps()
+        })
+    };
     let mut profiles = STREAM_PROFILES.lock().unwrap();
     for (key, profile) in profiles.iter_mut() {
         let source_matches = telemetry.source.is_empty()
@@ -2967,42 +3194,8 @@ pub fn observe_stream_telemetry(conn_id: i32, telemetry: StreamTelemetry) {
         if key.conn_id != conn_id || key.display != telemetry.display as usize || !source_matches {
             continue;
         }
-        if let Some(policy) = custom_budget.as_ref() {
-            if telemetry.raw_loss_ppm >= super::stream_profile::EMERGENCY_LOSS_PPM
-                || telemetry.application_drop_ppm >= super::stream_profile::EMERGENCY_LOSS_PPM
-            {
-                let mut budgets = SESSION_BUDGETS.lock().unwrap();
-                if let Some(budget) = budgets.get_mut(&conn_id) {
-                    budget.recovery.backoff(0.70, stream_profile::ABR_MIN_BITRATE_KBPS);
-                    profile.abr_bitrate_kbps = Some(budget.recovery.current());
-                }
-            } else if telemetry.raw_loss_ppm >= super::stream_profile::MODERATE_LOSS_PPM
-                || telemetry.queue_frames >= super::stream_profile::MODERATE_QUEUE_FRAMES
-            {
-                let mut budgets = SESSION_BUDGETS.lock().unwrap();
-                if let Some(budget) = budgets.get_mut(&conn_id) {
-                    budget.recovery.backoff(0.90, stream_profile::ABR_MIN_BITRATE_KBPS);
-                    profile.abr_bitrate_kbps = Some(budget.recovery.current());
-                }
-            } else {
-                let mut budget = SESSION_BUDGETS.lock().unwrap();
-                if let Some(budget) = budget.get_mut(&conn_id) {
-                    if let super::stream_budget::RecoveryResult::Clamped(level) = budget
-                        .recovery
-                        .observe_healthy_window(policy.reference_bitrate_kbps)
-                    {
-                        profile.abr_bitrate_kbps = Some(level);
-                    } else if budget.recovery.current() <= policy.reference_bitrate_kbps {
-                        // The initial cap is the reference. Do not drive quality below it on
-                        // merely underfilled frames, which are normal on a static desktop.
-                        budget.recovery.reset_to(policy.reference_bitrate_kbps);
-                        profile.abr_bitrate_kbps = Some(policy.reference_bitrate_kbps);
-                    }
-                    else {
-                        profile.abr_bitrate_kbps = Some(budget.recovery.current());
-                    }
-                }
-            }
+        if let Some(adaptive_kbps) = custom_adaptive {
+            profile.abr_bitrate_kbps = Some(adaptive_kbps);
             continue;
         }
         let Some(controller) = profile.auto_tier.as_mut() else {
@@ -3054,13 +3247,14 @@ pub fn set_custom_video_policy(
     let mut budgets = SESSION_BUDGETS.lock().unwrap();
     match policy {
         Some(policy) => {
-            budgets.insert(
-                conn_id,
-                SessionBudget {
-                    recovery: super::stream_budget::NetworkRecovery::new(policy.reference_bitrate_kbps),
-                    policy: policy.clone(),
-                },
-            );
+            if let Some(existing) = budgets.get_mut(&conn_id) {
+                existing.update_policy(policy.clone());
+            } else {
+                budgets.insert(
+                    conn_id,
+                    super::stream_budget::SessionBudgetController::new(policy.clone()),
+                );
+            }
             for (key, profile) in profiles.iter_mut() {
                 if key.conn_id == conn_id {
                     profile.customize(&policy);
@@ -3069,6 +3263,12 @@ pub fn set_custom_video_policy(
                     }
                 }
             }
+            drop(budgets);
+            drop(profiles);
+            VIDEO_QOS
+                .lock()
+                .unwrap()
+                .set_user_explicit_policy(conn_id, true);
         }
         None => {
             // Legacy percentage/FPS change must not keep the structured budget active. Clear it
@@ -3095,12 +3295,22 @@ pub fn set_custom_video_policy(
                     }
                 }
             }
+            drop(budgets);
+            drop(profiles);
+            VIDEO_QOS
+                .lock()
+                .unwrap()
+                .set_user_explicit_policy(conn_id, false);
         }
     }
 }
 
 pub fn remove_stream_profile(conn_id: i32) {
     SESSION_BUDGETS.lock().unwrap().remove(&conn_id);
+    PENDING_KEYFRAMES
+        .lock()
+        .unwrap()
+        .retain(|(id, _, _)| *id != conn_id);
     STREAM_PROFILES
         .lock()
         .unwrap()

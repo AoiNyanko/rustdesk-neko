@@ -108,7 +108,14 @@ pub trait EncoderApi {
 
     fn set_quality(&mut self, ratio: f32) -> ResultType<()>;
 
+    fn set_bitrate_kbps(&mut self, kbps: u32) -> ResultType<u32> {
+        let _ = kbps;
+        Ok(self.bitrate())
+    }
+
     fn set_fps(&mut self, _fps: u32) {}
+
+    fn request_keyframe(&mut self) {}
 
     fn bitrate(&self) -> u32;
 

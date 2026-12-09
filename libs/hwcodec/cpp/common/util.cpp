@@ -36,11 +36,15 @@ void set_av_codec_ctx(AVCodecContext *c, const std::string &name, int kbs,
   // https://github.com/FFmpeg/FFmpeg/blob/415f012359364a77e8394436f222b74a8641a3ee/libavcodec/encode.c#L581
   if (kbs > 0) {
     int64_t target = (int64_t)kbs * 1000;
-    int64_t peak = target + target * 3 / 4; // 1.75x peak for low-latency constrained VBR
+    int64_t peak = target + target / 2; // 1.5x peak for low-latency constrained VBR
+    int64_t safe_fps = fps > 0 ? fps : 30;
+    int64_t k = target >= 120000000LL ? 1 : 5;
+    int64_t vbv_ms = std::min<int64_t>(std::max<int64_t>((k * 1000LL) / safe_fps, 80LL), 1000LL);
+    int64_t vbv_bits = std::max<int64_t>((target * vbv_ms) / 1000LL, 100000LL);
     c->bit_rate = target;
     c->rc_max_rate = peak;
     c->rc_buffer_size =
-        (int)std::min<int64_t>(target, std::numeric_limits<int>::max());
+        (int)std::min<int64_t>(vbv_bits, std::numeric_limits<int>::max());
   }
   /* frames per second */
   c->time_base = av_make_q(1, 1000);
@@ -312,11 +316,15 @@ bool change_bit_rate(AVCodecContext *c, const std::string &name, int kbs) {
   (void)name;
   if (kbs > 0) {
     int64_t target = (int64_t)kbs * 1000;
-    int64_t peak = target + target * 3 / 4;
+    int64_t peak = target + target / 2;
+    int64_t safe_fps = (c && c->framerate.num > 0) ? c->framerate.num : 30;
+    int64_t k = target >= 120000000LL ? 1 : 5;
+    int64_t vbv_ms = std::min<int64_t>(std::max<int64_t>((k * 1000LL) / safe_fps, 80LL), 1000LL);
+    int64_t vbv_bits = std::max<int64_t>((target * vbv_ms) / 1000LL, 100000LL);
     c->bit_rate = target;
     c->rc_max_rate = peak;
     c->rc_buffer_size =
-        (int)std::min<int64_t>(target, std::numeric_limits<int>::max());
+        (int)std::min<int64_t>(vbv_bits, std::numeric_limits<int>::max());
   }
   return true;
 }

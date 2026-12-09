@@ -50,6 +50,7 @@ pub struct VpxEncoder {
     id: VpxVideoCodecId,
     i444: bool,
     yuvfmt: EncodeYuvFormat,
+    force_keyframe: bool,
 }
 
 pub struct VpxDecoder {
@@ -176,6 +177,7 @@ impl EncoderApi for VpxEncoder {
                     id: config.codec,
                     i444,
                     yuvfmt: Self::get_yuvfmt(config.width, config.height, i444),
+                    force_keyframe: false,
                 })
             }
             _ => Err(anyhow!("encoder type mismatch")),
@@ -221,6 +223,19 @@ impl EncoderApi for VpxEncoder {
         Ok(())
     }
 
+    fn set_bitrate_kbps(&mut self, kbps: u32) -> ResultType<u32> {
+        let mut c = unsafe { *self.ctx.config.enc.to_owned() };
+        c.rc_min_quantizer = 4;
+        c.rc_max_quantizer = 52;
+        c.rc_target_bitrate = kbps.max(1);
+        call_vpx!(vpx_codec_enc_config_set(&mut self.ctx, &c));
+        Ok(self.bitrate())
+    }
+
+    fn request_keyframe(&mut self) {
+        self.force_keyframe = true;
+    }
+
     fn bitrate(&self) -> u32 {
         let c = unsafe { *self.ctx.config.enc.to_owned() };
         c.rc_target_bitrate
@@ -263,12 +278,18 @@ impl VpxEncoder {
             data.as_ptr() as _,
         ));
 
+        let flags: vpx_enc_frame_flags_t = if self.force_keyframe {
+            self.force_keyframe = false;
+            VPX_EFLAG_FORCE_KF as _
+        } else {
+            0
+        };
         call_vpx!(vpx_codec_encode(
             &mut self.ctx,
             &image,
             pts as _,
-            1, // Duration
-            0, // Flags
+            1,     // Duration
+            flags, // Flags
             VPX_DL_REALTIME as _,
         ));
 

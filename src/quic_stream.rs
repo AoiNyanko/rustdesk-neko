@@ -645,7 +645,7 @@ fn transport_config(direct: bool) -> ResultType<TransportConfig> {
     ack_freq.max_ack_delay(Some(Duration::from_millis(5)));
     config
         .congestion_controller_factory(Arc::new(bbr))
-        .max_idle_timeout(Some(Duration::from_secs(8).try_into()?))
+        .max_idle_timeout(Some(Duration::from_secs(12).try_into()?))
         .keep_alive_interval(Some(Duration::from_secs(2)))
         .send_window(8 * 1024 * 1024)
         .receive_window(quinn::VarInt::from_u32(8 * 1024 * 1024))

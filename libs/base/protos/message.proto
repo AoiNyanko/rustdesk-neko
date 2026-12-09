@@ -760,6 +760,8 @@ message OptionMessage {
   // Custom dialogues are identified by a random UUID carried in Misc.chat_message.
   string custom_video_policy_request = 22;
   VideoBudgetUpdate custom_video_policy_reply = 23;
+  // Transient client decoder backpressure FPS cap (0 clears the cap). Never overwrites custom_fps.
+  uint32 auto_fps_cap = 24;
 }
 
 enum VideoBudgetSource {

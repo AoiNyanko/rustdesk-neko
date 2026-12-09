@@ -448,6 +448,7 @@ pub struct Connection {
     last_supported_encoding: Option<SupportedEncoding>,
     media_datagrams: Option<hbb_common::media_datagram::MediaDatagramChannel>,
     media_datagram_enabled: bool,
+    media_datagram_size_cap: Option<usize>,
     media_fec: bool,
     media_fec_controller: crate::stream_fec::AdaptiveFecController,
     media_fec_budget: crate::stream_fec::BitrateBudget,
@@ -795,6 +796,7 @@ impl Connection {
             last_supported_encoding: None,
             media_datagrams,
             media_datagram_enabled: false,
+            media_datagram_size_cap: None,
             media_fec: false,
             media_fec_controller: crate::stream_fec::AdaptiveFecController::default(),
             media_fec_budget: crate::stream_fec::BitrateBudget::new(10_000, 128, 200, 0),
@@ -1306,13 +1308,25 @@ impl Connection {
                     match conn.send_video_datagram(&value, frame_waiting).await {
                         DatagramSendOutcome::Sent => {}
                         DatagramSendOutcome::DroppedNeedKeyframe(display) => {
+                            video_service::note_datagram_drop(id);
+                            let rtt_ms = conn
+                                .media_datagrams
+                                .as_ref()
+                                .map(|m| m.stats_handle().rtt_ms())
+                                .unwrap_or(0);
+                            let cooldown =
+                                Duration::from_millis((rtt_ms as u64 * 2).clamp(500, 1200));
                             let due = conn
                                 .last_datagram_keyframe_req
-                                .map(|t| t.elapsed() >= Duration::from_millis(350))
+                                .map(|t| t.elapsed() >= cooldown)
                                 .unwrap_or(true);
                             if due {
                                 conn.last_datagram_keyframe_req = Some(Instant::now());
-                                conn.refresh_video_display(Some(display.max(0) as usize));
+                                video_service::request_keyframe(
+                                    id,
+                                    conn.video_source(),
+                                    display.max(0) as usize,
+                                );
                             }
                         }
                         DatagramSendOutcome::UseReliableStream => {
@@ -1751,12 +1765,14 @@ impl Connection {
         });
         self.media_transport_sampler = new_sampler;
         self.media_datagram_enabled = self.media_datagram_enabled && self.media_datagrams.is_some();
+        self.media_datagram_size_cap = None;
         self.media_codec.clear();
         self.media_codec_generation.clear();
         self.media_display_frame_id.clear();
         // Clear any pending TestDelay probe sent on the old transport and reset per-user QoS
         // stall counters so a hot-switch onto a fresh fast link never inherits a 5 FPS lock.
         self.last_test_delay = None;
+        video_service::reset_congestion_state(id);
         video_service::VIDEO_QOS
             .lock()
             .unwrap()
@@ -1863,7 +1879,9 @@ impl Connection {
         let Some(media) = self.media_datagrams.as_ref() else {
             return DatagramSendOutcome::UseReliableStream;
         };
-        let max_datagram = media.max_datagram_size();
+        let max_datagram = media
+            .max_datagram_size()
+            .min(self.media_datagram_size_cap.unwrap_or(usize::MAX));
         let Ok(bytes) = value.write_to_bytes() else {
             return DatagramSendOutcome::DroppedNeedKeyframe(frame.display);
         };
@@ -1946,7 +1964,20 @@ impl Connection {
                 break;
             };
             if let Err(err) = media.send(encoded) {
-                log::debug!("media datagram refused, dropping P-frame and requesting keyframe: {err}");
+                if err.to_ascii_lowercase().contains("large") {
+                    let current_cap = self
+                        .media_datagram_size_cap
+                        .unwrap_or_else(|| media.max_datagram_size());
+                    let next_cap = current_cap.saturating_sub(64).max(512);
+                    self.media_datagram_size_cap = Some(next_cap);
+                    log::debug!(
+                        "media datagram too large ({err}), lowering local fragment cap to {next_cap}"
+                    );
+                } else {
+                    log::debug!(
+                        "media datagram refused, dropping P-frame and requesting keyframe: {err}"
+                    );
+                }
                 sent_all = false;
                 break;
             }
@@ -4731,7 +4762,15 @@ impl Connection {
                     }
                     Some(misc::Union::RefreshVideoDisplay(display)) => {
                         if self.should_handle_render_broadcast_message() {
-                            self.refresh_video_display(Some(display as usize));
+                            if self.media_datagram_enabled {
+                                video_service::request_keyframe(
+                                    self.inner.id(),
+                                    self.video_source(),
+                                    display.max(0) as usize,
+                                );
+                            } else {
+                                self.refresh_video_display(Some(display as usize));
+                            }
                             self.update_auto_disconnect_timer();
                         }
                     }
@@ -5761,11 +5800,11 @@ impl Connection {
             .ok()
         });
         if let Some(policy) = &video_policy {
-            video_service::set_custom_video_policy(self.inner.id(), Some(policy.clone()), true);
+            video_service::set_custom_video_policy(self.inner.id(), Some(policy.clone()), false);
         } else if o.image_quality.enum_value() != Ok(ImageQuality::NotSet)
             || o.custom_image_quality > 0
         {
-            video_service::set_custom_video_policy(self.inner.id(), None, true);
+            video_service::set_custom_video_policy(self.inner.id(), None, false);
         }
         if let Ok(q) = o.image_quality.enum_value() {
             let image_quality;
@@ -5784,6 +5823,18 @@ impl Connection {
                     .unwrap()
                     .user_image_quality(self.inner.id(), image_quality);
             }
+        }
+        if o.auto_fps_cap > 0 {
+            let cap = if o.auto_fps_cap >= super::video_qos::MAX_FPS {
+                None
+            } else {
+                Some(o.auto_fps_cap)
+            };
+            video_service::VIDEO_QOS
+                .lock()
+                .unwrap()
+                .user_auto_fps_cap(self.inner.id(), cap);
+            video_service::set_user_auto_fps_cap(self.inner.id(), cap);
         }
         if o.custom_fps > 0 {
             video_service::VIDEO_QOS

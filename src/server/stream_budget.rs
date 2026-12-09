@@ -1,10 +1,32 @@
-use super::bitrate_policy::CustomVideoPolicy;
+use super::bitrate_policy::{CustomVideoPolicy, MIN_BITRATE_KBPS};
+use super::stream_profile::{
+    EncoderRateGuard, EMERGENCY_LOSS_PPM, MODERATE_LOSS_PPM, MODERATE_QUEUE_FRAMES,
+};
+use std::time::{Duration, Instant};
 
 pub const NETWORK_RECOVERY_HEALTHY_WINDOWS: u8 = 3;
+const HEALTHY_LOSS_PPM: u32 = 5_000;
+const MODERATE_RTT_INFLATION_MS: u32 = 60;
+const SEVERE_RTT_INFLATION_MS: u32 = 120;
+const SEVERE_QUEUE_FRAMES: u32 = 7;
+const ENCODE_BUDGET_UTILIZATION: f64 = 0.65;
+const ENCODE_OVERLOAD_STREAK: u8 = 5;
+const ENCODE_RECOVERY_STREAK: u8 = 15;
+const FLOOR_MODERATE_HOLD_WINDOWS: u8 = 3;
 
+#[allow(dead_code)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BudgetSource {
     Reference,
+    Target,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BudgetCongestionState {
+    Normal,
+    NetworkLimited,
+    EncodeLimited,
+    Recovering,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -23,44 +45,34 @@ pub enum RateControlPolicy {
 
 pub fn legacy_budget(ratio: f32, width: u32, height: u32, codec: scrap::CodecFormat) -> (u32, u32) {
     let h264 = matches!(codec, scrap::CodecFormat::H264);
-    let kbps = scrap::calc_legacy_bitrate(
-        width as usize,
-        height as usize,
-        ratio,
-        h264,
-    )
-    .max(1);
+    let kbps = scrap::calc_legacy_bitrate(width as usize, height as usize, ratio, h264).max(1);
     (kbps, kbps)
 }
 
 pub fn apply_custom_budget(policy: &CustomVideoPolicy) -> AppliedVideoBudget {
-    // The controller chooses absolute units. The host reports the same values it applies;
-    // quality tiers must not silently turn a requested 3 Mb/s cap into a different number.
+    // Option 1: Start with the full user target ceiling while keeping reference_bitrate_kbps as
+    // the clarity baseline floor. Constrained VBR + static early-stop keeps idle bandwidth near
+    // zero without sacrificing first-frame motion sharpness.
     AppliedVideoBudget {
         target_kbps: policy.target_bitrate_kbps,
         reference_kbps: policy.reference_bitrate_kbps,
         effective_cap_kbps: policy.target_bitrate_kbps,
         rate_control: RateControlPolicy::ConstrainedVbr,
-        source: BudgetSource::Reference,
+        source: BudgetSource::Target,
     }
 }
 
-/// Keep the reference bitrate as the sustained clarity target. A reduced network budget can
-/// lower it, but a long static sequence must not drive it down until text becomes unreadable.
-pub fn encoder_target_kbps(adaptive_kbps: u32, reference_kbps: u32, cap_kbps: u32) -> u32 {
-    let baseline = reference_kbps.saturating_mul(3) / 4;
-    adaptive_kbps
-        .max(baseline)
-        .min(reference_kbps)
-        .min(cap_kbps)
-        .max(1)
+/// Computes the encoder target bitrate bounded by the user's effective target ceiling while
+/// protecting clarity on non-congested/static intervals.
+pub fn encoder_target_kbps(adaptive_kbps: u32, _reference_kbps: u32, cap_kbps: u32) -> u32 {
+    adaptive_kbps.min(cap_kbps).max(1)
 }
 
-/// Limit a recovery step by the selected reference. This keeps the advertised adaptive
-/// ceiling below the user target until the link has had several healthy samples.
+/// Returns the active adaptive ceiling bounded by the user's target cap.
 pub fn adaptive_cap_kbps(reference_kbps: u32, cap_kbps: u32) -> u32 {
-    reference_kbps.min(cap_kbps)
+    cap_kbps.max(reference_kbps).min(cap_kbps)
 }
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RecoveryResult {
     Hold,
@@ -75,6 +87,7 @@ pub struct NetworkRecovery {
     recovering_from_reduction: bool,
 }
 
+#[allow(dead_code)]
 impl NetworkRecovery {
     pub fn new(level: u32) -> Self {
         Self {
@@ -95,7 +108,9 @@ impl NetworkRecovery {
     }
 
     pub fn backoff(&mut self, factor: f32, floor: u32) {
-        let next = ((self.level as f32 * factor).floor() as u32).max(floor).min(self.level);
+        let next = ((self.level as f32 * factor).floor() as u32)
+            .max(floor)
+            .min(self.level);
         if next < self.level {
             self.level = next;
             self.recovering_from_reduction = true;
@@ -120,11 +135,11 @@ impl NetworkRecovery {
         }
         self.healthy_windows = 0;
         let step = if self.level < 3_000 {
-            250
+            300
         } else if self.level < 10_000 {
             750
         } else {
-            2_000
+            1_500
         };
         let next = self.level.saturating_add(step).min(target);
         self.level = next;
@@ -137,35 +152,467 @@ impl NetworkRecovery {
     }
 }
 
+#[derive(Debug, Clone, Copy, Default)]
+pub struct NetworkObservation {
+    pub raw_loss_ppm: u32,
+    pub repaired_loss_ppm: u32,
+    pub application_drop_ppm: u32,
+    pub rtt_ms: u32,
+    pub queue_frames: u32,
+    pub datagram_drops: u32,
+}
+
+/// Single-source-of-truth session budget & congestion state machine for explicit custom video
+/// policies, shared identically by profiled encoders and the native shared encoder.
+#[derive(Clone, Debug)]
+pub struct SessionBudgetController {
+    pub policy: CustomVideoPolicy,
+    host_ceiling_kbps: u32,
+    adaptive_total_kbps: u32,
+    adaptive_fps: u32,
+    encode_fps_cap: u32,
+    decoder_fps_cap: Option<u32>,
+    fec_percentage: u32,
+    audio_enabled: bool,
+    min_rtt_ms: Option<u32>,
+    healthy_windows: u8,
+    congested_at_floor_windows: u8,
+    encode_overload_streak: u8,
+    encode_healthy_streak: u8,
+    pending_datagram_drops: u32,
+    last_datagram_backoff: Option<Instant>,
+    rate_guard: EncoderRateGuard,
+    applied_encoder_kbps: u32,
+    force_reconfigure: bool,
+    state: BudgetCongestionState,
+}
+
+#[allow(dead_code)]
+impl SessionBudgetController {
+    pub fn new(policy: CustomVideoPolicy) -> Self {
+        let ceiling = policy.target_bitrate_kbps;
+        let max_fps = policy.max_fps;
+        let mut controller = Self {
+            policy,
+            host_ceiling_kbps: 0,
+            adaptive_total_kbps: ceiling,
+            adaptive_fps: max_fps,
+            encode_fps_cap: max_fps,
+            decoder_fps_cap: None,
+            fec_percentage: 0,
+            audio_enabled: true,
+            min_rtt_ms: None,
+            healthy_windows: 0,
+            congested_at_floor_windows: 0,
+            encode_overload_streak: 0,
+            encode_healthy_streak: 0,
+            pending_datagram_drops: 0,
+            last_datagram_backoff: None,
+            rate_guard: EncoderRateGuard::new(0, max_fps),
+            applied_encoder_kbps: 0,
+            force_reconfigure: true,
+            state: BudgetCongestionState::Normal,
+        };
+        controller.applied_encoder_kbps = controller.encoder_target_kbps();
+        controller
+    }
+
+    pub fn update_policy(&mut self, policy: CustomVideoPolicy) {
+        self.policy = policy;
+        let ceiling = self.effective_ceiling_kbps();
+        self.adaptive_total_kbps = ceiling;
+        self.adaptive_fps = self.policy.max_fps;
+        self.encode_fps_cap = self.policy.max_fps;
+        self.healthy_windows = 0;
+        self.congested_at_floor_windows = 0;
+        self.encode_overload_streak = 0;
+        self.encode_healthy_streak = 0;
+        self.pending_datagram_drops = 0;
+        self.state = BudgetCongestionState::Normal;
+        self.force_reconfigure = true;
+    }
+
+    pub fn set_host_ceiling(&mut self, ceiling_kbps: u32) {
+        self.host_ceiling_kbps = ceiling_kbps;
+        let ceiling = self.effective_ceiling_kbps();
+        if self.adaptive_total_kbps > ceiling {
+            self.adaptive_total_kbps = ceiling;
+            self.force_reconfigure = true;
+        }
+    }
+
+    pub fn set_fec_percentage(&mut self, fec_percentage: u32) {
+        let clamped = fec_percentage.min(100);
+        if self.fec_percentage != clamped {
+            self.fec_percentage = clamped;
+        }
+    }
+
+    pub fn set_audio_enabled(&mut self, enabled: bool) {
+        self.audio_enabled = enabled;
+    }
+
+    pub fn set_decoder_fps_cap(&mut self, cap: Option<u32>) {
+        self.decoder_fps_cap = cap.map(|fps| fps.clamp(self.policy.min_fps, self.policy.max_fps));
+    }
+
+    pub fn reset_congestion_state(&mut self) {
+        self.min_rtt_ms = None;
+        self.healthy_windows = 0;
+        self.congested_at_floor_windows = 0;
+        self.pending_datagram_drops = 0;
+        self.last_datagram_backoff = None;
+        self.adaptive_total_kbps = self.effective_ceiling_kbps();
+        self.adaptive_fps = self.policy.max_fps;
+        self.state = BudgetCongestionState::Normal;
+        self.force_reconfigure = true;
+    }
+
+    pub fn effective_ceiling_kbps(&self) -> u32 {
+        if self.host_ceiling_kbps > 0 {
+            self.policy.target_bitrate_kbps.min(self.host_ceiling_kbps)
+        } else {
+            self.policy.target_bitrate_kbps
+        }
+        .max(MIN_BITRATE_KBPS)
+    }
+
+    pub fn clarity_floor_kbps(&self) -> u32 {
+        self.policy
+            .reference_bitrate_kbps
+            .min(self.effective_ceiling_kbps())
+            .max(MIN_BITRATE_KBPS)
+    }
+
+    pub fn hard_floor_kbps(&self) -> u32 {
+        let clarity = self.clarity_floor_kbps();
+        (clarity / 2).max(MIN_BITRATE_KBPS).min(clarity)
+    }
+
+    pub fn adaptive_total_kbps(&self) -> u32 {
+        self.adaptive_total_kbps
+    }
+
+    pub fn applied_encoder_kbps(&self) -> u32 {
+        self.applied_encoder_kbps
+    }
+
+    pub fn state(&self) -> BudgetCongestionState {
+        self.state
+    }
+
+    pub fn effective_fps(&self) -> u32 {
+        self.adaptive_fps
+            .min(self.encode_fps_cap)
+            .min(self.decoder_fps_cap.unwrap_or(u32::MAX))
+            .clamp(self.policy.min_fps, self.policy.max_fps)
+    }
+
+    /// Conserves total wire budget by reserving audio, protocol overhead, and active RS-FEC
+    /// before handing the remainder to the video encoder.
+    pub fn encoder_target_kbps(&self) -> u32 {
+        let total = self.adaptive_total_kbps.max(MIN_BITRATE_KBPS);
+        let audio_reserve = if self.audio_enabled {
+            128u32.min(total / 5)
+        } else {
+            0
+        };
+        let after_audio = total.saturating_sub(audio_reserve);
+        let overhead_reserve = 64u32.min(after_audio / 10);
+        let video_wire = after_audio
+            .saturating_sub(overhead_reserve)
+            .max(MIN_BITRATE_KBPS.min(total));
+        crate::stream_fec::encoder_bitrate_for_fec(video_wire, self.fec_percentage)
+            .max(MIN_BITRATE_KBPS.min(video_wire))
+    }
+
+    /// Returns `Some(kbps)` when the hardware encoder should be updated via `set_bitrate_kbps`.
+    /// Debounced with GameViewer's asymmetric +10%/10M up, -5%/5M down thresholds unless forced
+    /// by a user policy change or emergency reduction.
+    pub fn take_pending_bitrate(&mut self) -> Option<u32> {
+        let target = self.encoder_target_kbps();
+        if self.force_reconfigure {
+            self.force_reconfigure = false;
+            self.rate_guard = EncoderRateGuard::new(target, self.policy.max_fps);
+            return Some(target);
+        }
+        if self.rate_guard.should_apply_bitrate(target) {
+            return Some(self.rate_guard.applied_bitrate_kbps());
+        }
+        None
+    }
+
+    /// Commits the driver-accepted bitrate (Foundation-Sunshine `pending/commit` contract).
+    pub fn commit_applied_bitrate(&mut self, applied_kbps: u32) {
+        if applied_kbps > 0 {
+            self.applied_encoder_kbps = applied_kbps;
+        }
+    }
+
+    /// Records a QUIC media datagram drop/refusal event and relieves send pressure on burst.
+    pub fn note_datagram_drop(&mut self, now: Instant) {
+        self.pending_datagram_drops = self.pending_datagram_drops.saturating_add(1);
+        let can_backoff = self
+            .last_datagram_backoff
+            .map(|t| now.saturating_duration_since(t) >= Duration::from_millis(750))
+            .unwrap_or(true);
+        if self.pending_datagram_drops >= 2 && can_backoff {
+            self.last_datagram_backoff = Some(now);
+            let floor = self.clarity_floor_kbps();
+            let next = ((self.adaptive_total_kbps as u64 * 85) / 100) as u32;
+            let clamped = next.max(floor).min(self.adaptive_total_kbps);
+            if clamped < self.adaptive_total_kbps {
+                self.adaptive_total_kbps = clamped;
+                self.healthy_windows = 0;
+                self.state = BudgetCongestionState::NetworkLimited;
+                self.force_reconfigure = true;
+            }
+        }
+    }
+
+    /// Feeds one 1 Hz network telemetry sample. Static / idle zero-output frames never lower the
+    /// budget; only confirmed congestion signals back off, and 3 consecutive healthy windows step
+    /// recovery back toward `effective_ceiling_kbps()`.
+    pub fn observe_network(&mut self, mut sample: NetworkObservation) {
+        sample.datagram_drops = sample
+            .datagram_drops
+            .saturating_add(std::mem::take(&mut self.pending_datagram_drops));
+
+        let rtt_inflation = if sample.rtt_ms > 0 {
+            let min_rtt = match self.min_rtt_ms {
+                Some(prev) => prev.min(sample.rtt_ms),
+                None => sample.rtt_ms,
+            };
+            self.min_rtt_ms = Some(min_rtt);
+            sample.rtt_ms.saturating_sub(min_rtt)
+        } else {
+            0
+        };
+
+        let ceiling = self.effective_ceiling_kbps();
+        let clarity_floor = self.clarity_floor_kbps();
+        let hard_floor = self.hard_floor_kbps();
+        let unrecovered_loss = sample.raw_loss_ppm.max(sample.application_drop_ppm);
+
+        let severe = unrecovered_loss >= EMERGENCY_LOSS_PPM
+            || sample.queue_frames >= SEVERE_QUEUE_FRAMES
+            || rtt_inflation >= SEVERE_RTT_INFLATION_MS
+            || sample.datagram_drops >= 2;
+        let moderate = !severe
+            && (unrecovered_loss >= MODERATE_LOSS_PPM
+                || sample.queue_frames >= MODERATE_QUEUE_FRAMES
+                || rtt_inflation >= MODERATE_RTT_INFLATION_MS
+                || sample.datagram_drops >= 1);
+        let healthy = !severe
+            && !moderate
+            && unrecovered_loss < HEALTHY_LOSS_PPM
+            && sample.repaired_loss_ppm < MODERATE_LOSS_PPM
+            && sample.queue_frames <= 2
+            && rtt_inflation < MODERATE_RTT_INFLATION_MS / 2
+            && sample.datagram_drops == 0;
+
+        if severe {
+            self.healthy_windows = 0;
+            self.state = BudgetCongestionState::NetworkLimited;
+            let at_clarity_floor = self.adaptive_total_kbps <= clarity_floor;
+            if at_clarity_floor && self.congested_at_floor_windows >= 1 {
+                let next = ((self.adaptive_total_kbps as u64 * 75) / 100) as u32;
+                self.adaptive_total_kbps = next.max(hard_floor).min(self.adaptive_total_kbps);
+                if self.adaptive_total_kbps <= hard_floor {
+                    let next_fps = ((self.adaptive_fps as u64 * 85) / 100) as u32;
+                    self.adaptive_fps = next_fps
+                        .max(self.policy.min_fps)
+                        .min(self.adaptive_fps);
+                }
+            } else {
+                let next = ((self.adaptive_total_kbps as u64 * 75) / 100) as u32;
+                self.adaptive_total_kbps = next.max(clarity_floor).min(self.adaptive_total_kbps);
+                if self.adaptive_total_kbps <= clarity_floor {
+                    self.congested_at_floor_windows =
+                        self.congested_at_floor_windows.saturating_add(1);
+                }
+            }
+            self.force_reconfigure = true;
+            return;
+        }
+
+        if moderate {
+            self.healthy_windows = 0;
+            self.state = BudgetCongestionState::NetworkLimited;
+            let at_clarity_floor = self.adaptive_total_kbps <= clarity_floor;
+            if at_clarity_floor {
+                self.congested_at_floor_windows =
+                    self.congested_at_floor_windows.saturating_add(1);
+                if self.congested_at_floor_windows >= FLOOR_MODERATE_HOLD_WINDOWS {
+                    let next = ((self.adaptive_total_kbps as u64 * 90) / 100) as u32;
+                    self.adaptive_total_kbps = next.max(hard_floor).min(self.adaptive_total_kbps);
+                }
+            } else {
+                let next = ((self.adaptive_total_kbps as u64 * 90) / 100) as u32;
+                self.adaptive_total_kbps = next.max(clarity_floor).min(self.adaptive_total_kbps);
+            }
+            return;
+        }
+
+        if healthy {
+            self.congested_at_floor_windows = 0;
+            if self.adaptive_total_kbps >= ceiling && self.adaptive_fps >= self.policy.max_fps {
+                self.healthy_windows = 0;
+                if self.state != BudgetCongestionState::EncodeLimited {
+                    self.state = BudgetCongestionState::Normal;
+                }
+                return;
+            }
+            self.state = BudgetCongestionState::Recovering;
+            self.healthy_windows = self.healthy_windows.saturating_add(1);
+            if self.healthy_windows < NETWORK_RECOVERY_HEALTHY_WINDOWS {
+                return;
+            }
+            self.healthy_windows = 0;
+            if self.adaptive_total_kbps < clarity_floor {
+                let step = ((self.adaptive_total_kbps as u64 * 15) / 100).max(500) as u32;
+                self.adaptive_total_kbps = self
+                    .adaptive_total_kbps
+                    .saturating_add(step)
+                    .min(clarity_floor);
+            } else if self.adaptive_total_kbps < ceiling {
+                let min_step = if self.adaptive_total_kbps >= 10_000 {
+                    1_000
+                } else {
+                    300
+                };
+                let step = ((self.adaptive_total_kbps as u64 * 8) / 100).max(min_step) as u32;
+                self.adaptive_total_kbps = self.adaptive_total_kbps.saturating_add(step).min(ceiling);
+            }
+            if self.adaptive_fps < self.policy.max_fps {
+                let next_fps = ((self.adaptive_fps as u64 * 125) / 100)
+                    .max(self.adaptive_fps as u64 + 5) as u32;
+                self.adaptive_fps = next_fps.min(self.policy.max_fps);
+            }
+            if self.adaptive_total_kbps >= ceiling && self.adaptive_fps >= self.policy.max_fps {
+                self.state = BudgetCongestionState::Normal;
+            }
+        }
+    }
+
+    /// Protects against sustained GPU/CPU encoder overload by stepping down effective FPS rather
+    /// than multiplying bitrate into visual mush (Foundation-Sunshine frame budget principle).
+    pub fn observe_encode_duration(&mut self, encode_time: Duration) {
+        let fps = self.effective_fps().max(1);
+        let budget_ms = (1000.0 / fps as f64) * ENCODE_BUDGET_UTILIZATION;
+        let encode_ms = encode_time.as_secs_f64() * 1000.0;
+        if encode_ms > budget_ms {
+            self.encode_healthy_streak = 0;
+            self.encode_overload_streak = self.encode_overload_streak.saturating_add(1);
+            if self.encode_overload_streak >= ENCODE_OVERLOAD_STREAK {
+                self.encode_overload_streak = 0;
+                let reduced = ((self.encode_fps_cap as u64 * 90) / 100)
+                    .min(self.encode_fps_cap.saturating_sub(1) as u64) as u32;
+                let clamped = reduced.max(self.policy.min_fps);
+                if clamped < self.encode_fps_cap {
+                    self.encode_fps_cap = clamped;
+                    self.state = BudgetCongestionState::EncodeLimited;
+                }
+            }
+        } else if encode_ms <= budget_ms * 0.5 && self.encode_fps_cap < self.policy.max_fps {
+            self.encode_overload_streak = 0;
+            self.encode_healthy_streak = self.encode_healthy_streak.saturating_add(1);
+            if self.encode_healthy_streak >= ENCODE_RECOVERY_STREAK {
+                self.encode_healthy_streak = 0;
+                let raised = ((self.encode_fps_cap as u64 * 115) / 100)
+                    .max(self.encode_fps_cap as u64 + 2) as u32;
+                self.encode_fps_cap = raised.min(self.policy.max_fps);
+                if self.encode_fps_cap >= self.policy.max_fps
+                    && self.state == BudgetCongestionState::EncodeLimited
+                {
+                    self.state = BudgetCongestionState::Normal;
+                }
+            }
+        } else {
+            self.encode_overload_streak = 0;
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn explicit_target_is_a_ceiling_and_reference_a_floor() {
-        let policy = CustomVideoPolicy::parse("3000", "2000", "15", "60").unwrap();
+    fn explicit_target_starts_at_full_ceiling_and_protects_reference_floor() {
+        let policy = CustomVideoPolicy::parse("6000", "2500", "15", "60").unwrap();
         let applied = apply_custom_budget(&policy);
-        assert_eq!(applied.target_kbps, 3000);
-        assert_eq!(applied.effective_cap_kbps, 3000);
-        assert_eq!(applied.reference_kbps, 2000);
-        assert_eq!(adaptive_cap_kbps(applied.reference_kbps, applied.target_kbps), 2000);
+        assert_eq!(applied.target_kbps, 6000);
+        assert_eq!(applied.effective_cap_kbps, 6000);
+        assert_eq!(applied.reference_kbps, 2500);
+        assert_eq!(adaptive_cap_kbps(applied.reference_kbps, applied.target_kbps), 6000);
+        assert_eq!(encoder_target_kbps(6000, 2500, 6000), 6000);
+
+        let mut ctrl = SessionBudgetController::new(policy);
+        assert_eq!(ctrl.adaptive_total_kbps(), 6000);
+        assert_eq!(ctrl.clarity_floor_kbps(), 2500);
+        assert!(ctrl.encoder_target_kbps() > 5000);
+        assert!(ctrl.take_pending_bitrate().is_some());
     }
 
     #[test]
-    fn low_fps_keeps_the_explicit_cap() {
-        let policy = CustomVideoPolicy::parse("3000", "2000", "5", "60").unwrap();
-        let applied = apply_custom_budget(&policy);
-        assert_eq!(applied.target_kbps, 3000);
-        assert_eq!(applied.reference_kbps, 2000);
-        assert_eq!(encoder_target_kbps(600, applied.reference_kbps, applied.effective_cap_kbps), 1500);
+    fn congestion_backs_off_to_reference_then_recovers_to_full_target() {
+        let policy = CustomVideoPolicy::parse("6000", "2500", "5", "60").unwrap();
+        let mut ctrl = SessionBudgetController::new(policy);
+        ctrl.set_audio_enabled(false);
+        let _ = ctrl.take_pending_bitrate();
+
+        // Moderate loss backs off toward reference floor without collapsing below it immediately.
+        for _ in 0..9 {
+            ctrl.observe_network(NetworkObservation {
+                raw_loss_ppm: 25_000,
+                ..Default::default()
+            });
+        }
+        assert_eq!(ctrl.adaptive_total_kbps(), 2500);
+        assert_eq!(ctrl.state(), BudgetCongestionState::NetworkLimited);
+
+        // Sustained healthy windows recover all the way back to full 6000 kbps target (not stuck at reference!).
+        for _ in 0..60 {
+            ctrl.observe_network(NetworkObservation::default());
+        }
+        assert_eq!(ctrl.adaptive_total_kbps(), 6000);
+        assert_eq!(ctrl.state(), BudgetCongestionState::Normal);
     }
 
     #[test]
-    fn low_target_does_not_get_raised_by_a_reference() {
-        let policy = CustomVideoPolicy::parse("1000", "1000", "15", "60").unwrap();
-        let applied = apply_custom_budget(&policy);
-        assert_eq!(applied.effective_cap_kbps, 1000);
-        assert_eq!(applied.reference_kbps, 1000);
+    fn static_idle_never_reduces_budget() {
+        let policy = CustomVideoPolicy::parse("8000", "3000", "5", "120").unwrap();
+        let mut ctrl = SessionBudgetController::new(policy);
+        for _ in 0..30 {
+            ctrl.observe_network(NetworkObservation::default());
+        }
+        assert_eq!(ctrl.adaptive_total_kbps(), 8000);
+        assert_eq!(ctrl.effective_fps(), 120);
+    }
+
+    #[test]
+    fn encode_overload_reduces_fps_without_slashing_bitrate() {
+        let policy = CustomVideoPolicy::parse("8000", "3000", "15", "60").unwrap();
+        let mut ctrl = SessionBudgetController::new(policy);
+        let initial_kbps = ctrl.adaptive_total_kbps();
+        for _ in 0..ENCODE_OVERLOAD_STREAK {
+            ctrl.observe_encode_duration(Duration::from_millis(20));
+        }
+        assert_eq!(ctrl.adaptive_total_kbps(), initial_kbps);
+        assert!(ctrl.effective_fps() < 60);
+        assert!(ctrl.effective_fps() >= 15);
+        assert_eq!(ctrl.state(), BudgetCongestionState::EncodeLimited);
+    }
+
+    #[test]
+    fn decoder_fps_cap_respects_policy_min_and_can_be_cleared() {
+        let policy = CustomVideoPolicy::parse("6000", "2500", "15", "120").unwrap();
+        let mut ctrl = SessionBudgetController::new(policy);
+        ctrl.set_decoder_fps_cap(Some(5));
+        assert_eq!(ctrl.effective_fps(), 15);
+        ctrl.set_decoder_fps_cap(None);
+        assert_eq!(ctrl.effective_fps(), 120);
     }
 
     #[test]

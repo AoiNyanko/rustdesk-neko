@@ -121,6 +121,7 @@ public:
   AVPixelFormat hw_pixfmt_ = AV_PIX_FMT_NONE;
   AVBufferRef *hw_device_ctx_ = NULL;
   AVFrame *hw_frame_ = NULL;
+  bool force_keyframe_ = false;
 
   FFmpegRamEncoder(const char *name, const char *mc_name, int width, int height,
                    int pixfmt, int align, int fps, int gop, int rc, int quality,
@@ -315,6 +316,11 @@ public:
     return 0;
   }
 
+  int request_keyframe() {
+    force_keyframe_ = true;
+    return 0;
+  }
+
 private:
   int set_hwframe_ctx() {
     AVBufferRef *hw_frames_ref;
@@ -348,6 +354,8 @@ private:
     int ret;
     bool encoded = false;
     frame->pts = ms;
+    frame->pict_type = force_keyframe_ ? AV_PICTURE_TYPE_I : AV_PICTURE_TYPE_NONE;
+    force_keyframe_ = false;
     if ((ret = avcodec_send_frame(c_, frame)) < 0) {
       LOG_ERROR(std::string("avcodec_send_frame failed, ret = ") + av_err2str(ret));
       return ret;
@@ -488,6 +496,17 @@ extern "C" int ffmpeg_ram_set_framerate(FFmpegRamEncoder *encoder, int fps) {
     LOG_ERROR(std::string("ffmpeg_ram_set_framerate failed, ") + std::string(e.what()));
   } catch (...) {
     LOG_ERROR("ffmpeg_ram_set_framerate: unknown exception");
+  }
+  return -1;
+}
+
+extern "C" int ffmpeg_ram_request_keyframe(FFmpegRamEncoder *encoder) {
+  try {
+    return encoder ? encoder->request_keyframe() : -1;
+  } catch (const std::exception &e) {
+    LOG_ERROR(std::string("ffmpeg_ram_request_keyframe failed, ") + std::string(e.what()));
+  } catch (...) {
+    LOG_ERROR("ffmpeg_ram_request_keyframe: unknown exception");
   }
   return -1;
 }

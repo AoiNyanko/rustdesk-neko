@@ -54,6 +54,7 @@ pub struct AomEncoder {
     height: usize,
     i444: bool,
     yuvfmt: EncodeYuvFormat,
+    force_keyframe: bool,
 }
 
 // https://webrtc.googlesource.com/src/+/refs/heads/main/modules/video_coding/codecs/av1/libaom_av1_encoder.cc
@@ -228,6 +229,7 @@ impl EncoderApi for AomEncoder {
                     height: config.height as _,
                     i444,
                     yuvfmt: Self::get_yuvfmt(config.width, config.height, i444),
+                    force_keyframe: false,
                 })
             }
             _ => Err(anyhow!("encoder type mismatch")),
@@ -266,6 +268,19 @@ impl EncoderApi for AomEncoder {
         c.rc_target_bitrate = Self::bitrate(self.width as _, self.height as _, ratio);
         call_aom!(aom_codec_enc_config_set(&mut self.ctx, &c));
         Ok(())
+    }
+
+    fn set_bitrate_kbps(&mut self, kbps: u32) -> ResultType<u32> {
+        let mut c = unsafe { *self.ctx.config.enc.to_owned() };
+        c.rc_min_quantizer = 4;
+        c.rc_max_quantizer = 52;
+        c.rc_target_bitrate = kbps.max(1);
+        call_aom!(aom_codec_enc_config_set(&mut self.ctx, &c));
+        Ok(self.bitrate())
+    }
+
+    fn request_keyframe(&mut self) {
+        self.force_keyframe = true;
     }
 
     fn bitrate(&self) -> u32 {
@@ -311,12 +326,18 @@ impl AomEncoder {
         ));
         let pts = webrtc::kTimeBaseDen / 1000 * ms;
         let duration = webrtc::kTimeBaseDen / 1000;
+        let flags: aom_enc_frame_flags_t = if self.force_keyframe {
+            self.force_keyframe = false;
+            AOM_EFLAG_FORCE_KF as _
+        } else {
+            0
+        };
         call_aom!(aom_codec_encode(
             &mut self.ctx,
             &image,
             pts as _,
             duration as _, // Duration
-            0,             // Flags
+            flags,         // Flags
         ));
 
         Ok(EncodeFrames {

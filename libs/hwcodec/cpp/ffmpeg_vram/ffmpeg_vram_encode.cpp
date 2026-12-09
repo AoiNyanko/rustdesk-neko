@@ -68,6 +68,7 @@ public:
   // other repeat failures allow retries. Encoder recreation (including resize)
   // requires a new successful normal encode before repeating.
   bool repeat_ready_ = false;
+  bool force_keyframe_ = false;
   AVPacket *pkt_ = NULL;
   std::unique_ptr<NativeDevice> native_ = nullptr;
   ID3D11Device *d3d11Device_ = NULL;
@@ -304,6 +305,11 @@ public:
     return 0;
   }
 
+  int request_keyframe() {
+    force_keyframe_ = true;
+    return 0;
+  }
+
 private:
   bool choose_encoder(AdapterVendor vendor) {
     if (ADAPTER_VENDOR_NVIDIA == vendor) {
@@ -366,6 +372,8 @@ private:
     int ret;
     bool encoded = false;
     frame_->pts = ms;
+    frame_->pict_type = force_keyframe_ ? AV_PICTURE_TYPE_I : AV_PICTURE_TYPE_NONE;
+    force_keyframe_ = false;
     if ((ret = avcodec_send_frame(c_, frame_)) < 0) {
       LOG_ERROR(std::string("avcodec_send_frame failed, ret = ") + av_err2str(ret));
       return ret;
@@ -560,6 +568,17 @@ int ffmpeg_vram_set_framerate(FFmpegVRamEncoder *encoder, int32_t framerate) noe
     LOG_ERROR(std::string("ffmpeg_vram_set_framerate failed, ") + std::string(e.what()));
   } catch (...) {
     LOG_ERROR("ffmpeg_vram_set_framerate: unknown exception");
+  }
+  return -1;
+}
+
+int ffmpeg_vram_request_keyframe(FFmpegVRamEncoder *encoder) noexcept {
+  try {
+    return encoder ? encoder->request_keyframe() : -1;
+  } catch (const std::exception &e) {
+    LOG_ERROR(std::string("ffmpeg_vram_request_keyframe failed, ") + std::string(e.what()));
+  } catch (...) {
+    LOG_ERROR("ffmpeg_vram_request_keyframe: unknown exception");
   }
   return -1;
 }

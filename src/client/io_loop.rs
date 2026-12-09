@@ -2388,23 +2388,25 @@ impl<T: InvokeUiSession> Remote<T> {
         };
         limited_fps = limited_fps.min(custom_fps);
         let last_auto_fps = self.last_auto_fps;
+        let peer_supports_auto_fps_cap = self.stream_capabilities.is_some();
         let displays = self.video_threads.keys().cloned().collect::<Vec<_>>();
         let mut fps_trending = |display: usize| {
             let thread = self.video_threads.get_mut(&display)?;
             let ctl = &mut thread.fps_control;
             let len = thread.video_queue.read().unwrap().len();
             let decode_fps = thread.decode_fps.read().unwrap().clone()?;
-            let last_auto_fps = last_auto_fps.unwrap_or(custom_fps);
+            let current_auto_fps = last_auto_fps.unwrap_or(custom_fps);
             if ctl.inactive_counter > inactive_threshold {
                 return None;
             }
-            if len > 1 && last_auto_fps > limited_fps || len > std::cmp::max(1, decode_fps / 2) {
+            if (len > 1 && current_auto_fps > limited_fps) || len > std::cmp::max(1, decode_fps / 2)
+            {
                 ctl.idle_counter = 0;
                 return Some(false);
             }
             if len <= 1 {
                 ctl.idle_counter += 1;
-                if ctl.idle_counter > 3 && last_auto_fps + 3 <= limited_fps {
+                if ctl.idle_counter >= 3 && current_auto_fps < custom_fps {
                     return Some(true);
                 }
             }
@@ -2416,12 +2418,19 @@ impl<T: InvokeUiSession> Remote<T> {
         let trendings: Vec<_> = displays.iter().map(|k| fps_trending(*k)).collect();
         let should_decrease = trendings.iter().any(|v| *v == Some(false));
         let should_increase = !should_decrease && trendings.iter().any(|v| *v == Some(true));
-        if last_auto_fps.is_none() || should_decrease || should_increase {
-            // limited_fps to ensure decoding is faster than encoding
-            let mut auto_fps = limited_fps;
-            if should_decrease && limited_fps < max_queue_len {
-                auto_fps = limited_fps / 2;
-            }
+        let initial_legacy_cap = !peer_supports_auto_fps_cap && last_auto_fps.is_none();
+        if initial_legacy_cap || should_decrease || should_increase {
+            let mut auto_fps = if should_increase {
+                let current = last_auto_fps.unwrap_or(custom_fps);
+                let stepped = (current * 125 / 100).max(current + 5);
+                stepped.min(custom_fps)
+            } else {
+                let mut target = limited_fps;
+                if should_decrease && limited_fps < max_queue_len {
+                    target = limited_fps / 2;
+                }
+                target
+            };
             if let Some(min_fps) = policy_min_fps {
                 auto_fps = auto_fps.max((min_fps as usize).min(custom_fps));
             }
@@ -2430,16 +2439,32 @@ impl<T: InvokeUiSession> Remote<T> {
             }
             if Some(auto_fps) != last_auto_fps {
                 let mut misc = Misc::new();
-                misc.set_option(OptionMessage {
-                    custom_fps: auto_fps as _,
-                    ..Default::default()
-                });
+                if peer_supports_auto_fps_cap {
+                    let cap_value = if auto_fps >= custom_fps {
+                        240
+                    } else {
+                        auto_fps as u32
+                    };
+                    misc.set_option(OptionMessage {
+                        auto_fps_cap: cap_value,
+                        ..Default::default()
+                    });
+                } else {
+                    misc.set_option(OptionMessage {
+                        custom_fps: auto_fps as _,
+                        ..Default::default()
+                    });
+                }
                 let mut msg = Message::new();
                 msg.set_misc(misc);
                 // Send inline so a queued manual FPS update is applied after this decision.
                 allow_err!(peer.send(&msg).await);
-                log::info!("Set fps to {}", auto_fps);
-                self.last_auto_fps = Some(auto_fps);
+                log::info!("Set fps to {} (auto_cap={})", auto_fps, peer_supports_auto_fps_cap);
+                self.last_auto_fps = if peer_supports_auto_fps_cap && auto_fps >= custom_fps {
+                    None
+                } else {
+                    Some(auto_fps)
+                };
             }
         }
         // send refresh
@@ -4270,6 +4295,49 @@ mod tests {
             let msg = Message::parse_from_bytes(&bytes).unwrap();
             assert_eq!(msg.misc().option().custom_fps, expected);
         }
+    }
+
+    #[tokio::test]
+    async fn auto_fps_recovers_from_five_fps_and_uses_auto_fps_cap_on_new_peer() {
+        let (mut remote, mut peer, mut far) = remote_and_peer().await;
+        remote.stream_capabilities = Some(StreamCapabilities::new());
+        remote.handler.lc.write().unwrap().set_custom_fps(60, false);
+        let (video_sender, _video_receiver) = std::sync::mpsc::channel();
+        let queue = Arc::new(RwLock::new(ArrayQueue::new(client::VIDEO_QUEUE_SIZE)));
+        remote.video_threads.insert(
+            0,
+            VideoThread {
+                video_queue: queue.clone(),
+                video_sender,
+                decode_fps: Arc::new(RwLock::new(Some(5))),
+                frame_count: Default::default(),
+                discard_queue: Default::default(),
+                fps_control: Default::default(),
+            },
+        );
+        // Simulate real decoder queue backpressure so auto_fps drops to 5 via auto_fps_cap.
+        for _ in 0..3 {
+            let _ = queue.read().unwrap().push(VideoFrame::new());
+        }
+        remote
+            .fps_control(true, HashMap::from([(0, 5)]), &mut peer)
+            .await;
+        let bytes = timeout(1000, far.next()).await.unwrap().unwrap().unwrap();
+        let msg = Message::parse_from_bytes(&bytes).unwrap();
+        assert_eq!(msg.misc().option().custom_fps, 0);
+        assert_eq!(msg.misc().option().auto_fps_cap, 4);
+
+        // Drain queue; even if decode_fps still reads 5, recovery must step up instead of deadlocking!
+        while queue.read().unwrap().pop().is_some() {}
+        for _ in 0..3 {
+            remote
+                .fps_control(true, HashMap::from([(0, 5)]), &mut peer)
+                .await;
+        }
+        let bytes = timeout(1000, far.next()).await.unwrap().unwrap().unwrap();
+        let msg = Message::parse_from_bytes(&bytes).unwrap();
+        assert_eq!(msg.misc().option().custom_fps, 0);
+        assert!(msg.misc().option().auto_fps_cap > 4);
     }
 }
 

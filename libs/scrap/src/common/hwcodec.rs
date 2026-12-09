@@ -194,11 +194,20 @@ impl EncoderApi for HwRamEncoder {
         );
         if bitrate > 0 {
             bitrate = Self::check_bitrate_range(&self.config, bitrate);
-            self.encoder.set_bitrate(bitrate as _).ok();
-            self.bitrate = bitrate;
+            if self.encoder.set_bitrate(bitrate as _).is_ok() {
+                self.bitrate = bitrate;
+            }
         }
         self.config.quality = ratio;
         Ok(())
+    }
+
+    fn set_bitrate_kbps(&mut self, kbps: u32) -> ResultType<u32> {
+        let bitrate = Self::check_bitrate_range(&self.config, kbps.max(1));
+        if self.encoder.set_bitrate(bitrate as _).is_ok() {
+            self.bitrate = bitrate;
+        }
+        Ok(self.bitrate)
     }
 
     fn set_fps(&mut self, fps: u32) {
@@ -207,6 +216,10 @@ impl EncoderApi for HwRamEncoder {
             self.encoder.set_framerate(clamped as i32).ok();
             self.config.fps = clamped;
         }
+    }
+
+    fn request_keyframe(&mut self) {
+        self.encoder.request_keyframe().ok();
     }
 
     fn bitrate(&self) -> u32 {

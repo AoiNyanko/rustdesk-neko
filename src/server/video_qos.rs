@@ -260,8 +260,9 @@ impl UserDelay {
 // User session data structure
 #[derive(Default, Debug, Clone)]
 struct UserData {
-    auto_adjust_fps: Option<u32>, // reserve for compatibility
+    auto_adjust_fps: Option<u32>, // transient decoder backpressure cap
     custom_fps: Option<u32>,
+    explicit_policy: bool,
     quality: Option<(i64, Quality)>, // (time, quality)
     delay: UserDelay,
     record: bool,
@@ -440,10 +441,14 @@ impl VideoQoS {
         self.users
             .get(&id)
             .map(|user| {
-                user.delay
-                    .fps
-                    .unwrap_or(INIT_FPS)
-                    .clamp(MIN_FPS, user.fps_cap())
+                if user.explicit_policy {
+                    user.fps_cap()
+                } else {
+                    user.delay
+                        .fps
+                        .unwrap_or(INIT_FPS)
+                        .clamp(MIN_FPS, user.fps_cap())
+                }
             })
             .unwrap_or_else(|| self.fps())
     }
@@ -462,6 +467,24 @@ impl VideoQoS {
         if let Some(user) = self.users.get_mut(&id) {
             user.auto_adjust_fps = Some(fps);
         }
+        self.adjust_fps();
+    }
+
+    pub fn user_auto_fps_cap(&mut self, id: i32, fps: Option<u32>) {
+        if let Some(user) = self.users.get_mut(&id) {
+            user.auto_adjust_fps = fps.map(|v| v.clamp(MIN_FPS, MAX_FPS));
+        }
+        self.adjust_fps();
+    }
+
+    pub fn set_user_explicit_policy(&mut self, id: i32, explicit: bool) {
+        if let Some(user) = self.users.get_mut(&id) {
+            user.explicit_policy = explicit;
+            if explicit {
+                user.delay = Default::default();
+            }
+        }
+        self.adjust_fps();
     }
 
     pub fn user_image_quality(&mut self, id: i32, image_quality: i32) {
@@ -687,7 +710,9 @@ impl VideoQoS {
             display.send_counter += send_counter;
         }
         self.adjust_fps();
-        let abr_enabled = self.in_vbr_state() && !self.latest_quality().is_custom();
+        let any_explicit_policy = self.users.values().any(|u| u.explicit_policy);
+        let abr_enabled =
+            self.in_vbr_state() && !any_explicit_policy && !self.latest_quality().is_custom();
         if abr_enabled {
             if self.since(self.adjust_ratio_instant).as_secs() >= ADJUST_RATIO_INTERVAL as u64 {
                 let dynamic_screen = self
@@ -855,7 +880,7 @@ impl VideoQoS {
     /// Explicit custom bitrate policy already owns congestion adaptation. Legacy QoS must not
     /// multiply the same measured loss or delay into a second, hidden ratio reduction.
     fn passive_for_explicit_budget(&self, id: i32) -> bool {
-        self.abr_config && self.users.contains_key(&id) && self.latest_quality().is_custom()
+        self.users.get(&id).is_some_and(|u| u.explicit_policy)
     }
 
     // Adjust fps based on network delay and user response time
@@ -865,15 +890,22 @@ impl VideoQoS {
         let mut fps = self
             .users
             .iter()
-            .map(|u| u.1.delay.fps.unwrap_or(INIT_FPS))
+            .map(|u| {
+                if u.1.explicit_policy {
+                    u.1.fps_cap()
+                } else {
+                    u.1.delay.fps.unwrap_or(INIT_FPS)
+                }
+            })
             .min()
             .unwrap_or(INIT_FPS);
 
-        // Every viewer inside its first second keeps the stream at INIT_FPS to
-        // ensure stability; each viewer carries its own start-up clock.
+        // Every legacy viewer inside its first second keeps the stream at INIT_FPS to
+        // ensure stability; explicit policy viewers manage their own startup budget.
         if self.users.values().any(|u| {
-            u.joined_at
-                .is_some_and(|joined| self.since(joined).as_secs() < 1)
+            !u.explicit_policy
+                && u.joined_at
+                    .is_some_and(|joined| self.since(joined).as_secs() < 1)
         }) {
             fps = fps.min(INIT_FPS);
         }

@@ -1,6 +1,6 @@
 use super::{GenericService, VideoFrameController, VideoSource};
 use base::message_proto::{Message, VideoFrame};
-use hbb_common::{bail, ResultType};
+use hbb_common::{bail, protobuf::Message as _, ResultType};
 use scrap::{
     codec::{Encoder, EncoderCfg, BR_BALANCED, BR_BEST, BR_SPEED},
     record::Recorder,
@@ -13,6 +13,10 @@ use std::{
 };
 
 const INITIAL_REPEAT_INTERVAL: Duration = Duration::from_millis(100);
+const EXPLICIT_POLICY_REPEAT_INTERVAL: Duration = Duration::from_millis(120);
+const EXPLICIT_POLICY_MAX_REPEATS: usize = 4;
+const EXPLICIT_POLICY_CONVERGED_BYTES: u64 = 2048;
+const EXPLICIT_POLICY_CONVERGED_STREAK: u8 = 2;
 const MAX_REPEAT_FPS: u32 = 30;
 const MAX_REPEAT_FAILURES: usize = 3;
 const MAX_REPEAT_NO_OUTPUTS: usize = 100;
@@ -90,6 +94,8 @@ pub(super) struct StaticRefresh<'a> {
     repeat_output_limit: usize,
     repeat_no_outputs: usize,
     repeat_failures: usize,
+    small_repeat_streak: u8,
+    explicit_policy: bool,
     source_ready: bool,
     #[cfg(all(windows, feature = "vram"))]
     has_texture: bool,
@@ -143,16 +149,23 @@ impl<'a> StaticRefresh<'a> {
             repeat_output_limit: 0,
             repeat_no_outputs: 0,
             repeat_failures: 0,
+            small_repeat_streak: 0,
+            explicit_policy: false,
             source_ready: false,
             #[cfg(all(windows, feature = "vram"))]
             has_texture: false,
         }
     }
 
+    pub(super) fn set_explicit_policy(&mut self, explicit: bool) {
+        self.explicit_policy = explicit;
+    }
+
     pub(super) fn on_frame(&mut self, _frame: &EncodeInput) {
         self.repeat_output_counter = 0;
         self.repeat_output_limit = 0;
         self.repeat_no_outputs = 0;
+        self.small_repeat_streak = 0;
         self.source_ready = false;
         #[cfg(all(windows, feature = "vram"))]
         {
@@ -218,11 +231,16 @@ impl<'a> StaticRefresh<'a> {
         excluded: &HashSet<i32>,
     ) -> ResultType<()> {
         let spf = spf.max(Duration::from_secs(1) / MAX_REPEAT_FPS);
-        self.repeat_output_limit = self.repeat_output_limit.max(max_repeat_frames(
-            self.codec_format,
-            quality,
-            self.hardware_backend,
-        ));
+        let limit = if self.explicit_policy {
+            EXPLICIT_POLICY_MAX_REPEATS
+        } else {
+            max_repeat_frames(self.codec_format, quality, self.hardware_backend)
+        };
+        self.repeat_output_limit = if self.explicit_policy {
+            limit
+        } else {
+            self.repeat_output_limit.max(limit)
+        };
         if !self.source.is_monitor()
             || self.codec_format == CodecFormat::AV1
             || !self.source_ready
@@ -238,7 +256,9 @@ impl<'a> StaticRefresh<'a> {
                 let elapsed = self.last_encode.elapsed();
                 #[cfg(test)]
                 let elapsed = self.elapsed_since_encode;
-                let interval = if matches!(self.codec_format, CodecFormat::VP8 | CodecFormat::VP9)
+                let interval = if self.explicit_policy {
+                    EXPLICIT_POLICY_REPEAT_INTERVAL.max(spf)
+                } else if matches!(self.codec_format, CodecFormat::VP8 | CodecFormat::VP9)
                     || (self.repeat_output_counter == 0 && self.repeat_no_outputs == 0)
                 {
                     INITIAL_REPEAT_INTERVAL.max(spf)
@@ -308,6 +328,16 @@ impl<'a> StaticRefresh<'a> {
             annotate_video_frame(&mut vf, self.width, self.height);
             let mut msg = Message::new();
             msg.set_video_frame(vf);
+            if self.explicit_policy {
+                if msg.compute_size() < EXPLICIT_POLICY_CONVERGED_BYTES {
+                    self.small_repeat_streak = self.small_repeat_streak.saturating_add(1);
+                    if self.small_repeat_streak >= EXPLICIT_POLICY_CONVERGED_STREAK {
+                        self.repeat_output_counter = self.repeat_output_limit;
+                    }
+                } else {
+                    self.small_repeat_streak = 0;
+                }
+            }
             self.recorder
                 .lock()
                 .unwrap()

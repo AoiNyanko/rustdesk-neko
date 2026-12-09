@@ -134,6 +134,15 @@ impl Encoder {
             }
         }
     }
+
+    pub fn request_keyframe(&mut self) -> Result<(), i32> {
+        unsafe {
+            match ffmpeg::ffmpeg_vram_request_keyframe(self.codec) {
+                0 => Ok(()),
+                err => Err(err),
+            }
+        }
+    }
 }
 
 impl Drop for Encoder {
