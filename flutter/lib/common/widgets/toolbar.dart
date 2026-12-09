@@ -1510,6 +1510,23 @@ List<TToggleMenu> toolbarKeyboardToggles(FFI ffi) {
         child: Text(translate('Game mouse mode'))));
   }
 
+  // forward gamepad
+  if (isWindows &&
+      !isWeb &&
+      ffiModel.keyboard &&
+      ffi.inputModel.isGamepadSupported) {
+    final enabled = !ffi.ffiModel.viewOnly;
+    v.add(TToggleMenu(
+        value: ffi.inputModel.gamepadForwardingEnabled.value,
+        onChanged: enabled
+            ? (value) {
+                if (value == null) return;
+                ffi.inputModel.setGamepadForwardingPreference(value);
+              }
+            : null,
+        child: Text(translate('Forward gamepad'))));
+  }
+
   // reverse mouse wheel
   if (ffiModel.keyboard) {
     var optionValue =

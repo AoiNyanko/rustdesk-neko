@@ -2247,6 +2247,13 @@ fn session_set_gamepad_capture(session_id: SessionID, v: &serde_json::Value) {
                 }
             } else {
                 guard.take();
+                let mut evt = base::message_proto::GamepadEvent::new();
+                evt.set_remove(base::message_proto::GamepadRemove {
+                    slot: 0,
+                    remove_all: true,
+                    ..Default::default()
+                });
+                session.send_gamepad_event(evt);
             }
         }
         if let Some(paused) = v.get("paused").and_then(|b| b.as_bool()) {

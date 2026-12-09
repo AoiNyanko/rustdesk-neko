@@ -2055,6 +2055,19 @@ fn run(vs: VideoService) -> ResultType<()> {
                                     effective_spf = spf;
                                 }
                             }
+                        } else if needs_fps_recreate(
+                            encoder.is_amf(),
+                            encoder.is_nvenc(),
+                            shared_init_fps,
+                            target_fps,
+                        ) {
+                            log::info!(
+                                "Shared hardware encoder QoS FPS {} -> {} on display {}, scheduling in-place recreate",
+                                shared_init_fps,
+                                target_fps,
+                                display_idx
+                            );
+                            shared_recreate_needed = true;
                         }
                         let shared_keyframe_requested =
                             take_any_keyframe_requested(&remaining, vs.source, display_idx);

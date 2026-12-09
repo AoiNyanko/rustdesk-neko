@@ -2604,7 +2604,7 @@ class _DisplayState extends State<_Display> {
     );
   }
 
-  Widget otherRow(String label, String key) {
+  Widget otherRow(String label, String key, {double extraLeftMargin = 0}) {
     final value = getOtherDefaultSettingOption(key) == 'Y';
     final isOptFixed = isOtherDefaultSettingReadOnly(key);
     onChanged(bool b) async {
@@ -2626,13 +2626,22 @@ class _DisplayState extends State<_Display> {
               child: Text(translate(label)),
             )
           ],
-        ).marginOnly(left: _kCheckBoxLeftMargin),
+        ).marginOnly(left: _kCheckBoxLeftMargin + extraLeftMargin),
         onTap: isOptFixed ? null : () => onChanged(!value));
   }
 
   Widget other(BuildContext context) {
-    final children =
-        otherDefaultSettings().map((e) => otherRow(e.$1, e.$2)).toList();
+    final children = <Widget>[];
+    for (final e in otherDefaultSettings()) {
+      children.add(otherRow(e.$1, e.$2));
+      if (e.$2 == kOptionShowQualityMonitor) {
+        children.add(otherRow(
+          'Show more information',
+          kOptionShowQualityMonitorMore,
+          extraLeftMargin: 28,
+        ));
+      }
+    }
     return _Card(title: 'Other Default Options', children: children);
   }
 }

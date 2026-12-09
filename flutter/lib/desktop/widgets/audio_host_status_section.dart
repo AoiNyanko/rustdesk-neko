@@ -267,7 +267,7 @@ class _AudioHostStatusSectionState extends State<AudioHostStatusSection> {
               TextButton.icon(
                 onPressed: (_loading || _installing) ? null : _loadStatus,
                 icon: const Icon(Icons.refresh, size: 15),
-                label: Text(translate('Refresh')),
+                label: Text(translate('Refresh devices')),
               ),
             ],
           ),

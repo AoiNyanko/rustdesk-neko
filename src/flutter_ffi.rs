@@ -1156,10 +1156,19 @@ pub fn main_set_option(key: String, value: String) -> hbb_common::anyhow::Result
         crate::common::test_rendezvous_server();
     } else {
         let is_encoder_affinity = key.eq(keys::OPTION_ENCODER_AFFINITY);
+        #[cfg(windows)]
+        let is_gamepad_type = key.eq(keys::OPTION_GAMEPAD_VIRTUAL_TYPE);
         set_option(key, value.clone());
         if is_encoder_affinity {
             scrap::gpu_affinity::notify_affinity_changed();
             scrap::codec::Encoder::update(scrap::codec::EncodingUpdate::Check);
+        }
+        #[cfg(windows)]
+        if is_gamepad_type
+            && crate::platform::windows::gamepad_vigem::GamepadVirtualPreference::parse(&value)
+                == crate::platform::windows::gamepad_vigem::GamepadVirtualPreference::Disabled
+        {
+            crate::platform::windows::gamepad_vigem::reset_all();
         }
     }
     Ok(())

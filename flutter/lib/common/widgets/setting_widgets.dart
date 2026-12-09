@@ -345,7 +345,8 @@ List<(String, String)> otherDefaultSettings() {
 }
 
 String getOtherDefaultSettingOption(String key) {
-  if (key == kOptionAllowTerminalClipboardWrite) {
+  if (key == kOptionAllowTerminalClipboardWrite ||
+      key == kOptionShowQualityMonitorMore) {
     return bind.mainGetLocalOption(key: key);
   }
   return bind.mainGetUserDefaultOption(key: key);
@@ -358,6 +359,12 @@ Future<void> setOtherDefaultSettingOption(String key, String value) {
       value: value == kTerminalClipboardWriteAllowed
           ? kTerminalClipboardWriteAllowed
           : kTerminalClipboardWriteDenied,
+    );
+  }
+  if (key == kOptionShowQualityMonitorMore) {
+    return bind.mainSetLocalOption(
+      key: key,
+      value: value == 'Y' ? 'Y' : '',
     );
   }
   return bind.mainSetUserDefaultOption(key: key, value: value);

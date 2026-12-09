@@ -336,6 +336,7 @@ pub enum GamepadVirtualPreference {
     Auto,
     Xbox360,
     DualShock4,
+    Disabled,
 }
 
 impl GamepadVirtualPreference {
@@ -343,6 +344,7 @@ impl GamepadVirtualPreference {
         match raw.trim().to_ascii_lowercase().as_str() {
             "x360" | "xbox360" | "xbox" => Self::Xbox360,
             "ds4" | "dualshock4" | "ps4" => Self::DualShock4,
+            "disabled" | "off" | "none" => Self::Disabled,
             _ => Self::Auto,
         }
     }
@@ -376,6 +378,9 @@ pub struct ViGEmInstallResult {
 /// Gamepad input directly follows the host "Enable keyboard/mouse" permission
 /// rather than introducing a redundant toggle.
 pub fn host_enabled() -> bool {
+    if GamepadVirtualPreference::from_config() == GamepadVirtualPreference::Disabled {
+        return false;
+    }
     hbb_common::config::option2bool(
         OPTION_ENABLE_KEYBOARD,
         &Config::get_option(OPTION_ENABLE_KEYBOARD),
@@ -695,7 +700,9 @@ pub fn select_virtual_kind(
     arrival: &GamepadArrival,
 ) -> GamepadKind {
     match pref {
-        GamepadVirtualPreference::Xbox360 => GamepadKind::GAMEPAD_KIND_XBOX360,
+        GamepadVirtualPreference::Xbox360 | GamepadVirtualPreference::Disabled => {
+            GamepadKind::GAMEPAD_KIND_XBOX360
+        }
         GamepadVirtualPreference::DualShock4 => GamepadKind::GAMEPAD_KIND_DS4,
         GamepadVirtualPreference::Auto => {
             let requested = arrival
@@ -926,6 +933,7 @@ fn detach_slot(mgr: &mut ViGEmManager, conn: i32, slot: u32) {
 
 pub fn handle_gamepad_event(evt: &GamepadEvent, conn: i32) {
     if !host_enabled() {
+        reset_conn(conn);
         return;
     }
     let mut mgr = manager().lock().unwrap();
@@ -1569,5 +1577,21 @@ mod tests {
             Some(DriverVersion(1, 17, 333, 0)),
             VIGEM_BUNDLED_VERSION
         ));
+    }
+
+    #[test]
+    fn parses_disabled_gamepad_preference() {
+        assert_eq!(
+            GamepadVirtualPreference::parse("disabled"),
+            GamepadVirtualPreference::Disabled
+        );
+        assert_eq!(
+            GamepadVirtualPreference::parse("off"),
+            GamepadVirtualPreference::Disabled
+        );
+        assert_eq!(
+            GamepadVirtualPreference::parse("auto"),
+            GamepadVirtualPreference::Auto
+        );
     }
 }

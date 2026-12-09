@@ -361,6 +361,7 @@ class _InputDriversSettingSectionState
       ('auto', translate('Auto'), vigemMissing),
       ('xbox360', 'Xbox 360', vigemMissing),
       ('ds4', 'DualShock 4', vigemMissing),
+      ('disabled', translate('Disabled (do not receive remote gamepad)'), null),
     ];
 
     return Padding(
@@ -391,7 +392,7 @@ class _InputDriversSettingSectionState
                         child: CircularProgressIndicator(strokeWidth: 2),
                       )
                     : const Icon(Icons.refresh, size: 16),
-                label: Text(translate('Refresh')),
+                label: Text(translate('Refresh devices')),
                 style: TextButton.styleFrom(
                   visualDensity: VisualDensity.compact,
                 ),

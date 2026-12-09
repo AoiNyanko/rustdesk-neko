@@ -479,6 +479,7 @@ class InputModel {
   final nativeMultiTouchMode = false.obs;
   // Physical gamepad capture & forwarding (Windows XInput -> remote ViGEmBus).
   final gamepadForwarding = false.obs;
+  final gamepadForwardingEnabled = true.obs;
   final Map<int, Map<String, dynamic>> _activeTouchContacts = {};
   int _lastTouchDisplayIdx = 0;
   String? _lastProcessedTouchKey;
@@ -1714,15 +1715,23 @@ class InputModel {
     return true;
   }
 
-  /// Automatically enable Windows XInput gamepad capture whenever the peer
-  /// advertises gamepad support and mouse/keyboard control is active (even
-  /// outside Game Mouse Mode). Stops cleanly when view-only or permission is lost.
+  void setGamepadForwardingPreference(bool enabled) {
+    if (gamepadForwardingEnabled.value == enabled) {
+      return;
+    }
+    gamepadForwardingEnabled.value = enabled;
+    syncAutoGamepadForwarding();
+  }
+
   void syncAutoGamepadForwarding() {
     if (!isWindows || isWeb) {
       return;
     }
-    final shouldRun =
-        isGamepadSupported && keyboardPerm && !isViewOnly && !isViewCamera;
+    final shouldRun = gamepadForwardingEnabled.value &&
+        isGamepadSupported &&
+        keyboardPerm &&
+        !isViewOnly &&
+        !isViewCamera;
     setGamepadForwarding(shouldRun);
   }
 

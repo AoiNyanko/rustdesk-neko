@@ -624,100 +624,86 @@ class QualityMonitor extends StatelessWidget {
   Widget build(BuildContext context) => ChangeNotifierProvider.value(
       value: qualityMonitorModel,
       child: Consumer<QualityMonitorModel>(
-          builder: (context, qualityMonitorModel, child) => qualityMonitorModel
-                  .show
-              ? Container(
-                  constraints: const BoxConstraints(maxWidth: 280),
-                  padding: const EdgeInsets.all(8),
-                  color: MyTheme.canvasColor.withAlpha(199),
-                  child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: [
-                      _row("Route", _route(qualityMonitorModel.data)),
-                      _row(
-                          "FPS",
-                          "${qualityMonitorModel.data.renderedFps ?? qualityMonitorModel.data.fps ?? '-'}"
-                              " / ${qualityMonitorModel.data.targetFps ?? '-'}"),
-                      _row("Frame", qualityMonitorModel.data.frameId ?? '-'),
-                      _row(
-                          "Size",
-                          "${qualityMonitorModel.data.desktopSize ?? '-'} → "
-                              "${qualityMonitorModel.data.encodedSize ?? '-'}"),
-                      _row("Speed", qualityMonitorModel.data.speed ?? '-'),
-                      _row(
-                          "Bitrate",
-                          "${qualityMonitorModel.data.actualBitrate ?? '-'} / "
-                              "${qualityMonitorModel.data.encoderBitrate ?? '-'} kb/s"),
-                      if (qualityMonitorModel.data.referenceBitrate != null)
-                        _row("Reference",
-                            "${qualityMonitorModel.data.referenceBitrate} kb/s"),
-                      if (qualityMonitorModel.data.networkBitrate != null)
-                        _row("Network cap",
-                            "${qualityMonitorModel.data.networkBitrate} kb/s"),
-                      _row(
-                          "Delay",
-                          "${qualityMonitorModel.data.delay == null ? '-' : (qualityMonitorModel.data.fps ?? "").replaceAll(' ', '').replaceAll('0', '').isEmpty ? 0 : qualityMonitorModel.data.delay}ms",
-                          rightColor: Colors.green),
-                      _row("Net",
-                          "${qualityMonitorModel.data.rtt ?? '-'} / ${qualityMonitorModel.data.jitter ?? '-'} ms"),
-                      _row(
-                          "Raw loss",
-                          qualityMonitorModel.data.loss == null
-                              ? '-'
-                              : "${qualityMonitorModel.data.loss}%",
-                          rightColor:
-                              _lossColor(qualityMonitorModel.data.loss)),
-                      _row(
-                          "Repaired loss",
-                          qualityMonitorModel.data.repairedLoss == null
-                              ? '-'
-                              : "${qualityMonitorModel.data.repairedLoss}%",
-                          rightColor: _lossColor(
-                              qualityMonitorModel.data.repairedLoss)),
-                      _row(
-                          "Application drop",
-                          qualityMonitorModel.data.applicationDrop == null
-                              ? '-'
-                              : "${qualityMonitorModel.data.applicationDrop}%",
-                          rightColor: _lossColor(
-                              qualityMonitorModel.data.applicationDrop)),
-                      _row("Queue",
-                          "${qualityMonitorModel.data.queueFrames ?? '-'} frame(s)"),
-                      if (qualityMonitorModel.data.udpRelaySentDatagrams !=
-                          null)
-                        _row(
-                            "UDP relay",
-                            "tx ${qualityMonitorModel.data.udpRelaySentDatagrams} / "
-                                "rx ${qualityMonitorModel.data.udpRelayReceivedDatagrams ?? '-'}"),
-                      if (qualityMonitorModel.data.udpRelaySentBytes != null)
-                        _row(
-                            "UDP bytes",
-                            "${qualityMonitorModel.data.udpRelaySentBytes} / "
-                                "${qualityMonitorModel.data.udpRelayReceivedBytes ?? '-'}"),
-                      if (qualityMonitorModel.data.udpRelayDroppedDatagrams !=
-                          null)
-                        _row("UDP dropped",
-                            qualityMonitorModel.data.udpRelayDroppedDatagrams),
-                      _row(
-                          "Codec", qualityMonitorModel.data.codecFormat ?? '-'),
-                      _row("Chroma", qualityMonitorModel.data.chroma ?? '-'),
-                      if (qualityMonitorModel.data.quality != null)
-                        _row("Legacy quality",
-                            qualityMonitorModel.data.quality!),
-                      if (qualityMonitorModel.data.budgetSource != null ||
-                          qualityMonitorModel.data.rateControl != null)
-                        _row(
-                            "Budget",
-                            "${qualityMonitorModel.data.budgetSource ?? '-'} / "
-                                "${qualityMonitorModel.data.rateControl ?? '-'}"),
-                      _row(
-                          "Generation",
-                          "${qualityMonitorModel.data.generation ?? '-'} / "
-                              "epoch ${qualityMonitorModel.data.transportEpoch ?? '-'}"),
-                    ],
-                  ),
-                )
-              : const SizedBox.shrink()));
+          builder: (context, qualityMonitorModel, child) {
+        if (!qualityMonitorModel.show) {
+          return const SizedBox.shrink();
+        }
+        final data = qualityMonitorModel.data;
+        final showMore =
+            bind.mainGetLocalOption(key: kOptionShowQualityMonitorMore) == 'Y';
+        return Container(
+          constraints: const BoxConstraints(maxWidth: 280),
+          padding: const EdgeInsets.all(8),
+          color: MyTheme.canvasColor.withAlpha(199),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              _row("Route", _route(data)),
+              _row(
+                  "FPS",
+                  "${data.renderedFps ?? data.fps ?? '-'}"
+                      " / ${data.targetFps ?? '-'}"),
+              if (showMore) _row("Frame", data.frameId ?? '-'),
+              _row(
+                  "Size",
+                  "${data.desktopSize ?? '-'} → "
+                      "${data.encodedSize ?? '-'}"),
+              _row("Speed", data.speed ?? '-'),
+              _row(
+                  "Bitrate",
+                  "${data.actualBitrate ?? '-'} / "
+                      "${data.encoderBitrate ?? '-'} kb/s"),
+              if (data.referenceBitrate != null)
+                _row("Reference", "${data.referenceBitrate} kb/s"),
+              if (data.networkBitrate != null)
+                _row("Network cap", "${data.networkBitrate} kb/s"),
+              _row(
+                  "Delay",
+                  "${data.delay == null ? '-' : (data.fps ?? "").replaceAll(' ', '').replaceAll('0', '').isEmpty ? 0 : data.delay}ms",
+                  rightColor: Colors.green),
+              if (showMore)
+                _row("Net", "${data.rtt ?? '-'} / ${data.jitter ?? '-'} ms"),
+              if (showMore && data.loss != null)
+                _row("Raw loss", "${data.loss}%",
+                    rightColor: _lossColor(data.loss)),
+              if (showMore && data.repairedLoss != null)
+                _row("Repaired loss", "${data.repairedLoss}%",
+                    rightColor: _lossColor(data.repairedLoss)),
+              if (showMore && data.applicationDrop != null)
+                _row("Application drop", "${data.applicationDrop}%",
+                    rightColor: _lossColor(data.applicationDrop)),
+              if (showMore)
+                _row("Queue", "${data.queueFrames ?? '-'} frame(s)"),
+              if (showMore && data.udpRelaySentDatagrams != null)
+                _row(
+                    "UDP relay",
+                    "tx ${data.udpRelaySentDatagrams} / "
+                        "rx ${data.udpRelayReceivedDatagrams ?? '-'}"),
+              if (showMore && data.udpRelaySentBytes != null)
+                _row(
+                    "UDP bytes",
+                    "${data.udpRelaySentBytes} / "
+                        "${data.udpRelayReceivedBytes ?? '-'}"),
+              if (showMore && data.udpRelayDroppedDatagrams != null)
+                _row("UDP dropped", data.udpRelayDroppedDatagrams),
+              _row("Codec", data.codecFormat ?? '-'),
+              _row("Chroma", data.chroma ?? '-'),
+              // Legacy quality ratio (retained for pre-explicit-bitrate peers).
+              if (data.quality != null) _row("Quality", data.quality!),
+              if (data.budgetSource != null || data.rateControl != null)
+                _row(
+                    "Budget",
+                    "${data.budgetSource ?? '-'} / "
+                        "${data.rateControl ?? '-'}"),
+              if (showMore)
+                _row(
+                    "Generation",
+                    "${data.generation ?? '-'} / "
+                        "epoch ${data.transportEpoch ?? '-'}"),
+            ],
+          ),
+        );
+      }));
 }
 
 class BlockableOverlayState extends OverlayKeyState {
