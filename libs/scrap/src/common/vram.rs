@@ -46,6 +46,7 @@ pub struct VRamEncoderConfig {
     pub feature: FeatureContext,
     pub keyframe_interval: Option<usize>,
     pub fps: u32,
+    pub initial_bitrate_kbps: Option<u32>,
 }
 
 pub struct VRamEncoder {
@@ -62,12 +63,17 @@ impl EncoderApi for VRamEncoder {
     {
         match cfg {
             EncoderCfg::VRAM(config) => {
-                let bitrate = Self::bitrate(
-                    config.feature.data_format,
-                    config.width,
-                    config.height,
-                    config.quality,
-                );
+                let bitrate = config
+                    .initial_bitrate_kbps
+                    .filter(|&kbps| kbps > 0)
+                    .unwrap_or_else(|| {
+                        Self::bitrate(
+                            config.feature.data_format,
+                            config.width,
+                            config.height,
+                            config.quality,
+                        )
+                    });
                 let gop = config.keyframe_interval.unwrap_or(MAX_GOP as _) as i32;
                 let framerate = if config.fps > 0 {
                     config.fps.clamp(1, 240) as i32
@@ -221,6 +227,14 @@ impl EncoderApi for VRamEncoder {
 
     fn is_hardware(&self) -> bool {
         true
+    }
+
+    fn is_amf(&self) -> bool {
+        self.ctx.f.vendor == Driver::AMF
+    }
+
+    fn is_nvenc(&self) -> bool {
+        self.ctx.f.vendor == Driver::NV
     }
 
     fn disable(&self) {

@@ -1,7 +1,7 @@
 use hbb_common::anyhow::{anyhow, Result};
 
 pub const MIN_BITRATE_KBPS: u32 = 200;
-pub const MAX_BITRATE_KBPS: u32 = 100_000;
+pub const MAX_BITRATE_KBPS: u32 = 150_000;
 pub const MIN_FPS: u32 = 5;
 pub const MAX_FPS: u32 = 240;
 
@@ -93,6 +93,8 @@ mod tests {
         assert!(CustomVideoPolicy::parse("3000", "5000", "60", "30").is_err());
         assert!(CustomVideoPolicy::parse("3000", "5000", "15", "60").is_err());
         assert!(CustomVideoPolicy::parse("3000", "3000", "5", "240").is_ok());
+        assert!(CustomVideoPolicy::parse("150000", "85000", "5", "60").is_ok());
+        assert!(CustomVideoPolicy::parse("150001", "85000", "5", "60").is_err());
         assert!(CustomVideoPolicy::bounded(3000, 5000, 5, MAX_FPS + 1).is_err());
     }
 }

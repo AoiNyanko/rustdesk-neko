@@ -46,6 +46,7 @@ pub struct AomEncoderConfig {
     pub height: u32,
     pub quality: f32,
     pub keyframe_interval: Option<usize>,
+    pub initial_bitrate_kbps: Option<u32>,
 }
 
 pub struct AomEncoder {
@@ -114,10 +115,16 @@ mod webrtc {
         } else {
             c.kf_mode = aom_kf_mode::AOM_KF_DISABLED;
         }
-        let (q_min, q_max) = AomEncoder::calc_q_values(cfg.quality);
-        c.rc_min_quantizer = q_min;
-        c.rc_max_quantizer = q_max;
-        c.rc_target_bitrate = AomEncoder::bitrate(cfg.width as _, cfg.height as _, cfg.quality);
+        if let Some(kbps) = cfg.initial_bitrate_kbps.filter(|&kbps| kbps > 0) {
+            c.rc_min_quantizer = 4;
+            c.rc_max_quantizer = 52;
+            c.rc_target_bitrate = kbps;
+        } else {
+            let (q_min, q_max) = AomEncoder::calc_q_values(cfg.quality);
+            c.rc_min_quantizer = q_min;
+            c.rc_max_quantizer = q_max;
+            c.rc_target_bitrate = AomEncoder::bitrate(cfg.width as _, cfg.height as _, cfg.quality);
+        }
         c.rc_undershoot_pct = 50;
         c.rc_overshoot_pct = 50;
         c.rc_buf_initial_sz = 600;

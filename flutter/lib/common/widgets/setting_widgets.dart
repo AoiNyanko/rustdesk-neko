@@ -8,10 +8,12 @@ import 'package:flutter_hbb/consts.dart';
 import 'package:flutter_hbb/models/platform_model.dart';
 import 'package:get/get.dart';
 
-const int kNormalMaxBitrateKbps = 20000;
 const int kNormalMinBitrateSliderKbps = 500;
-const int kNormalBitrateStepKbps = 500;
-const int kMoreBitrateStepKbps = 2000;
+const int kBitrateMidKbps = 25000;
+const int kNormalMaxBitrateKbps = 85000;
+const int kBitrateLowerStepKbps = 500;
+const int kBitrateUpperStepKbps = 1000;
+const int kMoreBitrateUpperStepKbps = 2000;
 const int kNormalMaxFps = 120;
 const int kNormalFpsStep = 1;
 const int kMoreFpsStep = 5;
@@ -20,6 +22,37 @@ int snapToStep(double value, int min, int max, int step) {
   final safeStep = step <= 0 ? 1 : step;
   final snapped = ((value / safeStep).round()) * safeStep;
   return snapped.clamp(min, max);
+}
+
+/// Maps target bitrate kb/s to a piecewise [0.0, 1.0] slider position:
+/// - [0.0, 0.5] -> 500..25,000 kb/s (step 500; covers 720p..1080p@120 / 2.5K@45)
+/// - [0.5, 1.0] -> 25,000..85,000 kb/s (step 1000; covers 4K@60 H.264 / 4:4:4 AV1)
+///                 or 25,000..150,000 kb/s (step 2000) when More is checked.
+double bitrateToSliderPos(int kbps, {required bool more}) {
+  final upperMax = more ? kMaxCustomBitrateKbps : kNormalMaxBitrateKbps;
+  final clamped = kbps.clamp(kNormalMinBitrateSliderKbps, upperMax);
+  if (clamped <= kBitrateMidKbps) {
+    return 0.5 *
+        (clamped - kNormalMinBitrateSliderKbps) /
+        (kBitrateMidKbps - kNormalMinBitrateSliderKbps);
+  }
+  return 0.5 +
+      0.5 * (clamped - kBitrateMidKbps) / (upperMax - kBitrateMidKbps);
+}
+
+int sliderPosToBitrate(double pos, {required bool more}) {
+  final p = pos.clamp(0.0, 1.0);
+  if (p <= 0.5) {
+    final raw = kNormalMinBitrateSliderKbps +
+        (p / 0.5) * (kBitrateMidKbps - kNormalMinBitrateSliderKbps);
+    return snapToStep(
+        raw, kNormalMinBitrateSliderKbps, kBitrateMidKbps, kBitrateLowerStepKbps);
+  }
+  final upperMax = more ? kMaxCustomBitrateKbps : kNormalMaxBitrateKbps;
+  final step = more ? kMoreBitrateUpperStepKbps : kBitrateUpperStepKbps;
+  final raw =
+      kBitrateMidKbps + ((p - 0.5) / 0.5) * (upperMax - kBitrateMidKbps);
+  return snapToStep(raw, kBitrateMidKbps, upperMax, step);
 }
 
 double fpsSliderStep(double fps) =>
@@ -586,7 +619,7 @@ class _CustomVideoPolicyEditorState extends State<CustomVideoPolicyEditor> {
   late int _maxFps;
   late bool _moreBitrate;
   late bool _moreFps;
-  bool _manualReference = false;
+  late bool _followTargetBitrate;
 
   late final TextEditingController _targetCtrl;
   late final TextEditingController _refCtrl;
@@ -611,7 +644,7 @@ class _CustomVideoPolicyEditorState extends State<CustomVideoPolicyEditor> {
     _moreFps = _maxFps > kNormalMaxFps;
 
     final autoRef = _defaultReferenceFor(_target);
-    _manualReference = (_reference - autoRef).abs() > 200;
+    _followTargetBitrate = (_reference - autoRef).abs() <= 200;
 
     _targetCtrl = TextEditingController(text: _target.toString());
     _refCtrl = TextEditingController(text: _reference.toString());
@@ -683,9 +716,9 @@ class _CustomVideoPolicyEditorState extends State<CustomVideoPolicyEditor> {
       if (_target > kNormalMaxBitrateKbps) {
         _moreBitrate = true;
       }
-      _reference = _manualReference
-          ? _reference.clamp(kMinCustomBitrateKbps, _target)
-          : _defaultReferenceFor(_target);
+      _reference = _followTargetBitrate
+          ? _defaultReferenceFor(_target)
+          : _reference.clamp(kMinCustomBitrateKbps, _target);
       if (!fromText) _targetCtrl.text = _target.toString();
       if (!_refFocus.hasFocus) _refCtrl.text = _reference.toString();
     });
@@ -699,7 +732,7 @@ class _CustomVideoPolicyEditorState extends State<CustomVideoPolicyEditor> {
   void _setReference(int next, {bool commit = false, bool fromText = false}) {
     final clamped = next.clamp(kMinCustomBitrateKbps, _target);
     setState(() {
-      _manualReference = true;
+      _followTargetBitrate = false;
       _reference = clamped;
       if (!fromText) _refCtrl.text = _reference.toString();
     });
@@ -707,6 +740,19 @@ class _CustomVideoPolicyEditorState extends State<CustomVideoPolicyEditor> {
       _commit();
     } else {
       _emitDraft();
+    }
+  }
+
+  void _setFollowTargetBitrate(bool follow) {
+    setState(() {
+      _followTargetBitrate = follow;
+      if (follow) {
+        _reference = _defaultReferenceFor(_target);
+        _refCtrl.text = _reference.toString();
+      }
+    });
+    if (follow) {
+      _commit();
     }
   }
 
@@ -786,6 +832,7 @@ class _CustomVideoPolicyEditorState extends State<CustomVideoPolicyEditor> {
   Widget _buildSliderControl({
     required String label,
     String? badge,
+    Widget? headerTrailing,
     required double sliderValue,
     required double sliderMin,
     required double sliderMax,
@@ -819,6 +866,10 @@ class _CustomVideoPolicyEditorState extends State<CustomVideoPolicyEditor> {
                     color: Theme.of(context).hintColor,
                   ),
                 ),
+              ],
+              if (headerTrailing != null) ...[
+                const Spacer(),
+                headerTrailing,
               ],
             ],
           ),
@@ -896,11 +947,6 @@ class _CustomVideoPolicyEditorState extends State<CustomVideoPolicyEditor> {
 
   @override
   Widget build(BuildContext context) {
-    final bitrateSliderMax =
-        (_moreBitrate ? kMaxCustomBitrateKbps : kNormalMaxBitrateKbps)
-            .toDouble();
-    final bitrateStep =
-        _moreBitrate ? kMoreBitrateStepKbps : kNormalBitrateStepKbps;
     final fpsSliderMax =
         (_moreFps ? kMaxCustomFps : kNormalMaxFps).toDouble();
     final fpsStep = _moreFps ? kMoreFpsStep : kNormalFpsStep;
@@ -911,31 +957,21 @@ class _CustomVideoPolicyEditorState extends State<CustomVideoPolicyEditor> {
       children: [
         _buildSliderControl(
           label: 'Target bitrate (kb/s)',
-          badge: _formatKbps(_target),
-          sliderValue: _target.toDouble(),
-          sliderMin: kNormalMinBitrateSliderKbps.toDouble(),
-          sliderMax: bitrateSliderMax,
-          onSlide: (v) => _setTarget(
-            snapToStep(
-              v,
-              kNormalMinBitrateSliderKbps,
-              bitrateSliderMax.round(),
-              bitrateStep,
-            ),
-          ),
-          onSlideEnd: (v) => _setTarget(
-            snapToStep(
-              v,
-              kNormalMinBitrateSliderKbps,
-              bitrateSliderMax.round(),
-              bitrateStep,
-            ),
+          badge:
+              '${_formatKbps(_target)} · ${_moreBitrate ? '0.5–25 / 25–150M' : '0.5–25 / 25–85M'}',
+          sliderValue: bitrateToSliderPos(_target, more: _moreBitrate),
+          sliderMin: 0.0,
+          sliderMax: 1.0,
+          onSlide: (pos) =>
+              _setTarget(sliderPosToBitrate(pos, more: _moreBitrate)),
+          onSlideEnd: (pos) => _setTarget(
+            sliderPosToBitrate(pos, more: _moreBitrate),
             commit: true,
           ),
           controller: _targetCtrl,
           focusNode: _targetFocus,
           suffix: 'kb/s',
-          inputWidth: 112,
+          inputWidth: 118,
           onTextLive: (v) {
             if (v >= kMinCustomBitrateKbps && v <= kMaxCustomBitrateKbps) {
               _setTarget(v, fromText: true);
@@ -1003,6 +1039,27 @@ class _CustomVideoPolicyEditorState extends State<CustomVideoPolicyEditor> {
               _buildSliderControl(
                 label: 'Reference bitrate (kb/s)',
                 badge: _formatKbps(_reference),
+                headerTrailing: InkWell(
+                  onTap: () => _setFollowTargetBitrate(!_followTargetBitrate),
+                  borderRadius: BorderRadius.circular(4),
+                  child: Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      Checkbox(
+                        value: _followTargetBitrate,
+                        visualDensity: VisualDensity.compact,
+                        materialTapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                        onChanged: (v) {
+                          if (v != null) _setFollowTargetBitrate(v);
+                        },
+                      ),
+                      Text(
+                        translate('Follow target bitrate'),
+                        style: const TextStyle(fontSize: 12),
+                      ),
+                    ],
+                  ),
+                ),
                 sliderValue: _reference.toDouble(),
                 sliderMin: kMinCustomBitrateKbps.toDouble(),
                 sliderMax: _target.toDouble(),
@@ -1016,7 +1073,7 @@ class _CustomVideoPolicyEditorState extends State<CustomVideoPolicyEditor> {
                 controller: _refCtrl,
                 focusNode: _refFocus,
                 suffix: 'kb/s',
-                inputWidth: 112,
+                inputWidth: 118,
                 onTextLive: (v) {
                   if (v >= kMinCustomBitrateKbps && v <= _target) {
                     _setReference(v, fromText: true);

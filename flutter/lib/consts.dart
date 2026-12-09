@@ -319,7 +319,7 @@ const double kDefaultFps = 30;
 const double kMaxFps = 240;
 
 const int kMinCustomBitrateKbps = 200;
-const int kMaxCustomBitrateKbps = 100000;
+const int kMaxCustomBitrateKbps = 150000;
 const int kDefaultCustomBitrateKbps = 6000;
 const int kDefaultReferenceBitrateKbps = 3600;
 const int kMinCustomFps = 5;

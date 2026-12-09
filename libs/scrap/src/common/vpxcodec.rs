@@ -95,11 +95,17 @@ impl EncoderApi for VpxEncoder {
                     c.kf_mode = vpx_kf_mode::VPX_KF_DISABLED; // reduce bandwidth a lot
                 }
 
-                let (q_min, q_max) = Self::calc_q_values(config.quality);
-                c.rc_min_quantizer = q_min;
-                c.rc_max_quantizer = q_max;
-                c.rc_target_bitrate =
-                    Self::bitrate(config.width as _, config.height as _, config.quality);
+                if let Some(kbps) = config.initial_bitrate_kbps.filter(|&kbps| kbps > 0) {
+                    c.rc_min_quantizer = 4;
+                    c.rc_max_quantizer = 52;
+                    c.rc_target_bitrate = kbps;
+                } else {
+                    let (q_min, q_max) = Self::calc_q_values(config.quality);
+                    c.rc_min_quantizer = q_min;
+                    c.rc_max_quantizer = q_max;
+                    c.rc_target_bitrate =
+                        Self::bitrate(config.width as _, config.height as _, config.quality);
+                }
                 // https://chromium.googlesource.com/webm/libvpx/+/refs/heads/main/vp9/common/vp9_enums.h#29
                 // https://chromium.googlesource.com/webm/libvpx/+/refs/heads/main/vp8/vp8_cx_iface.c#282
                 c.g_profile = if i444 && config.codec == VpxVideoCodecId::VP9 {
@@ -430,6 +436,8 @@ pub struct VpxEncoderConfig {
     pub codec: VpxVideoCodecId,
     /// keyframe interval
     pub keyframe_interval: Option<usize>,
+    /// Explicit initial bitrate in kb/s when custom video policy is active.
+    pub initial_bitrate_kbps: Option<u32>,
 }
 
 #[derive(Clone, Copy, Debug)]

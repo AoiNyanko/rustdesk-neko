@@ -385,6 +385,7 @@ mod tests {
             quality: BR_BALANCED,
             codec: VpxVideoCodecId::VP9,
             keyframe_interval: None,
+            initial_bitrate_kbps: None,
         });
         StaticRefresh::new(
             source,
@@ -816,6 +817,7 @@ mod tests {
                 quality: BR_BALANCED,
                 fps: 30,
                 keyframe_interval: None,
+                initial_bitrate_kbps: None,
             });
             let codec_format = if name.starts_with("hevc_") {
                 CodecFormat::H265
@@ -857,6 +859,7 @@ mod tests {
                 quality: BR_BALANCED,
                 fps: 30,
                 keyframe_interval: None,
+                initial_bitrate_kbps: None,
                 feature: serde_json::from_value(serde_json::json!({
                     "driver": "FFMPEG",
                     "vendor": vendor,

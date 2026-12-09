@@ -83,6 +83,10 @@ bool set_lantency_free(void *priv_data, const std::string &name) {
     av_opt_set(priv_data, "multipass", "qres", 0);
     av_opt_set_int(priv_data, "zerolatency", 1, 0);
     av_opt_set_int(priv_data, "forced-idr", 1, 0);
+    // Spatial & temporal AQ preserve crisp text/UI edges and rich detail during motion.
+    av_opt_set_int(priv_data, "spatial-aq", 1, 0);
+    av_opt_set_int(priv_data, "aq-strength", 8, 0);
+    av_opt_set_int(priv_data, "temporal-aq", 1, 0);
   }
   if (name.find("amf") != std::string::npos) {
     if ((ret = av_opt_set(priv_data, "query_timeout", "1000", 0)) < 0) {
@@ -95,6 +99,7 @@ bool set_lantency_free(void *priv_data, const std::string &name) {
     av_opt_set(priv_data, "quality", "balanced", 0);
     av_opt_set(priv_data, "usage", "lowlatency", 0);
     av_opt_set(priv_data, "header_insertion_mode", "idr", 0);
+    av_opt_set_int(priv_data, "vbaq", 1, 0);
   }
   if (name.find("qsv") != std::string::npos) {
     if ((ret = av_opt_set(priv_data, "async_depth", "1", 0)) < 0) {
@@ -230,7 +235,7 @@ bool set_rate_control(AVCodecContext *c, const std::string &name, int rc,
   }
   std::vector<CodecOptions> codecs = {
       {"nvenc", "rc", {{RC_CBR, "cbr"}, {RC_VBR, "vbr"}}},
-      {"amf", "rc", {{RC_CBR, "cbr"}, {RC_VBR, "vbr_latency"}}},
+      {"amf", "rc", {{RC_CBR, "cbr"}, {RC_VBR, "vbr_peak"}}},
       {"mediacodec",
        "bitrate_mode",
        {{RC_CBR, "cbr"}, {RC_VBR, "vbr"}, {RC_CQ, "cq"}}},

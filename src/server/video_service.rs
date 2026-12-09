@@ -545,6 +545,10 @@ struct ProfiledEncoder {
     height: usize,
     quality: f32,
     fps: u32,
+    init_fps: u32,
+    init_bitrate: u32,
+    last_recreate: Instant,
+    recreate_pending: bool,
     next_frame_at: Option<Instant>,
     sampler: StreamRateSampler,
     produced_frame: bool,
@@ -567,6 +571,7 @@ impl ProfiledEncoder {
         fps: u32,
         force_ram: bool,
     ) -> Self {
+        let init_bitrate = encoder.bitrate();
         Self {
             encoder,
             codec_format,
@@ -576,6 +581,10 @@ impl ProfiledEncoder {
             height,
             quality,
             fps,
+            init_fps: fps,
+            init_bitrate,
+            last_recreate: Instant::now(),
+            recreate_pending: false,
             next_frame_at: None,
             sampler: StreamRateSampler::new(),
             produced_frame: false,
@@ -585,6 +594,43 @@ impl ProfiledEncoder {
             #[cfg(windows)]
             scaler: None,
         }
+    }
+}
+
+const ENCODER_RECONFIG_RECREATE_COOLDOWN: Duration = Duration::from_millis(800);
+
+fn shared_explicit_initial_params(subs: &HashSet<i32>) -> Option<(u32, u32)> {
+    if subs.is_empty() {
+        return None;
+    }
+    let budgets = SESSION_BUDGETS.lock().unwrap();
+    let mut min_kbps: Option<u32> = None;
+    let mut min_fps: Option<u32> = None;
+    for conn_id in subs {
+        let budget = budgets.get(conn_id)?;
+        let kbps = budget.encoder_target_kbps();
+        let fps = budget.effective_fps();
+        min_kbps = Some(min_kbps.map_or(kbps, |cur| cur.min(kbps)));
+        min_fps = Some(min_fps.map_or(fps, |cur| cur.min(fps)));
+    }
+    Some((min_kbps?, min_fps?))
+}
+
+fn needs_amf_bitrate_recreate(is_amf: bool, init_bitrate: u32, next_bitrate: u32) -> bool {
+    is_amf && next_bitrate > 0 && next_bitrate != init_bitrate
+}
+
+fn needs_fps_recreate(is_amf: bool, is_nvenc: bool, init_fps: u32, next_fps: u32) -> bool {
+    let diff = next_fps.abs_diff(init_fps);
+    if diff <= 5 {
+        return false;
+    }
+    if is_amf {
+        true
+    } else if is_nvenc {
+        diff.saturating_mul(4) >= init_fps.max(1)
+    } else {
+        false
     }
 }
 
@@ -1006,11 +1052,21 @@ fn run(vs: VideoService) -> ResultType<()> {
     let encoder_template = EncoderTemplate::from_capturer(&c);
     let affinity_gen = scrap::gpu_affinity::affinity_generation();
     let prefer_i444 = Encoder::prefer_i444();
+    let initial_subs = sp.subscriber_ids();
+    let initial_explicit_bitrate =
+        if let Some((init_kbps, init_fps)) = shared_explicit_initial_params(&initial_subs) {
+            target_fps = init_fps;
+            spf = Duration::from_secs_f32(1.0 / init_fps.max(1) as f32);
+            Some(init_kbps)
+        } else {
+            None
+        };
     let (mut encoder, mut encoder_cfg, mut codec_format, mut use_i444, mut recorder) = match setup_encoder(
         &c,
         sp.name(),
         quality,
         target_fps,
+        initial_explicit_bitrate,
         client_record,
         record_incoming,
         last_portable_service_running,
@@ -1028,12 +1084,14 @@ fn run(vs: VideoService) -> ResultType<()> {
                 quality,
                 codec: VpxVideoCodecId::VP9,
                 keyframe_interval: None,
+                initial_bitrate_kbps: initial_explicit_bitrate,
             }));
             setup_encoder(
                 &c,
                 sp.name(),
                 quality,
                 target_fps,
+                initial_explicit_bitrate,
                 client_record,
                 record_incoming,
                 last_portable_service_running,
@@ -1044,6 +1102,19 @@ fn run(vs: VideoService) -> ResultType<()> {
             )?
         }
     };
+    let mut shared_init_fps = target_fps;
+    let mut shared_init_bitrate = encoder.bitrate();
+    let mut shared_recreate_needed = false;
+    let mut shared_last_recreate = Instant::now();
+    if initial_explicit_bitrate.is_some() {
+        let applied = encoder.bitrate();
+        let mut budgets = SESSION_BUDGETS.lock().unwrap();
+        for conn_id in &initial_subs {
+            if let Some(budget) = budgets.get_mut(conn_id) {
+                budget.commit_applied_bitrate(applied);
+            }
+        }
+    }
     #[cfg(feature = "vram")]
     c.set_output_texture(encoder.input_texture());
     #[cfg(target_os = "android")]
@@ -1199,12 +1270,24 @@ fn run(vs: VideoService) -> ResultType<()> {
             Ok(())
         })?;
 
-        if need_in_place_refresh {
+        let do_shared_recreate = shared_recreate_needed
+            && shared_last_recreate.elapsed() >= ENCODER_RECONFIG_RECREATE_COOLDOWN;
+        if need_in_place_refresh || do_shared_recreate {
+            let subs = sp.subscriber_ids();
+            let refresh_explicit_bitrate =
+                if let Some((init_kbps, init_fps)) = shared_explicit_initial_params(&subs) {
+                    target_fps = init_fps;
+                    spf = Duration::from_secs_f32(1.0 / init_fps.max(1) as f32);
+                    Some(init_kbps)
+                } else {
+                    None
+                };
             match setup_encoder(
                 &c,
                 sp.name(),
                 quality,
                 target_fps,
+                refresh_explicit_bitrate,
                 client_record,
                 record_incoming,
                 last_portable_service_running,
@@ -1221,12 +1304,27 @@ fn run(vs: VideoService) -> ResultType<()> {
                     recorder = new_rec;
                     #[cfg(feature = "vram")]
                     c.set_output_texture(encoder.input_texture());
-                    VIDEO_QOS.lock().unwrap().store_bitrate(encoder.bitrate());
+                    let applied = encoder.bitrate();
+                    VIDEO_QOS.lock().unwrap().store_bitrate(applied);
                     VIDEO_QOS
                         .lock()
                         .unwrap()
                         .set_support_changing_quality(&sp.name(), encoder.support_changing_quality());
-                    profiled_encoders.clear();
+                    shared_init_fps = target_fps;
+                    shared_init_bitrate = applied;
+                    shared_recreate_needed = false;
+                    shared_last_recreate = Instant::now();
+                    if refresh_explicit_bitrate.is_some() {
+                        let mut budgets = SESSION_BUDGETS.lock().unwrap();
+                        for conn_id in &subs {
+                            if let Some(budget) = budgets.get_mut(conn_id) {
+                                budget.commit_applied_bitrate(applied);
+                            }
+                        }
+                    }
+                    if need_in_place_refresh {
+                        profiled_encoders.clear();
+                    }
                     static_refresh = static_refresh::StaticRefresh::new(
                         vs.source,
                         codec_format,
@@ -1386,15 +1484,25 @@ fn run(vs: VideoService) -> ResultType<()> {
                                 || profiled.generation != profile.generation
                                 || profiled.width != target_width
                                 || profiled.height != target_height
+                                || (profiled.recreate_pending
+                                    && profiled.last_recreate.elapsed()
+                                        >= ENCODER_RECONFIG_RECREATE_COOLDOWN)
                                 || (profiled.quality.to_bits() != profile.quality.to_bits()
                                     && !profiled.encoder.support_changing_quality())
                         });
                         if recreate {
+                            let profile_init_kbps = SESSION_BUDGETS
+                                .lock()
+                                .unwrap()
+                                .get(&key.conn_id)
+                                .map(|b| b.encoder_target_kbps())
+                                .or(profile.abr_bitrate_kbps);
                             let candidates = get_profiled_encoder_candidates(
                                 encoder_template,
                                 sp.name(),
                                 profile.quality,
                                 profile.fps,
+                                profile_init_kbps,
                                 client_record,
                                 last_portable_service_running,
                                 vs.source,
@@ -1431,6 +1539,12 @@ fn run(vs: VideoService) -> ResultType<()> {
                             }
                             match created {
                                 Some((encoder, profiled_codec, profiled_i444, used_ram)) => {
+                                    let applied = encoder.bitrate();
+                                    if let Some(budget) =
+                                        SESSION_BUDGETS.lock().unwrap().get_mut(&key.conn_id)
+                                    {
+                                        budget.commit_applied_bitrate(applied);
+                                    }
                                     profiled_encoders.insert(
                                         *key,
                                         ProfiledEncoder::new(
@@ -1469,7 +1583,20 @@ fn run(vs: VideoService) -> ResultType<()> {
                         };
                         if is_custom_budget {
                             if let Some(kbps) = pending_custom_kbps {
-                                if let Ok(applied) = profiled.encoder.set_bitrate_kbps(kbps) {
+                                if needs_amf_bitrate_recreate(
+                                    profiled.encoder.is_amf(),
+                                    profiled.init_bitrate,
+                                    kbps,
+                                ) {
+                                    log::info!(
+                                        "AMF profiled encoder bitrate {} -> {} kb/s for conn {} display {}, scheduling in-place recreate",
+                                        profiled.init_bitrate,
+                                        kbps,
+                                        key.conn_id,
+                                        key.display
+                                    );
+                                    profiled.recreate_pending = true;
+                                } else if let Ok(applied) = profiled.encoder.set_bitrate_kbps(kbps) {
                                     if let Some(budget) =
                                         SESSION_BUDGETS.lock().unwrap().get_mut(&key.conn_id)
                                     {
@@ -1513,6 +1640,21 @@ fn run(vs: VideoService) -> ResultType<()> {
                         if profiled.fps != profile.fps {
                             profiled.encoder.set_fps(profile.fps);
                             profiled.fps = profile.fps;
+                            if needs_fps_recreate(
+                                profiled.encoder.is_amf(),
+                                profiled.encoder.is_nvenc(),
+                                profiled.init_fps,
+                                profile.fps,
+                            ) {
+                                log::info!(
+                                    "Profiled hardware encoder FPS {} -> {} for conn {} display {}, scheduling in-place recreate",
+                                    profiled.init_fps,
+                                    profile.fps,
+                                    key.conn_id,
+                                    key.display
+                                );
+                                profiled.recreate_pending = true;
+                            }
                         }
                         let profiled_keyframe_requested =
                             take_keyframe_requested(key.conn_id, vs.source, display_idx);
@@ -1856,7 +1998,19 @@ fn run(vs: VideoService) -> ResultType<()> {
                     if !remaining.is_empty() || profiled_handled_ids.is_empty() {
                         if let Some((pending_kbps, eff_fps, _, _)) = shared_explicit_info {
                             if let Some(kbps) = pending_kbps {
-                                if let Ok(applied) = encoder.set_bitrate_kbps(kbps) {
+                                if needs_amf_bitrate_recreate(
+                                    encoder.is_amf(),
+                                    shared_init_bitrate,
+                                    kbps,
+                                ) {
+                                    log::info!(
+                                        "AMF shared encoder bitrate {} -> {} kb/s on display {}, scheduling in-place recreate",
+                                        shared_init_bitrate,
+                                        kbps,
+                                        display_idx
+                                    );
+                                    shared_recreate_needed = true;
+                                } else if let Ok(applied) = encoder.set_bitrate_kbps(kbps) {
                                     VIDEO_QOS.lock().unwrap().store_bitrate(applied);
                                     let mut budgets = SESSION_BUDGETS.lock().unwrap();
                                     for conn_id in &remaining {
@@ -1872,6 +2026,20 @@ fn run(vs: VideoService) -> ResultType<()> {
                                 if target_fps != fps {
                                     target_fps = fps;
                                     encoder.set_fps(fps);
+                                }
+                                if needs_fps_recreate(
+                                    encoder.is_amf(),
+                                    encoder.is_nvenc(),
+                                    shared_init_fps,
+                                    fps,
+                                ) {
+                                    log::info!(
+                                        "Shared hardware encoder FPS {} -> {} on display {}, scheduling in-place recreate",
+                                        shared_init_fps,
+                                        fps,
+                                        display_idx
+                                    );
+                                    shared_recreate_needed = true;
                                 }
                                 spf = explicit_spf;
                                 #[cfg(windows)]
@@ -2339,6 +2507,7 @@ fn setup_encoder(
     name: String,
     quality: f32,
     target_fps: u32,
+    initial_bitrate_kbps: Option<u32>,
     client_record: bool,
     record_incoming: bool,
     last_portable_service_running: bool,
@@ -2358,6 +2527,7 @@ fn setup_encoder(
         name.to_string(),
         quality,
         target_fps,
+        initial_bitrate_kbps,
         client_record || record_incoming,
         last_portable_service_running,
         source,
@@ -2417,6 +2587,7 @@ fn get_profiled_encoder_candidates(
     name: String,
     quality: f32,
     target_fps: u32,
+    initial_bitrate_kbps: Option<u32>,
     record: bool,
     portable_service: bool,
     source: VideoSource,
@@ -2429,6 +2600,7 @@ fn get_profiled_encoder_candidates(
         name,
         quality,
         target_fps,
+        initial_bitrate_kbps,
         record,
         portable_service,
         source,
@@ -2446,6 +2618,7 @@ fn build_encoder_candidates(
     _name: String,
     quality: f32,
     target_fps: u32,
+    initial_bitrate_kbps: Option<u32>,
     record: bool,
     _portable_service: bool,
     _source: VideoSource,
@@ -2583,6 +2756,7 @@ fn build_encoder_candidates(
                             fps: target_fps,
                             feature,
                             keyframe_interval,
+                            initial_bitrate_kbps,
                         }));
                     }
                 }
@@ -2603,6 +2777,7 @@ fn build_encoder_candidates(
                         quality,
                         fps: target_fps,
                         keyframe_interval,
+                        initial_bitrate_kbps,
                     }));
                 }
             }
@@ -2614,6 +2789,7 @@ fn build_encoder_candidates(
                     height: template.height as _,
                     quality,
                     keyframe_interval,
+                    initial_bitrate_kbps,
                 })),
                 CodecFormat::VP8 => configs.push(EncoderCfg::VPX(VpxEncoderConfig {
                     width: template.width as _,
@@ -2621,6 +2797,7 @@ fn build_encoder_candidates(
                     quality,
                     codec: VpxVideoCodecId::VP8,
                     keyframe_interval,
+                    initial_bitrate_kbps,
                 })),
                 _ => configs.push(EncoderCfg::VPX(VpxEncoderConfig {
                     width: template.width as _,
@@ -2628,6 +2805,7 @@ fn build_encoder_candidates(
                     quality,
                     codec: VpxVideoCodecId::VP9,
                     keyframe_interval,
+                    initial_bitrate_kbps,
                 })),
             },
         }
@@ -2640,6 +2818,7 @@ fn build_encoder_candidates(
             quality,
             codec: VpxVideoCodecId::VP9,
             keyframe_interval,
+            initial_bitrate_kbps,
         }));
     }
     configs
@@ -3639,7 +3818,23 @@ fn handle_screenshot(screenshot: Screenshot, msg: String, w: usize, h: usize, da
 
 #[cfg(test)]
 mod tests {
-    use super::{refresh_allowed, scaled_buffer_len};
+    use super::{
+        needs_amf_bitrate_recreate, needs_fps_recreate, refresh_allowed, scaled_buffer_len,
+    };
+
+    #[test]
+    fn hardware_reconfig_recreate_rules_cover_amf_and_nvenc_gaps() {
+        assert!(needs_amf_bitrate_recreate(true, 1555, 8000));
+        assert!(!needs_amf_bitrate_recreate(true, 8000, 8000));
+        assert!(!needs_amf_bitrate_recreate(false, 1555, 8000));
+
+        assert!(!needs_fps_recreate(true, false, 60, 56));
+        assert!(needs_fps_recreate(true, false, 60, 50));
+        assert!(needs_fps_recreate(false, true, 15, 50));
+        assert!(needs_fps_recreate(false, true, 60, 5));
+        assert!(!needs_fps_recreate(false, true, 60, 52));
+        assert!(!needs_fps_recreate(false, false, 15, 200));
+    }
 
     #[test]
     fn refresh_waits_for_hw_encoder_warmup() {

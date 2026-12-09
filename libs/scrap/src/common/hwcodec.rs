@@ -54,6 +54,7 @@ pub struct HwRamEncoderConfig {
     pub quality: f32,
     pub fps: u32,
     pub keyframe_interval: Option<usize>,
+    pub initial_bitrate_kbps: Option<u32>,
 }
 
 pub struct HwRamEncoder {
@@ -72,8 +73,12 @@ impl EncoderApi for HwRamEncoder {
         match cfg {
             EncoderCfg::HWRAM(mut config) => {
                 let rc = Self::rate_control(&config);
-                let mut bitrate =
-                    Self::bitrate(&config.name, config.width, config.height, config.quality);
+                let mut bitrate = config
+                    .initial_bitrate_kbps
+                    .filter(|&kbps| kbps > 0)
+                    .unwrap_or_else(|| {
+                        Self::bitrate(&config.name, config.width, config.height, config.quality)
+                    });
                 bitrate = Self::check_bitrate_range(&config, bitrate);
                 let gop = config.keyframe_interval.unwrap_or(DEFAULT_GOP as _) as i32;
                 let fps = if config.fps > 0 {
@@ -238,6 +243,14 @@ impl EncoderApi for HwRamEncoder {
 
     fn is_hardware(&self) -> bool {
         true
+    }
+
+    fn is_amf(&self) -> bool {
+        self.config.name.contains("amf")
+    }
+
+    fn is_nvenc(&self) -> bool {
+        self.config.name.contains("nvenc")
     }
 
     fn disable(&self) {

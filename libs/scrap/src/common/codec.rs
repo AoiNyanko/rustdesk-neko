@@ -125,6 +125,18 @@ pub trait EncoderApi {
 
     fn is_hardware(&self) -> bool;
 
+    /// Returns true when the active FFmpeg encoder is AMD AMF, whose FFmpeg 7.1
+    /// `reconfig_encoder` only updates target bitrate without peak/VBV/framerate.
+    fn is_amf(&self) -> bool {
+        false
+    }
+
+    /// Returns true when the active FFmpeg encoder is NVIDIA NVENC, whose FFmpeg 7.1
+    /// `reconfig_encoder` updates bitrate/peak/VBV dynamically but not `frameRateNum`.
+    fn is_nvenc(&self) -> bool {
+        false
+    }
+
     fn disable(&self);
 }
 
@@ -1406,6 +1418,7 @@ pub fn test_av1() {
                     height,
                     quality,
                     keyframe_interval,
+                    initial_bitrate_kbps: None,
                 }),
                 i444,
             ) else {
