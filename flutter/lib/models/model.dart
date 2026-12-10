@@ -4088,9 +4088,21 @@ class QualityMonitorModel with ChangeNotifier {
         if (value is String && value.isNotEmpty) assign(value);
       }
 
-      updateText('loss', (value) => _data.loss = value);
+      final prevTransport = _data.transport;
+      final prevDirect = _data.direct;
       updateText('transport', (value) => _data.transport = value);
       updateText('direct', (value) => _data.direct = value);
+      if (_data.transport != prevTransport || _data.direct != prevDirect) {
+        _data.loss = null;
+        _data.repairedLoss = null;
+        _data.applicationDrop = null;
+        _data.udpRelaySentDatagrams = null;
+        _data.udpRelayReceivedDatagrams = null;
+        _data.udpRelaySentBytes = null;
+        _data.udpRelayReceivedBytes = null;
+        _data.udpRelayDroppedDatagrams = null;
+      }
+      updateText('loss', (value) => _data.loss = value);
       updateText('ipv6', (value) => _data.ipv6 = value);
       updateText('frame_id', (value) => _data.frameId = value);
       updateText('desktop_size', (value) => _data.desktopSize = value);

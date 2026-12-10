@@ -631,7 +631,16 @@ class QualityMonitor extends StatelessWidget {
         final data = qualityMonitorModel.data;
         final showMore =
             bind.mainGetLocalOption(key: kOptionShowQualityMonitorMore) == 'Y';
-        final isQuic = (data.transport ?? '').toLowerCase() == 'quic';
+        final transportLower = (data.transport ?? '').trim().toLowerCase();
+        final isQuic =
+            transportLower == 'quic' || transportLower == 'quic relay';
+        final isUdpRelay = data.direct == 'false' &&
+            (transportLower == 'relay udp' ||
+                transportLower == 'kcp relay' ||
+                transportLower == 'udp relay');
+        final hasSize = data.desktopSize != null || data.encodedSize != null;
+        final hasGeneration =
+            data.generation != null || data.transportEpoch != null;
         return Container(
           constraints: const BoxConstraints(maxWidth: 280),
           padding: const EdgeInsets.all(8),
@@ -644,11 +653,13 @@ class QualityMonitor extends StatelessWidget {
                   "FPS",
                   "${data.renderedFps ?? data.fps ?? '-'}"
                       " / ${data.targetFps ?? '-'}"),
-              if (showMore) _row("Frame", data.frameId ?? '-'),
-              _row(
-                  "Size",
-                  "${data.desktopSize ?? '-'} → "
-                      "${data.encodedSize ?? '-'}"),
+              if (showMore && data.frameId != null)
+                _row("Frame", data.frameId!),
+              if (hasSize)
+                _row(
+                    "Size",
+                    "${data.desktopSize ?? '-'} → "
+                        "${data.encodedSize ?? '-'}"),
               _row("Speed", data.speed ?? '-'),
               _row(
                   "Bitrate",
@@ -675,17 +686,17 @@ class QualityMonitor extends StatelessWidget {
                     rightColor: _lossColor(data.applicationDrop)),
               if (showMore)
                 _row("Queue", "${data.queueFrames ?? '-'} frame(s)"),
-              if (showMore && data.udpRelaySentDatagrams != null)
+              if (showMore && isUdpRelay && data.udpRelaySentDatagrams != null)
                 _row(
                     "UDP relay",
                     "tx ${data.udpRelaySentDatagrams} / "
                         "rx ${data.udpRelayReceivedDatagrams ?? '-'}"),
-              if (showMore && data.udpRelaySentBytes != null)
+              if (showMore && isUdpRelay && data.udpRelaySentBytes != null)
                 _row(
                     "UDP bytes",
                     "${data.udpRelaySentBytes} / "
                         "${data.udpRelayReceivedBytes ?? '-'}"),
-              if (showMore && data.udpRelayDroppedDatagrams != null)
+              if (showMore && isUdpRelay && data.udpRelayDroppedDatagrams != null)
                 _row("UDP dropped", data.udpRelayDroppedDatagrams),
               _row("Codec", data.codecFormat ?? '-'),
               _row("Chroma", data.chroma ?? '-'),
@@ -696,7 +707,7 @@ class QualityMonitor extends StatelessWidget {
                     "Budget",
                     "${data.budgetSource ?? '-'} / "
                         "${data.rateControl ?? '-'}"),
-              if (showMore)
+              if (showMore && hasGeneration)
                 _row(
                     "Generation",
                     "${data.generation ?? '-'} / "
