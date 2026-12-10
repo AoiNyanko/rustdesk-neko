@@ -4166,14 +4166,39 @@ impl LoginConfigHandler {
                 quality
             };
             msg.custom_image_quality = quality << 8;
-            #[cfg(feature = "flutter")]
-            if let Some(custom_fps) = self.options.get("custom-fps") {
-                let mut custom_fps = custom_fps.parse().unwrap_or(30);
-                if !allow_more && custom_fps > 30 {
-                    custom_fps = 30;
+            let saved_policy = self
+                .options
+                .get("custom-video-policy")
+                .or_else(|| config.options.get("custom-video-policy"))
+                .and_then(|raw| crate::server::parse_custom_video_policy("custom-video-policy", raw)?.ok());
+            if let Some(policy) = saved_policy {
+                let max_fps = if !allow_more && policy.max_fps > 30 {
+                    30
+                } else {
+                    policy.max_fps
+                };
+                let min_fps = policy.min_fps.min(max_fps);
+                let mut vp = base::message_proto::VideoPolicy::new();
+                vp.target_bitrate_kbps = policy.target_bitrate_kbps;
+                vp.reference_bitrate_kbps = policy.reference_bitrate_kbps;
+                vp.min_fps = min_fps;
+                vp.max_fps = max_fps;
+                vp.rate_control =
+                    base::message_proto::video_policy::RateControl::CONSTRAINED_VBR.into();
+                vp.adaptive = true;
+                msg.video_policy = MessageField::some(vp);
+                msg.custom_fps = max_fps as _;
+                *self.custom_fps.lock().unwrap() = Some(max_fps as _);
+            } else {
+                #[cfg(feature = "flutter")]
+                if let Some(custom_fps) = self.options.get("custom-fps") {
+                    let mut custom_fps = custom_fps.parse().unwrap_or(30);
+                    if !allow_more && custom_fps > 30 {
+                        custom_fps = 30;
+                    }
+                    msg.custom_fps = custom_fps;
+                    *self.custom_fps.lock().unwrap() = Some(custom_fps as _);
                 }
-                msg.custom_fps = custom_fps;
-                *self.custom_fps.lock().unwrap() = Some(custom_fps as _);
             }
         }
         let view_only = self.get_toggle_option("view-only");
