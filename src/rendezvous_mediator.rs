@@ -62,6 +62,17 @@ const MAX_REPORTED_RELAYS: usize = 32;
 // dropped from the configuration stops being accepted.
 const REPORTED_RELAY_TTL: Duration = Duration::from_secs(600);
 
+async fn new_direct_udp_v4_for(target: &str) -> ResultType<(Arc<tokio::net::UdpSocket>, SocketAddr)> {
+    let addrs = hbb_common::timeout(1000, tokio::net::lookup_host(target)).await??;
+    let peer_addr = addrs
+        .into_iter()
+        .find(|a| a.is_ipv4())
+        .ok_or_else(|| anyhow::anyhow!("no IPv4 address for {target}"))?;
+    let local_addr = Config::get_any_listen_addr(true);
+    let socket = tokio::net::UdpSocket::bind(local_addr).await?;
+    Ok((Arc::new(socket), peer_addr))
+}
+
 fn remember_reported_relay(relay_server: &str, now: Instant) {
     let relay_server = check_port(relay_server, config::RELAY_PORT);
     crate::nat_punch::remember_relay_server(&relay_server);
@@ -1195,7 +1206,7 @@ impl RendezvousMediator {
     }
 
     async fn handle_punch_hole(&self, ph: PunchHole, server: ServerPtr) -> ResultType<()> {
-        let mut peer_addr = AddrMangle::decode(&ph.socket_addr);
+        let peer_addr = AddrMangle::decode(&ph.socket_addr);
         let last = *LAST_MSG.lock().await;
         *LAST_MSG.lock().await = (peer_addr, Instant::now());
         // skip duplicate punch hole messages
@@ -1245,14 +1256,15 @@ impl RendezvousMediator {
         // controller provides a UDP punch port (`ph.udp_port > 0` for QUIC/KCP direct), we let
         // `punch_udp_hole` run our GameViewer multi-port UDP puncher (`150 × 500`) instead of
         // aborting straight to relay. If UDP punching fails, the controller falls back to relay.
+        let has_udp_v4 = ph.udp_port > 0 || !ph.socket_addr_v4.is_empty();
         let symmetric_blocks_legacy_tcp = (ph.nat_type.enum_value() == Ok(NatType::SYMMETRIC)
             || Config::get_nat_type() == NatType::SYMMETRIC as i32)
-            && ph.udp_port <= 0;
+            && !has_udp_v4;
         let relay_v4 = symmetric_blocks_legacy_tcp
             || relay
-            || (config::is_disable_tcp_listen() && ph.udp_port <= 0);
-        let punch_udp = !relay_v4 && ph.udp_port > 0;
-        let punch_tcp = !relay_v4 && ph.udp_port <= 0 && ph.webrtc_sdp_offer.is_empty();
+            || (config::is_disable_tcp_listen() && !has_udp_v4);
+        let punch_udp = !relay_v4 && has_udp_v4;
+        let punch_tcp = !relay_v4 && !has_udp_v4 && ph.webrtc_sdp_offer.is_empty();
         let punch_v6 = peer_addr_v6.port() > 0 && !relay;
         let (slot_udp, slot_v6) = UDP_PUNCHES.take_pair(punch_udp, punch_v6);
         let slot_tcp = punch_tcp.then(|| TCP_PUNCHES.take()).flatten();
@@ -1309,7 +1321,7 @@ impl RendezvousMediator {
             webrtc_sdp_answer,
             ..Default::default()
         };
-        if ph.udp_port > 0 {
+        if has_udp_v4 {
             let remote_nat_hint = if ph.nat_type.enum_value() == Ok(NatType::SYMMETRIC) {
                 hbb_common::webrtc::WebRtcNatProfile {
                     kind: hbb_common::webrtc::WebRtcNatKind::UnverifiedCone,
@@ -1334,9 +1346,33 @@ impl RendezvousMediator {
                 )
                 .await;
             }
-            peer_addr.set_port(ph.udp_port as u16);
-            self.punch_udp_hole(peer_addr, server, msg_punch, meta, slot_udp, remote_nat_hint)
-                .await?;
+            // Prefer explicit `socket_addr_v4` (works even when Dual-Stack signaling arrived
+            // over IPv6). Fall back to `ph.socket_addr + ph.udp_port` only when `socket_addr`
+            // itself is IPv4. Keep `msg_punch.socket_addr` untouched as the hbbs return route.
+            let decoded_v4 = (!ph.socket_addr_v4.is_empty())
+                .then(|| AddrMangle::decode(&ph.socket_addr_v4))
+                .filter(|a| a.is_ipv4() && a.port() > 0);
+            let target_v4 = decoded_v4.or_else(|| {
+                (peer_addr.is_ipv4() && ph.udp_port > 0)
+                    .then(|| SocketAddr::new(peer_addr.ip(), ph.udp_port as u16))
+            });
+            if let Some(udp_target) = target_v4 {
+                self.punch_udp_hole(udp_target, server, msg_punch, meta, slot_udp, remote_nat_hint)
+                    .await?;
+            } else {
+                // Signaling came over IPv6 from a legacy controller without `socket_addr_v4`;
+                // still reply with `PunchHoleSent` so IPv6 / WebRTC candidates proceed.
+                log::debug!(
+                    "skipping IPv4 UDP punch: signaling peer_addr {:?} is not IPv4 and socket_addr_v4 is absent",
+                    peer_addr
+                );
+                let mut msg_out = Message::new();
+                msg_out.set_punch_hole_sent(msg_punch);
+                if let Ok((socket, addr)) = new_direct_udp_for(&self.host).await {
+                    let data = msg_out.write_to_bytes()?;
+                    let _ = socket.send_to(&data, addr).await;
+                }
+            }
             return Ok(());
         }
         if !ph.webrtc_sdp_offer.is_empty() {
@@ -1397,7 +1433,16 @@ impl RendezvousMediator {
     ) -> ResultType<()> {
         let mut msg_out = Message::new();
         msg_out.set_punch_hole_sent(msg_punch);
-        let (socket, addr) = new_direct_udp_for(&self.host).await?;
+        // Bind a UDP socket matching `peer_addr`'s IP family so a Dual-Stack host whose DNS
+        // prefers IPv6 still uses an IPv4 socket when punching an IPv4 controller.
+        let (socket, addr) = if peer_addr.is_ipv4() {
+            match new_direct_udp_v4_for(&self.host).await {
+                Ok(pair) => pair,
+                Err(_) => new_direct_udp_for(&self.host).await?,
+            }
+        } else {
+            new_direct_udp_for(&self.host).await?
+        };
         let data = msg_out.write_to_bytes()?;
         socket.send_to(&data, addr).await?;
         // The reply is out, and with it the answer and the v6 address: declined is the listen

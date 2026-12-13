@@ -246,3 +246,9 @@ Then translate that source into the file's target language (infer the language f
 * New English-text keys use sentence case, not Title Case: `Use ID whitelisting`, **not** `Use ID Whitelisting`. Acronyms (ID, IP, 2FA…) stay uppercase. Legacy Title-Case keys (e.g. `Use IP Whitelisting`) stay as-is — do not rename them.
 * Since the key itself is the English display text, a sentence-case key usually needs **no** `en.rs` entry; add one only when the display text must differ from the key (e.g. `*_tip` keys).
 * Append each new key to `template.rs` (with `""`) and to every `src/lang/*.rs` file (translated, or `""` if unsure; always `""` for `it.rs`), at the end of the list.
+
+## Windows Privacy Mode 1 (`WindowInjection.dll`)
+
+* Privacy Mode 1 (`WinMag` window-hiding) requires an Authenticode-signed `WindowInjection.dll` beside the Windows executable; an unsigned local build fails to enter Privacy Mode 1.
+* In this workspace, local Windows Release builds verify and copy `../OrigBinary/WindowInjection.dll` (official signed binary, SHA-256 `F6E467677AA14A3D71EADDAE37335B037E98C93192354507A51621EB1AD7F76E`) via a local uncommitted edit in `build.py`.
+* Keep both the official DLL binary and the local `build.py` staging change **uncommitted**; never commit `build.py` with local `OrigBinary` paths into git history.

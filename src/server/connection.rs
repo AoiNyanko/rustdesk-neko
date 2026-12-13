@@ -5934,27 +5934,29 @@ impl Connection<'_> {
         });
         if let Some(policy) = &video_policy {
             video_service::set_custom_video_policy(self.inner.id(), Some(policy.clone()), false);
-        } else if o.image_quality.enum_value() != Ok(ImageQuality::NotSet)
-            || o.custom_image_quality > 0
-        {
-            video_service::set_custom_video_policy(self.inner.id(), None, false);
-        }
-        if let Ok(q) = o.image_quality.enum_value() {
-            let image_quality;
-            if let ImageQuality::NotSet = q {
-                if o.custom_image_quality > 0 {
-                    image_quality = o.custom_image_quality;
-                } else {
-                    image_quality = -1;
-                }
-            } else {
-                image_quality = q.value();
+        } else {
+            if o.image_quality.enum_value() != Ok(ImageQuality::NotSet)
+                || o.custom_image_quality > 0
+            {
+                video_service::set_custom_video_policy(self.inner.id(), None, false);
             }
-            if image_quality > 0 {
-                video_service::VIDEO_QOS
-                    .lock()
-                    .unwrap()
-                    .user_image_quality(self.inner.id(), image_quality);
+            if let Ok(q) = o.image_quality.enum_value() {
+                let image_quality;
+                if let ImageQuality::NotSet = q {
+                    if o.custom_image_quality > 0 {
+                        image_quality = o.custom_image_quality;
+                    } else {
+                        image_quality = -1;
+                    }
+                } else {
+                    image_quality = q.value();
+                }
+                if image_quality > 0 {
+                    video_service::VIDEO_QOS
+                        .lock()
+                        .unwrap()
+                        .user_image_quality(self.inner.id(), image_quality);
+                }
             }
         }
         if o.auto_fps_cap > 0 {
@@ -6407,6 +6409,11 @@ impl Connection<'_> {
         #[cfg(windows)]
         {
             self.privacy_preparation.take();
+            // Queue ordered cleanup on the input thread so any already-queued touch/pen/mouse
+            // frames are followed by cancellation, and also reset gamepad immediately.
+            self.tx_input
+                .send(MessageInput::ResetGameMouse(self.inner.id()))
+                .ok();
             crate::platform::windows::gamepad_vigem::reset_conn(self.inner.id());
         }
         // If voice A,B -> C, and A,B has voice call
@@ -8268,6 +8275,11 @@ mod raii {
             // Clear per-connection state to avoid stale behavior if conn ids are reused.
             #[cfg(not(any(target_os = "android", target_os = "ios")))]
             clear_relative_mouse_active(self.0);
+            #[cfg(windows)]
+            {
+                super::portable_service::client::reset_game_mouse(Some(self.0));
+                crate::platform::windows::gamepad_vigem::reset_conn(self.0);
+            }
             AUTHED_CONNS.lock().unwrap().retain(|c| c.conn_id != self.0);
             let remote_count = AUTHED_CONNS
                 .lock()

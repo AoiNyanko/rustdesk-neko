@@ -346,6 +346,17 @@ impl SessionBudgetController {
         }
     }
 
+    /// Commits the initial bitrate that was just applied when constructing/recreating an encoder.
+    /// Clears `force_reconfigure` and aligns `rate_guard` so Frame 1 does not trigger a redundant
+    /// `set_bitrate_kbps` or AMF recreate.
+    pub fn commit_initial_bitrate(&mut self, applied_kbps: u32) {
+        if applied_kbps > 0 {
+            self.applied_encoder_kbps = applied_kbps;
+        }
+        self.force_reconfigure = false;
+        self.rate_guard = EncoderRateGuard::new(self.encoder_target_kbps(), self.policy.max_fps);
+    }
+
     /// Records a QUIC media datagram drop/refusal event and relieves send pressure on burst.
     pub fn note_datagram_drop(&mut self, now: Instant) {
         self.pending_datagram_drops = self.pending_datagram_drops.saturating_add(1);
@@ -595,5 +606,28 @@ mod tests {
             RecoveryResult::Clamped(n) => assert!(n > 2700),
             other => panic!("unexpected {other:?}"),
         }
+    }
+
+    #[test]
+    fn commit_initial_bitrate_suppresses_frame1_reconfigure() {
+        let policy = CustomVideoPolicy::parse("12000", "7200", "15", "120").unwrap();
+        let mut ctrl = SessionBudgetController::new(policy);
+        let init_target = ctrl.encoder_target_kbps();
+        ctrl.commit_initial_bitrate(init_target);
+        assert_eq!(ctrl.take_pending_bitrate(), None);
+        assert_eq!(ctrl.applied_encoder_kbps(), init_target);
+    }
+
+    #[test]
+    fn low_bitrate_policy_below_1mbps_is_not_clamped_up() {
+        let policy = CustomVideoPolicy::parse("500", "300", "5", "60").unwrap();
+        let mut ctrl = SessionBudgetController::new(policy);
+        ctrl.set_audio_enabled(false);
+        let first = ctrl.take_pending_bitrate().unwrap();
+        assert!(first <= 500 && first >= 200, "unexpected first bitrate {first}");
+        // Subsequent rate guard check with lower target (300 kbps) must not clamp up to 1000 kbps.
+        let mut guard = EncoderRateGuard::new(500, 60);
+        assert!(guard.should_apply_bitrate(300));
+        assert_eq!(guard.applied_bitrate_kbps(), 300);
     }
 }

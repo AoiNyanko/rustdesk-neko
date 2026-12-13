@@ -520,14 +520,14 @@ impl Client {
             && policy.allow_udp_direct()
         {
             if let Ok((socket, addr)) = new_direct_udp_v4_for_unverified(&rendezvous_server).await {
-                let udp_port = Arc::new(Mutex::new(0));
-                let up_cloned = udp_port.clone();
+                let udp_nat = Arc::new(Mutex::new((0u16, bytes::Bytes::new())));
+                let up_cloned = udp_nat.clone();
                 let socket_cloned = socket.clone();
                 let func = async move {
                     allow_err!(test_udp_uat(socket_cloned, addr, up_cloned, stop_udp_rx).await);
                 };
                 tokio::spawn(func);
-                (Some(socket), Some(udp_port))
+                (Some(socket), Some(udp_nat))
             } else {
                 (None, None)
             }
@@ -733,10 +733,11 @@ impl Client {
     /// enough for GameViewer's full 150×500 birthday punch + ICE + DTLS + SCTP handshake to land.
     const WEBRTC_EXPLICIT_PREFERENCE_MS: u64 = 10_000;
 
-    /// Dual-stack IPv4/IPv6 race delay: 0ms lets both families race concurrently so the
-    /// OS/network picks whichever direct path completes first without artificially penalizing
-    /// IPv4 or requiring IPv6.
-    const IPV4_AFTER_IPV6_DELAY_MS: u64 = 0;
+    /// RFC 8305-style Happy Eyeballs head start for the OS-preferred IP family (inferred from the
+    /// Dual-Stack rendezvous TCP socket, respecting Linux `gai.conf` / Windows prefix policy).
+    /// When both IPv4 and IPv6 direct candidates are present, the OS-preferred family runs first;
+    /// if that stack is broken or unreachable, the secondary family starts after this delay.
+    const HAPPY_EYEBALLS_HEAD_START_MS: u64 = 250;
 
     /// The total budget for racing every direct candidate before handing over to the relay.
     /// Sized above `WEBRTC_EXPLICIT_PREFERENCE_MS` so explicit WebRTC GameViewer punching is not
@@ -963,7 +964,7 @@ impl Client {
         token: String,
         conn_type: ConnType,
         interface: impl Interface,
-        mut udp: (Option<Arc<UdpSocket>>, Option<Arc<Mutex<u16>>>),
+        mut udp: (Option<Arc<UdpSocket>>, Option<Arc<Mutex<(u16, bytes::Bytes)>>>),
         stop_udp_tx: Option<oneshot::Sender<()>>,
         mut ipv6: Option<(Arc<UdpSocket>, bytes::Bytes)>,
         webrtc_offerer: Option<WebRTCStream>,
@@ -1071,7 +1072,7 @@ impl Client {
                 rtt / 2
             };
             loop {
-                let port = *udp.lock().unwrap();
+                let port = udp.lock().unwrap().0;
                 if port > 0 {
                     break;
                 }
@@ -1088,7 +1089,10 @@ impl Client {
             .take()
             .map(|(socket, addr)| (Some(socket), Some(addr)))
             .unwrap_or((None, None));
-        let udp_nat_port = udp.1.map(|x| *x.lock().unwrap()).unwrap_or(0);
+        let (udp_nat_port, socket_addr_v4) = udp
+            .1
+            .map(|x| x.lock().unwrap().clone())
+            .unwrap_or_else(|| (0, bytes::Bytes::new()));
         let webrtc_sdp_offer = webrtc_offerer
             .as_ref()
             .and_then(|g| g.stream())
@@ -1136,6 +1140,7 @@ impl Client {
             // pure ws), telling the controlled side its answer may gather every candidate
             // type despite force_relay instead of requiring TURN.
             webrtc_sdp_offer,
+            socket_addr_v4,
             ..Default::default()
         });
         let webrtc_session_key = webrtc_offerer
@@ -1355,11 +1360,6 @@ impl Client {
                             let udp_attempt = rr.udp_attempt;
                             let udp_port = rr.udp_port;
                             let relay_ipv4 = policy.prefer_ipv4_for_relay(my_addr.is_ipv4());
-                            let relay_family = if relay_ipv4 {
-                                IpFamily::V4
-                            } else {
-                                IpFamily::V6
-                            };
                             let fut = Self::create_relay_transport(
                                 &peer,
                                 rr.uuid,
@@ -1376,7 +1376,7 @@ impl Client {
                             );
                             connect_futures.push(
                                 async move {
-                                    let (conn, kcp, kind) = fut.await?;
+                                    let (conn, kcp, kind, relay_family) = fut.await?;
                                     Ok((conn, kcp, kind, false, relay_family))
                                 }
                                 .boxed(),
@@ -1500,7 +1500,7 @@ impl Client {
                                     e
                                 );
                                 drop(webrtc_guard.take());
-                                let (mut relay_conn, relay_kcp, relay_typ) = Self::request_relay(
+                                let (mut relay_conn, relay_kcp, relay_typ, relay_family) = Self::request_relay(
                                     &peer,
                                     relay_server_rr,
                                     &rendezvous_server,
@@ -1529,7 +1529,7 @@ impl Client {
                                 conn = relay_conn;
                                 kcp = relay_kcp;
                                 typ = relay_typ;
-                                family = IpFamily::V4;
+                                family = relay_family;
                                 // The transport is now a relay: the WebRTC win it replaced must
                                 // not carry its direct flag into the return, or the relay is
                                 // reported P2P and the outer race treats it as one.
@@ -1820,7 +1820,24 @@ impl Client {
                 .boxed(),
             );
         }
-        if let Some(udp_socket_nat) = udp_socket_nat.filter(|_| peer_lan_ok && policy.allow_ipv4()) {
+        let udp_socket_nat = udp_socket_nat.filter(|_| peer_lan_ok && policy.allow_ipv4());
+        let udp_socket_v6 =
+            udp_socket_v6.filter(|_| policy.allow_ipv6() && (!policy.is_lan_only() || is_local));
+        let both_udp_families = udp_socket_nat.is_some() && udp_socket_v6.is_some();
+        // Follow the OS preference observed on the Dual-Stack rendezvous socket (respecting
+        // Linux `gai.conf` / Windows prefix policy): give the OS-preferred family a short head
+        // start rather than racing both blindly, while still recovering cleanly if that stack fails.
+        let v4_head_start = if both_udp_families && local_addr.is_ipv6() {
+            Duration::from_millis(Self::HAPPY_EYEBALLS_HEAD_START_MS)
+        } else {
+            Duration::ZERO
+        };
+        let v6_head_start = if both_udp_families && local_addr.is_ipv4() {
+            Duration::from_millis(Self::HAPPY_EYEBALLS_HEAD_START_MS)
+        } else {
+            Duration::ZERO
+        };
+        if let Some(udp_socket_nat) = udp_socket_nat {
             candidates.push(TransportCandidate::for_route(TransportKind::KcpDirect, IpFamily::V4, true));
             let remote_nat_hint = if peer_nat_type == NatType::SYMMETRIC {
                 hbb_common::webrtc::WebRtcNatProfile {
@@ -1831,17 +1848,10 @@ impl Client {
             } else {
                 hbb_common::webrtc::WebRtcNatProfile::default()
             };
-            // Happy Eyeballs: give IPv6 a head start when both families are present, so a
-            // faster IPv4 mapping does not preempt a viable IPv6 path.
-            let head_start = if udp_socket_v6.is_some() {
-                Duration::from_millis(Self::IPV4_AFTER_IPV6_DELAY_MS)
-            } else {
-                Duration::ZERO
-            };
             direct_futures.push(
                 async move {
-                    if !head_start.is_zero() {
-                        tokio::time::sleep(head_start).await;
+                    if !v4_head_start.is_zero() {
+                        tokio::time::sleep(v4_head_start).await;
                     }
                     let (conn, kcp, typ, family) = udp_nat_connect(
                         udp_socket_nat,
@@ -1857,12 +1867,13 @@ impl Client {
                 .boxed(),
             );
         }
-        if let Some(udp_socket_v6) =
-            udp_socket_v6.filter(|_| policy.allow_ipv6() && (!policy.is_lan_only() || is_local))
-        {
+        if let Some(udp_socket_v6) = udp_socket_v6 {
             candidates.push(TransportCandidate::for_route(TransportKind::KcpDirect, IpFamily::V6, true));
             direct_futures.push(
                 async move {
+                    if !v6_head_start.is_zero() {
+                        tokio::time::sleep(v6_head_start).await;
+                    }
                     let (conn, kcp, typ, family) = udp_nat_connect(
                         udp_socket_v6,
                         None,
@@ -1974,15 +1985,11 @@ impl Client {
                 )
                 .await
                 {
-                    Ok((relay_conn, relay_kcp, relay_typ)) => {
+                    Ok((relay_conn, relay_kcp, relay_typ, relay_family)) => {
                         conn = Ok(relay_conn);
                         kcp = relay_kcp;
                         typ = relay_typ;
-                        family = if policy.prefer_ipv4_for_relay(true) {
-                            IpFamily::V4
-                        } else {
-                            IpFamily::V6
-                        };
+                        family = relay_family;
                     }
                     Err(e) => {
                         // this direct is mainly used by on_establish_connection_error, so we update it here before bail
@@ -2033,7 +2040,7 @@ impl Client {
                 )
                 .await
                 {
-                    Ok((mut relay_conn, relay_kcp, relay_typ)) => {
+                    Ok((mut relay_conn, relay_kcp, relay_typ, relay_family)) => {
                         match Self::secure_connection(peer_id, signed_id_pk, key, &mut relay_conn)
                             .await
                         {
@@ -2041,11 +2048,7 @@ impl Client {
                                 conn = relay_conn;
                                 kcp = relay_kcp;
                                 typ = relay_typ;
-                                family = if policy.prefer_ipv4_for_relay(true) {
-                                    IpFamily::V4
-                                } else {
-                                    IpFamily::V6
-                                };
+                                family = relay_family;
                                 direct = false;
                                 pk
                             }
@@ -2296,7 +2299,7 @@ impl Client {
         quic: bool,
         quic_fingerprint: &str,
         policy: crate::stream_transport::TransportPolicy,
-    ) -> ResultType<(Stream, Option<KcpStream>, TransportKind)> {
+    ) -> ResultType<(Stream, Option<KcpStream>, TransportKind, IpFamily)> {
         const UDP_RELAY_HANDSHAKE_TIMEOUT: Duration = Duration::from_millis(3500);
         let mut udp_relay_pairing_timed_out = false;
         let relay_ipv4 = policy.prefer_ipv4_for_relay(ipv4);
@@ -2329,7 +2332,14 @@ impl Client {
                     )
                     .await
                     {
-                        Ok(Ok(stream)) => return Ok((stream, None, TransportKind::QuicRelay)),
+                        Ok(Ok(stream)) => {
+                            let fam = if relay_udp_addr.is_ipv4() {
+                                IpFamily::V4
+                            } else {
+                                IpFamily::V6
+                            };
+                            return Ok((stream, None, TransportKind::QuicRelay, fam));
+                        }
                         Ok(Err(err)) => {
                             let lower = err.to_string().to_ascii_lowercase();
                             if lower.contains("pairing") {
@@ -2381,7 +2391,12 @@ impl Client {
                     .await
                     {
                         Ok((kcp, stream)) => {
-                            return Ok((stream, Some(kcp), TransportKind::KcpRelay));
+                            let fam = if relay_udp_addr.is_ipv4() {
+                                IpFamily::V4
+                            } else {
+                                IpFamily::V6
+                            };
+                            return Ok((stream, Some(kcp), TransportKind::KcpRelay, fam));
                         }
                         Err(err) => {
                             log::warn!("UDP relay failed, falling back to TCP relay: {err}");
@@ -2400,12 +2415,17 @@ impl Client {
         if policy.prefer_ws() || is_ws_endpoint(&relay_server) {
             let conn =
                 Self::create_relay(peer, uuid, relay_server, key, conn_type, relay_ipv4).await?;
+            let fam = if conn.local_addr().is_ipv4() {
+                IpFamily::V4
+            } else {
+                IpFamily::V6
+            };
             let kind = if matches!(conn, Stream::WebSocket(_)) {
                 TransportKind::WebSocket
             } else {
                 TransportKind::TcpRelay
             };
-            return Ok((conn, None, kind));
+            return Ok((conn, None, kind, fam));
         }
         match Self::create_relay_tcp_only(
             peer,
@@ -2417,7 +2437,14 @@ impl Client {
         )
         .await
         {
-            Ok(conn) => Ok((conn, None, TransportKind::TcpRelay)),
+            Ok(conn) => {
+                let fam = if conn.local_addr().is_ipv4() {
+                    IpFamily::V4
+                } else {
+                    IpFamily::V6
+                };
+                Ok((conn, None, TransportKind::TcpRelay, fam))
+            }
             Err(tcp_err) if use_ws() => {
                 log::warn!(
                     "TCP relay failed ({tcp_err}), falling back to WebSocket relay because allow-websocket is enabled"
@@ -2425,12 +2452,17 @@ impl Client {
                 let conn =
                     Self::create_relay(peer, uuid, relay_server, key, conn_type, relay_ipv4)
                         .await?;
+                let fam = if conn.local_addr().is_ipv4() {
+                    IpFamily::V4
+                } else {
+                    IpFamily::V6
+                };
                 let kind = if matches!(conn, Stream::WebSocket(_)) {
                     TransportKind::WebSocket
                 } else {
                     TransportKind::TcpRelay
                 };
-                Ok((conn, None, kind))
+                Ok((conn, None, kind, fam))
             }
             Err(tcp_err) => Err(tcp_err),
         }
@@ -2447,7 +2479,7 @@ impl Client {
         conn_type: ConnType,
         switch_code: &str,
         policy: crate::stream_transport::TransportPolicy,
-    ) -> ResultType<(Stream, Option<KcpStream>, TransportKind)> {
+    ) -> ResultType<(Stream, Option<KcpStream>, TransportKind, IpFamily)> {
         let mut succeed = false;
         let mut uuid = "".to_owned();
         let mut ipv4 = true;
@@ -6491,7 +6523,7 @@ async fn new_direct_udp_v4_for_unverified(
 async fn test_udp_uat(
     udp_socket: Arc<UdpSocket>,
     server_addr: SocketAddr,
-    udp_port: Arc<Mutex<u16>>,
+    udp_nat: Arc<Mutex<(u16, bytes::Bytes)>>,
     mut stop_udp_rx: oneshot::Receiver<()>,
 ) -> ResultType<()> {
     // The punch port must come only from the rendezvous server's TestNatResponse, which
@@ -6553,7 +6585,8 @@ async fn test_udp_uat(
                         match RendezvousMessage::parse_from_bytes(&buf[0..n]) {
                             Ok(msg_in) => {
                                 if let Some(rendezvous_message::Union::TestNatResponse(response)) = msg_in.union {
-                                    *udp_port.lock().unwrap() = response.port as u16;
+                                    *udp_nat.lock().unwrap() =
+                                        (response.port as u16, response.socket_addr);
                                     break;
                                 }
                             }
@@ -6575,7 +6608,7 @@ async fn test_udp_uat(
         }
     }
 
-    let final_port = *udp_port.lock().unwrap();
+    let final_port = udp_nat.lock().unwrap().0;
     log::debug!(
         "UDP NAT test to {:?} finished: time={:?}, port={}, packets_sent={}, success={}",
         server_addr,

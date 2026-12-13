@@ -1583,7 +1583,10 @@ pub mod client {
     }
 
     pub(crate) fn reset_game_mouse(conn: Option<i32>) {
-        reset_game_mouse_(conn, crate::platform::windows::game_mouse::enabled());
+        // Always forward cleanup to the elevated portable service when running:
+        // touch_injection and virtual pointer state may live in the helper process
+        // even if game_mouse is disabled or was just toggled off.
+        reset_game_mouse_(conn, true);
     }
 
     // The caller checked the previous opt-in value before updating Config.

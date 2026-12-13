@@ -2882,8 +2882,16 @@ pub async fn test_ipv6() -> Option<tokio::task::JoinHandle<()>> {
         use hbb_common::futures::future::{select_ok, FutureExt};
         let tests = hbb_common::webrtc::WebRTCStream::active_stun_servers()
             .into_iter()
+            .filter(|stun| {
+                let host_port = stun.strip_prefix("stun:").unwrap_or(stun.as_str());
+                // Skip pure IPv4 literal STUN endpoints; they can never resolve to IPv6.
+                host_port.parse::<std::net::SocketAddrV4>().is_err()
+            })
             .map(|stun| stun_ipv6_test(stun).boxed())
             .collect::<Vec<_>>();
+        if tests.is_empty() {
+            return;
+        }
 
         match hbb_common::timeout(STUN_IPV6_TIMEOUT_MS, select_ok(tests)).await {
             Ok(Ok(res)) => {

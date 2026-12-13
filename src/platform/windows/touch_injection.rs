@@ -27,7 +27,7 @@ use std::{
         Arc, Condvar, Mutex, OnceLock,
     },
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 use winapi::um::libloaderapi::{GetModuleHandleA, GetProcAddress};
 use windows::Win32::{
@@ -56,6 +56,8 @@ const TOUCH_FEEDBACK_DEFAULT: u32 = 0x1;
 
 pub const MAX_TOUCH_CONTACTS: usize = 10;
 const KEEPALIVE_INTERVAL: Duration = Duration::from_millis(50);
+const KEEPALIVE_STALE_TIMEOUT: Duration = Duration::from_secs(12);
+const MAX_KEEPALIVE_FAILURES: u32 = 10;
 
 const EDGE_TRIGGERED_FLAGS: u32 =
     POINTER_FLAG_DOWN.0 | POINTER_FLAG_UP.0 | POINTER_FLAG_CANCELED.0 | POINTER_FLAG_UPDATE.0;
@@ -492,6 +494,8 @@ struct PeerTouchContext {
     pen_device: Option<SyntheticHandle>,
     contacts: ContactTable,
     pen_info: Option<POINTER_PEN_INFO>,
+    last_activity: Instant,
+    consecutive_keepalive_failures: u32,
 }
 
 impl PeerTouchContext {
@@ -502,11 +506,24 @@ impl PeerTouchContext {
             pen_device: None,
             contacts: ContactTable::default(),
             pen_info: None,
+            last_activity: Instant::now(),
+            consecutive_keepalive_failures: 0,
         }
     }
 
     fn has_active_state(&self) -> bool {
         !self.contacts.is_empty() || self.pen_info.is_some()
+    }
+
+    fn touch_activity(&mut self) {
+        self.last_activity = Instant::now();
+        self.consecutive_keepalive_failures = 0;
+    }
+
+    fn should_watchdog_expire(&self, now: Instant) -> bool {
+        self.has_active_state()
+            && (now.saturating_duration_since(self.last_activity) >= KEEPALIVE_STALE_TIMEOUT
+                || self.consecutive_keepalive_failures >= MAX_KEEPALIVE_FAILURES)
     }
 }
 
@@ -573,6 +590,7 @@ fn keepalive_loop(rt: Arc<TouchRuntime>) {
             continue;
         }
         let (mut mgr, _) = rt.wake.wait_timeout(mgr, KEEPALIVE_INTERVAL).unwrap();
+        let now = Instant::now();
         let peer_ids: Vec<i32> = mgr
             .peers
             .iter()
@@ -580,8 +598,32 @@ fn keepalive_loop(rt: Arc<TouchRuntime>) {
             .map(|(&id, _)| id)
             .collect();
         for conn_id in peer_ids {
+            let expire = mgr
+                .peers
+                .get(&conn_id)
+                .map(|p| p.should_watchdog_expire(now))
+                .unwrap_or(false);
+            if expire {
+                if let Some(mut peer) = mgr.peers.remove(&conn_id) {
+                    hbb_common::throttled_log!(
+                        Duration::from_secs(10),
+                        warn,
+                        "Touch keepalive watchdog expiring stale/failing peer #{} (idle={:?}, failures={})",
+                        conn_id,
+                        now.saturating_duration_since(peer.last_activity),
+                        peer.consecutive_keepalive_failures
+                    );
+                    cancel_peer_state(&mut peer);
+                }
+                continue;
+            }
             if let Some(peer) = mgr.peers.get_mut(&conn_id) {
-                refresh_peer_keepalive(peer);
+                if refresh_peer_keepalive(peer) {
+                    peer.consecutive_keepalive_failures = 0;
+                } else {
+                    peer.consecutive_keepalive_failures =
+                        peer.consecutive_keepalive_failures.saturating_add(1);
+                }
             }
         }
     }
@@ -731,9 +773,10 @@ fn inject_contacts_for_peer(peer: &mut PeerTouchContext) -> bool {
     ok
 }
 
-fn refresh_peer_keepalive(peer: &mut PeerTouchContext) {
+fn refresh_peer_keepalive(peer: &mut PeerTouchContext) -> bool {
+    let mut all_ok = true;
     if !peer.contacts.is_empty() {
-        let _ = inject_contacts_for_peer(peer);
+        all_ok &= inject_contacts_for_peer(peer);
     }
     if let (Some(pen_info), Some(pen_dev), Some(inject_fn)) =
         (peer.pen_info.as_mut(), peer.pen_device.as_ref(), apis().inject_synthetic)
@@ -747,11 +790,43 @@ fn refresh_peer_keepalive(peer: &mut PeerTouchContext) {
                 Anonymous: POINTER_TYPE_INFO_0 { penInfo: *pen_info },
             };
             crate::platform::windows::try_change_desktop();
-            unsafe {
-                let _ = inject_fn(pen_dev.0, &item, 1);
-            }
+            let ok = unsafe { inject_fn(pen_dev.0, &item, 1) }.as_bool();
+            all_ok &= ok;
             pen_info.pointerInfo.pointerFlags =
                 POINTER_FLAGS(pen_info.pointerInfo.pointerFlags.0 & !EDGE_TRIGGERED_FLAGS);
+        }
+    }
+    all_ok
+}
+
+fn cancel_peer_state(peer: &mut PeerTouchContext) {
+    if peer.contacts.prepare_cancel_all() {
+        let _ = inject_contacts_for_peer(peer);
+    }
+    if let (Some(mut pen_info), Some(pen_dev), Some(inject_fn)) = (
+        peer.pen_info.take(),
+        peer.pen_device.as_ref(),
+        apis().inject_synthetic,
+    ) {
+        let was_contact = (pen_info.pointerInfo.pointerFlags.0 & POINTER_FLAG_INCONTACT.0) != 0;
+        let end_edge = if was_contact {
+            POINTER_FLAG_UP.0
+        } else {
+            POINTER_FLAG_UPDATE.0
+        };
+        pen_info.pointerInfo.pointerFlags = POINTER_FLAGS(
+            (pen_info.pointerInfo.pointerFlags.0
+                & !(POINTER_FLAG_INCONTACT.0 | POINTER_FLAG_INRANGE.0 | EDGE_TRIGGERED_FLAGS))
+                | end_edge
+                | POINTER_FLAG_CANCELED.0,
+        );
+        let item = POINTER_TYPE_INFO {
+            r#type: PT_PEN,
+            Anonymous: POINTER_TYPE_INFO_0 { penInfo: pen_info },
+        };
+        crate::platform::windows::try_change_desktop();
+        unsafe {
+            let _ = inject_fn(pen_dev.0, &item, 1);
         }
     }
 }
@@ -780,6 +855,7 @@ pub fn handle_multi_touch(frame: &MultiTouchFrame, conn: i32) {
     let viewport = resolve_display_rect(frame.display);
     let mut any_applied = false;
     let has_active_after = if let Some(peer) = mgr.peers.get_mut(&conn) {
+        peer.touch_activity();
         for contact in &frame.contacts {
             if peer.contacts.apply_contact(contact, viewport) {
                 any_applied = true;
@@ -810,6 +886,7 @@ pub fn handle_pen(evt: &PenEvent, conn: i32) {
         .peers
         .entry(conn)
         .or_insert_with(|| PeerTouchContext::new(ActiveTouchBackendKind::SyntheticPointer));
+    peer.touch_activity();
 
     let phase = evt
         .phase
@@ -963,28 +1040,7 @@ pub fn reset_conn(conn: i32) {
     let rt = runtime();
     let mut mgr = rt.manager.lock().unwrap();
     if let Some(mut peer) = mgr.peers.remove(&conn) {
-        if peer.contacts.prepare_cancel_all() {
-            let _ = inject_contacts_for_peer(&mut peer);
-        }
-        if let (Some(mut pen_info), Some(pen_dev), Some(inject_fn)) = (
-            peer.pen_info.take(),
-            peer.pen_device.as_ref(),
-            apis().inject_synthetic,
-        ) {
-            pen_info.pointerInfo.pointerFlags = POINTER_FLAGS(
-                (pen_info.pointerInfo.pointerFlags.0
-                    & !(POINTER_FLAG_INCONTACT.0 | POINTER_FLAG_INRANGE.0 | EDGE_TRIGGERED_FLAGS))
-                    | POINTER_FLAG_UP.0
-                    | POINTER_FLAG_CANCELED.0,
-            );
-            let item = POINTER_TYPE_INFO {
-                r#type: PT_PEN,
-                Anonymous: POINTER_TYPE_INFO_0 { penInfo: pen_info },
-            };
-            unsafe {
-                let _ = inject_fn(pen_dev.0, &item, 1);
-            }
-        }
+        cancel_peer_state(&mut peer);
     }
 }
 
@@ -1094,6 +1150,34 @@ mod tests {
         assert!(table.prepare_cancel_all());
         table.post_inject_compact();
         assert!(table.is_empty());
+    }
+
+    #[test]
+    fn watchdog_expires_stale_or_failing_peer() {
+        let vp = DisplayRect {
+            x: 0,
+            y: 0,
+            width: 1920,
+            height: 1080,
+        };
+        let mut peer = PeerTouchContext::new(ActiveTouchBackendKind::SyntheticPointer);
+        let c = TouchContact {
+            id: 1,
+            phase: TouchPhase::TOUCH_PHASE_DOWN.into(),
+            x: 0.5,
+            y: 0.5,
+            ..Default::default()
+        };
+        assert!(peer.contacts.apply_contact(&c, vp));
+        let now = peer.last_activity;
+        assert!(!peer.should_watchdog_expire(now));
+        assert!(peer.should_watchdog_expire(now + KEEPALIVE_STALE_TIMEOUT));
+
+        peer.consecutive_keepalive_failures = MAX_KEEPALIVE_FAILURES;
+        assert!(peer.should_watchdog_expire(now));
+
+        peer.touch_activity();
+        assert!(!peer.should_watchdog_expire(peer.last_activity));
     }
 
     #[test]

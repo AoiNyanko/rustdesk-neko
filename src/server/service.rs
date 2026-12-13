@@ -257,6 +257,15 @@ impl<T: Subscriber + From<ConnInner>> ServiceTmpl<T> {
         self.0.read().unwrap().subscribes.keys().copied().collect()
     }
 
+    pub fn all_subscriber_ids(&self) -> HashSet<i32> {
+        let lock = self.0.read().unwrap();
+        lock.subscribes
+            .keys()
+            .chain(lock.new_subscribes.keys())
+            .copied()
+            .collect()
+    }
+
     pub fn send_video_frame_without(&self, msg: Message, excluded: &HashSet<i32>) -> HashSet<i32> {
         let msg = Arc::new(msg);
         let mut conn_ids = HashSet::new();

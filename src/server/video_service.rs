@@ -616,6 +616,14 @@ fn shared_explicit_initial_params(subs: &HashSet<i32>) -> Option<(u32, u32)> {
     Some((min_kbps?, min_fps?))
 }
 
+fn shared_explicit_active(subs: &HashSet<i32>) -> bool {
+    if subs.is_empty() {
+        return false;
+    }
+    let budgets = SESSION_BUDGETS.lock().unwrap();
+    subs.iter().all(|conn_id| budgets.contains_key(conn_id))
+}
+
 fn needs_amf_bitrate_recreate(is_amf: bool, init_bitrate: u32, next_bitrate: u32) -> bool {
     is_amf && next_bitrate > 0 && next_bitrate != init_bitrate
 }
@@ -1052,7 +1060,7 @@ fn run(vs: VideoService) -> ResultType<()> {
     let encoder_template = EncoderTemplate::from_capturer(&c);
     let affinity_gen = scrap::gpu_affinity::affinity_generation();
     let prefer_i444 = Encoder::prefer_i444();
-    let initial_subs = sp.subscriber_ids();
+    let initial_subs = sp.all_subscriber_ids();
     let initial_explicit_bitrate =
         if let Some((init_kbps, init_fps)) = shared_explicit_initial_params(&initial_subs) {
             target_fps = init_fps;
@@ -1111,7 +1119,7 @@ fn run(vs: VideoService) -> ResultType<()> {
         let mut budgets = SESSION_BUDGETS.lock().unwrap();
         for conn_id in &initial_subs {
             if let Some(budget) = budgets.get_mut(conn_id) {
-                budget.commit_applied_bitrate(applied);
+                budget.commit_initial_bitrate(applied);
             }
         }
     }
@@ -1184,6 +1192,7 @@ fn run(vs: VideoService) -> ResultType<()> {
     while sp.ok() {
         #[cfg(windows)]
         check_uac_switch(c.privacy_mode_id, c._capturer_privacy_mode_id)?;
+        let skip_legacy_rate = shared_explicit_active(&sp.all_subscriber_ids());
         check_qos(
             &mut encoder,
             &mut quality,
@@ -1193,6 +1202,7 @@ fn run(vs: VideoService) -> ResultType<()> {
             &mut send_counter,
             &mut second_instant,
             &sp.name(),
+            skip_legacy_rate,
         )?;
         // On macOS, a refresh here would destroy a hardware encoder that has been fed a frame but
         // not yet produced its first packet, restarting the warm-up forever. Defer until it has;
@@ -1273,7 +1283,7 @@ fn run(vs: VideoService) -> ResultType<()> {
         let do_shared_recreate = shared_recreate_needed
             && shared_last_recreate.elapsed() >= ENCODER_RECONFIG_RECREATE_COOLDOWN;
         if need_in_place_refresh || do_shared_recreate {
-            let subs = sp.subscriber_ids();
+            let subs = sp.all_subscriber_ids();
             let refresh_explicit_bitrate =
                 if let Some((init_kbps, init_fps)) = shared_explicit_initial_params(&subs) {
                     target_fps = init_fps;
@@ -1318,7 +1328,7 @@ fn run(vs: VideoService) -> ResultType<()> {
                         let mut budgets = SESSION_BUDGETS.lock().unwrap();
                         for conn_id in &subs {
                             if let Some(budget) = budgets.get_mut(conn_id) {
-                                budget.commit_applied_bitrate(applied);
+                                budget.commit_initial_bitrate(applied);
                             }
                         }
                     }
@@ -3570,6 +3580,8 @@ pub fn set_custom_video_policy(
             for (key, profile) in profiles.iter_mut() {
                 if key.conn_id == conn_id {
                     profile.customize(&policy);
+                    profile.requested_fps = profile.requested_fps.clamp(policy.min_fps, policy.max_fps);
+                    profile.encoder_budget = Some(EncoderBudget::new(profile.fec_encoder_kbps()));
                     if restart_encoder {
                         profile.generation = profile.generation.saturating_add(1);
                     }
@@ -3721,24 +3733,27 @@ fn check_qos(
     send_counter: &mut usize,
     second_instant: &mut Instant,
     name: &str,
+    skip_legacy_rate: bool,
 ) -> ResultType<()> {
     let mut video_qos = VIDEO_QOS.lock().unwrap();
-    *spf = video_qos.spf();
-    let latest_fps = video_qos.fps();
-    if *target_fps != latest_fps {
-        *target_fps = latest_fps;
-        encoder.set_fps(latest_fps);
-    }
-    if *ratio != video_qos.ratio() {
-        *ratio = video_qos.ratio();
-        if encoder.support_changing_quality() {
-            allow_err!(encoder.set_quality(*ratio));
-            video_qos.store_bitrate(encoder.bitrate());
-        } else {
-            // Now only vaapi doesn't support changing quality
-            if !video_qos.in_vbr_state() && !video_qos.latest_quality().is_custom() {
-                log::info!("switch to change quality");
-                bail!("SWITCH");
+    if !skip_legacy_rate {
+        *spf = video_qos.spf();
+        let latest_fps = video_qos.fps();
+        if *target_fps != latest_fps {
+            *target_fps = latest_fps;
+            encoder.set_fps(latest_fps);
+        }
+        if *ratio != video_qos.ratio() {
+            *ratio = video_qos.ratio();
+            if encoder.support_changing_quality() {
+                allow_err!(encoder.set_quality(*ratio));
+                video_qos.store_bitrate(encoder.bitrate());
+            } else {
+                // Now only vaapi doesn't support changing quality
+                if !video_qos.in_vbr_state() && !video_qos.latest_quality().is_custom() {
+                    log::info!("switch to change quality");
+                    bail!("SWITCH");
+                }
             }
         }
     }

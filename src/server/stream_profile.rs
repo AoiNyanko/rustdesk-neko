@@ -531,7 +531,7 @@ impl EncoderRateGuard {
     /// Returns `true` if `target_bitrate_kbps` differs significantly enough from the last
     /// applied hardware rate to justify an encoder `SetRate` call.
     pub fn should_apply_bitrate(&mut self, target_bitrate_kbps: u32) -> bool {
-        let target = target_bitrate_kbps.max(ABR_MIN_BITRATE_KBPS);
+        let target = target_bitrate_kbps.max(super::bitrate_policy::MIN_BITRATE_KBPS);
         if self.applied_bitrate_kbps == 0 {
             self.applied_bitrate_kbps = target;
             return true;
