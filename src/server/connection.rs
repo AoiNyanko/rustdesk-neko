@@ -485,6 +485,7 @@ pub struct Connection<'a> {
     media_codec: HashMap<i32, (scrap::CodecFormat, i32, i32)>,
     media_codec_generation: HashMap<i32, i64>,
     media_transport_sampler: Option<crate::stream_transport::TransportStatsSampler>,
+    last_downlink_raw_loss_ppm: u32,
     migration_rx: Option<oneshot::Receiver<MigratedTransport>>,
     _migrated_keepalive: Option<oneshot::Sender<()>>,
     services_subed: bool,
@@ -856,6 +857,7 @@ impl Connection<'_> {
             media_codec: HashMap::new(),
             media_codec_generation: HashMap::new(),
             media_transport_sampler,
+            last_downlink_raw_loss_ppm: 0,
             migration_rx: None,
             _migrated_keepalive: None,
             services_subed: false,
@@ -1403,6 +1405,7 @@ impl Connection<'_> {
                                     std::time::Instant::now(),
                                     Duration::from_millis(900),
                                 ) {
+                                    conn.last_downlink_raw_loss_ppm = stats.raw_loss_ppm;
                                     telemetry.rtt_ms = stats.rtt_ms;
                                     telemetry.jitter_ms = stats.jitter_ms;
                                     telemetry.raw_loss_ppm = stats.raw_loss_ppm;
@@ -1823,6 +1826,7 @@ impl Connection<'_> {
             drop(old_keepalive);
         });
         self.media_transport_sampler = new_sampler;
+        self.last_downlink_raw_loss_ppm = 0;
         self.media_datagram_enabled = self.media_datagram_enabled && self.media_datagrams.is_some();
         self.media_datagram_size_cap = None;
         self.media_codec.clear();
@@ -3956,11 +3960,25 @@ impl Connection<'_> {
                     telemetry.application_drop_ppm = t.application_drop_ppm;
                     telemetry.rtt_ms = t.rtt_ms;
                     telemetry.jitter_ms = t.jitter_ms;
-                    telemetry.raw_loss_ppm = t.raw_loss_ppm;
+                    // On QUIC datagram transport, `t.raw_loss_ppm` from the controller reflects
+                    // the controller->host uplink. Use the host's own downlink video sender loss
+                    // for FEC and budget control so asymmetric links see true video-direction loss.
+                    let effective_raw_loss_ppm = if let Some(sampler) = self.media_transport_sampler.as_mut() {
+                        if let Some(stats) = sampler.sample_if_due(
+                            std::time::Instant::now(),
+                            Duration::from_millis(900),
+                        ) {
+                            self.last_downlink_raw_loss_ppm = stats.raw_loss_ppm;
+                        }
+                        self.last_downlink_raw_loss_ppm
+                    } else {
+                        t.raw_loss_ppm
+                    };
+                    telemetry.raw_loss_ppm = effective_raw_loss_ppm;
                     telemetry.repaired_loss_ppm = t.repaired_loss_ppm;
                     let now_ms = self.media_clock_origin.elapsed().as_millis() as i64;
                     self.media_fec_controller.record_telemetry_ppm(
-                        t.raw_loss_ppm,
+                        effective_raw_loss_ppm,
                         t.repaired_loss_ppm,
                         t.application_drop_ppm,
                         now_ms,

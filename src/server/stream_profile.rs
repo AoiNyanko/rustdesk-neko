@@ -342,7 +342,10 @@ impl AutoTierController {
 
         // Effective unrecovered loss (repaired loss is handled by FEC and only suppresses
         // probe-up rather than slashing bitrate unnecessarily).
-        let unrecovered_loss_ppm = sample.raw_loss_ppm.max(sample.application_drop_ppm);
+        let unrecovered_loss_ppm = sample
+            .raw_loss_ppm
+            .saturating_sub(sample.repaired_loss_ppm)
+            .max(sample.application_drop_ppm);
 
         // --- Loop 1: Fast Bitrate Adaptation (Sunshine + UU UnifiedAIMD) ---
         if unrecovered_loss_ppm > EMERGENCY_LOSS_PPM

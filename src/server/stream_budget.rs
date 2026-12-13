@@ -400,7 +400,13 @@ impl SessionBudgetController {
         let ceiling = self.effective_ceiling_kbps();
         let clarity_floor = self.clarity_floor_kbps();
         let hard_floor = self.hard_floor_kbps();
-        let unrecovered_loss = sample.raw_loss_ppm.max(sample.application_drop_ppm);
+        // Effective unrecovered loss: random loss already repaired by FEC must not slash
+        // video encoder bitrate (repaired_loss_ppm is checked separately in `healthy` to
+        // avoid aggressive probe-up while FEC is actively working).
+        let unrecovered_loss = sample
+            .raw_loss_ppm
+            .saturating_sub(sample.repaired_loss_ppm)
+            .max(sample.application_drop_ppm);
 
         let severe = unrecovered_loss >= EMERGENCY_LOSS_PPM
             || sample.queue_frames >= SEVERE_QUEUE_FRAMES
@@ -629,5 +635,27 @@ mod tests {
         let mut guard = EncoderRateGuard::new(500, 60);
         assert!(guard.should_apply_bitrate(300));
         assert_eq!(guard.applied_bitrate_kbps(), 300);
+    }
+
+    #[test]
+    fn fec_repaired_random_loss_does_not_slash_video_bitrate() {
+        let policy = CustomVideoPolicy::parse("8000", "4800", "15", "60").unwrap();
+        let mut ctrl = SessionBudgetController::new(policy);
+        ctrl.set_audio_enabled(false);
+        let _ = ctrl.take_pending_bitrate();
+
+        // 12% raw UDP loss fully repaired by FEC (0% application drop, stable 39ms RTT):
+        // video bitrate stays decoupled from physical random loss.
+        for _ in 0..10 {
+            ctrl.observe_network(NetworkObservation {
+                raw_loss_ppm: 120_000,
+                repaired_loss_ppm: 120_000,
+                application_drop_ppm: 0,
+                rtt_ms: 39,
+                ..Default::default()
+            });
+        }
+        assert_eq!(ctrl.adaptive_total_kbps(), 8000);
+        assert_eq!(ctrl.state(), BudgetCongestionState::Normal);
     }
 }

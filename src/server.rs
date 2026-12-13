@@ -86,6 +86,30 @@ pub mod video_service;
 #[cfg(all(target_os = "windows", feature = "flutter"))]
 pub mod printer_service;
 
+#[derive(serde::Deserialize)]
+struct StoredCustomVideoPolicy {
+    #[serde(default = "default_stored_target_bitrate_kbps")]
+    target_bitrate_kbps: u32,
+    #[serde(default)]
+    reference_bitrate_kbps: Option<u32>,
+    #[serde(default = "default_stored_min_fps")]
+    min_fps: u32,
+    #[serde(default = "default_stored_max_fps")]
+    max_fps: u32,
+}
+
+fn default_stored_target_bitrate_kbps() -> u32 {
+    6_000
+}
+
+fn default_stored_min_fps() -> u32 {
+    15
+}
+
+fn default_stored_max_fps() -> u32 {
+    60
+}
+
 pub fn parse_custom_video_policy(
     key: &str,
     value: &str,
@@ -95,10 +119,28 @@ pub fn parse_custom_video_policy(
     }
     let trimmed = value.trim();
     if trimmed.is_empty() {
-        return Some(Ok(bitrate_policy::CustomVideoPolicy::bounded(
-            3_000, 5_000, 5, 60,
-        )
-        .unwrap_or_else(|_| unreachable!())));
+        return Some(bitrate_policy::CustomVideoPolicy::bounded(
+            6_000, 3_600, 15, 60,
+        ));
+    }
+    if trimmed.starts_with('{') {
+        let parsed: StoredCustomVideoPolicy = match serde_json::from_str(trimmed) {
+            Ok(v) => v,
+            Err(err) => {
+                return Some(Err(hbb_common::anyhow::anyhow!(
+                    "invalid custom video policy json: {err}"
+                )));
+            }
+        };
+        let reference = parsed
+            .reference_bitrate_kbps
+            .unwrap_or_else(|| 3_600u32.min(parsed.target_bitrate_kbps));
+        return Some(bitrate_policy::CustomVideoPolicy::bounded(
+            parsed.target_bitrate_kbps,
+            reference,
+            parsed.min_fps,
+            parsed.max_fps,
+        ));
     }
     let values = trimmed.split(',').collect::<Vec<_>>();
     if values.len() != 4 {
@@ -1223,5 +1265,41 @@ mod windows_gui_startup_tests {
             Some(CHILD_SUCCESS_EXIT_CODE),
             "GUI subprocess did not complete the startup assertions"
         );
+    }
+}
+
+#[cfg(test)]
+mod custom_video_policy_parse_tests {
+    use super::*;
+
+    #[test]
+    fn parses_stored_json_and_handles_upgrade_downgrade() {
+        let json = r#"{"max_fps":60,"min_fps":5,"reference_bitrate_kbps":300,"target_bitrate_kbps":500}"#;
+        let parsed = parse_custom_video_policy("custom-video-policy", json)
+            .unwrap()
+            .unwrap();
+        assert_eq!(parsed.target_bitrate_kbps, 500);
+        assert_eq!(parsed.reference_bitrate_kbps, 300);
+        assert_eq!(parsed.min_fps, 5);
+        assert_eq!(parsed.max_fps, 60);
+
+        // Unknown future fields and omitted optional fields upgrade/downgrade smoothly.
+        let future_json = r#"{"target_bitrate_kbps":12000,"future_flag":true}"#;
+        let future_parsed = parse_custom_video_policy("custom-video-policy", future_json)
+            .unwrap()
+            .unwrap();
+        assert_eq!(future_parsed.target_bitrate_kbps, 12000);
+        assert_eq!(future_parsed.reference_bitrate_kbps, 3600);
+        assert_eq!(future_parsed.min_fps, 15);
+        assert_eq!(future_parsed.max_fps, 60);
+
+        // Legacy CSV input remains supported.
+        let csv_parsed = parse_custom_video_policy("custom-video-policy", "8000,4800,10,120")
+            .unwrap()
+            .unwrap();
+        assert_eq!(csv_parsed.target_bitrate_kbps, 8000);
+        assert_eq!(csv_parsed.reference_bitrate_kbps, 4800);
+        assert_eq!(csv_parsed.min_fps, 10);
+        assert_eq!(csv_parsed.max_fps, 120);
     }
 }
