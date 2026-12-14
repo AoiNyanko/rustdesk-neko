@@ -85,7 +85,12 @@ class RawMouseInputPlugin : public flutter::Plugin {
 
   ~RawMouseInputPlugin() override {
     registrar_->UnregisterTopLevelWindowProcDelegate(window_proc_delegate_id_);
-    channel_->SetMethodCallHandler(nullptr);
+    // Do NOT call channel_->SetMethodCallHandler(nullptr) here:
+    // FlutterWindowsEngine::~FlutterWindowsEngine() detaches messenger->engine
+    // (sets it to nullptr) before destroying registered plugins, so calling
+    // FlutterDesktopMessengerSetCallback() during plugin destruction crashes
+    // with 0xC0000005 inside flutter_windows.dll. The engine already clears
+    // all channel callbacks during teardown.
     if (!Disable()) {
       OutputDebugStringW(L"rustdesk: could not release raw mouse input.\n");
     }
