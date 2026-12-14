@@ -2906,6 +2906,9 @@ pub struct AudioHandler {
     playback_status: Arc<audio_playback::AudioPlaybackStatus>,
     #[cfg(target_os = "windows")]
     playback_recovery: audio_playback_recovery::PlaybackRecovery,
+    last_frame_at: Option<Instant>,
+    last_decoded_frames: usize,
+    fec_buffer: Vec<f32>,
 }
 
 #[cfg(not(target_os = "linux"))]
@@ -3265,7 +3268,71 @@ impl AudioHandler {
             log::trace!("PulseAudio simple binding does not exists");
             return;
         }
+        let now = Instant::now();
+        let stream_rate = self.sample_rate.0.max(8000);
+        let expected_frame_ms = if self.last_decoded_frames > 0 {
+            ((self.last_decoded_frames as u64) * 1000 / (stream_rate as u64)).clamp(10, 40)
+        } else {
+            20
+        };
+        let gap_ms = self
+            .last_frame_at
+            .map(|prev| now.saturating_duration_since(prev).as_millis() as u64)
+            .unwrap_or(0);
+        let try_fec = self.last_frame_at.is_some()
+            && gap_ms >= (expected_frame_ms * 7 / 4)
+            && gap_ms <= 120;
+        self.last_frame_at = Some(now);
+        let channels = self.channels;
+        let sample_rate_out = self.sample_rate.1;
+        #[cfg(not(target_os = "linux"))]
+        let device_channel = self.device_channel;
+        let fec_buf = &mut self.fec_buffer;
+        let mut last_frames = self.last_decoded_frames;
+        let sanitize_slice = |pcm: &mut [f32]| {
+            for s in pcm.iter_mut() {
+                if !s.is_finite() {
+                    *s = 0.0;
+                } else if s.abs() > 0.98 {
+                    let excess = (s.abs() - 0.98) / 0.02;
+                    *s = s.signum() * (0.98 + 0.02 * excess.tanh());
+                }
+            }
+        };
         self.audio_decoder.as_mut().map(|(d, buffer)| {
+            if try_fec && !frame.data.is_empty() {
+                if fec_buf.len() < buffer.len() {
+                    fec_buf.resize(buffer.len(), 0.0);
+                }
+                if let Ok(fec_frames) = d.decode_float(&frame.data, fec_buf, true) {
+                    let fec_n = fec_frames * channels as usize;
+                    if fec_n > 0 && fec_n <= fec_buf.len() {
+                        sanitize_slice(&mut fec_buf[..fec_n]);
+                        #[cfg(not(target_os = "linux"))]
+                        {
+                            let config = DecodedAudioConfig {
+                                sample_rate: sample_rate_out,
+                                input_channels: channels,
+                                output_channels: device_channel,
+                            };
+                            if let Ok(output) = prepare_decoded_audio(
+                                &fec_buf[..fec_n],
+                                self.audio_resampler.as_mut(),
+                                config,
+                            ) {
+                                self.audio_buffer.append_pcm(&output);
+                            }
+                        }
+                        #[cfg(target_os = "linux")]
+                        {
+                            let data_u8 = unsafe {
+                                std::slice::from_raw_parts::<u8>(fec_buf.as_ptr() as _, fec_n * 4)
+                            };
+                            self.simple.as_mut().map(|x| x.write(data_u8));
+                        }
+                    }
+                }
+            }
             let decoded_frames = match d.decode_float(&frame.data, buffer, false) {
                 Ok(decoded_frames) => decoded_frames,
                 Err(error) => {
@@ -3273,14 +3340,15 @@ impl AudioHandler {
                     return;
                 }
             };
-            let channels = self.channels;
+            last_frames = decoded_frames;
             let n = decoded_frames * channels as usize;
+            sanitize_slice(&mut buffer[0..n]);
             #[cfg(not(target_os = "linux"))]
             {
                 let config = DecodedAudioConfig {
-                    sample_rate: self.sample_rate.1,
-                    input_channels: self.channels,
-                    output_channels: self.device_channel,
+                    sample_rate: sample_rate_out,
+                    input_channels: channels,
+                    output_channels: device_channel,
                 };
                 let buffer = match prepare_decoded_audio(
                     &buffer[0..n],
@@ -3302,6 +3370,7 @@ impl AudioHandler {
                 self.simple.as_mut().map(|x| x.write(data_u8));
             }
         });
+        self.last_decoded_frames = last_frames;
     }
 
     /// Build audio output stream for current device.
@@ -3673,6 +3742,7 @@ pub struct LoginConfigHandler {
     pub custom_fps: Arc<Mutex<Option<usize>>>,
     pub adapter_luid: Option<i64>,
     pub mark_unsupported: Vec<CodecFormat>,
+    pub audio_quality_status: String,
     pub selected_windows_session_id: Option<u32>,
     pub peer_info: Option<PeerInfo>,
     password_source: PasswordSource, // where the sent password comes from
@@ -4204,6 +4274,13 @@ impl LoginConfigHandler {
                 .or_else(|| config.options.get("custom-video-policy"))
                 .and_then(|raw| crate::server::parse_custom_video_policy("custom-video-policy", raw)?.ok());
             if let Some(policy) = saved_policy {
+                let legacy_pct =
+                    crate::server::bitrate_policy::target_kbps_to_legacy_quality_percent(
+                        policy.target_bitrate_kbps,
+                        1920,
+                        1080,
+                    );
+                msg.custom_image_quality = legacy_pct << 8;
                 let max_fps = if !allow_more && policy.max_fps > 30 {
                     30
                 } else {
@@ -4262,6 +4339,13 @@ impl LoginConfigHandler {
             msg.disable_clipboard = BoolOption::Yes.into();
         }
         msg.supported_decoding = MessageField::some(self.get_supported_decoding());
+        let peer_audio_quality = self.get_option("audio-quality");
+        let audio_req = if peer_audio_quality.is_empty() {
+            "follow".to_owned()
+        } else {
+            peer_audio_quality
+        };
+        msg.audio_quality_request = audio_req;
         Some(msg)
     }
 
@@ -4581,6 +4665,14 @@ impl LoginConfigHandler {
         // no matter if change, for update file time
         self.save_config(config);
         self.supported_encoding = pi.encoding.clone().unwrap_or_default();
+        if !pi.platform_additions.is_empty() {
+            if let Ok(additions) = serde_json::from_str::<serde_json::Value>(&pi.platform_additions)
+            {
+                if let Some(status) = additions.get("audio_quality_status") {
+                    self.audio_quality_status = status.to_string();
+                }
+            }
+        }
         log::info!("peer info supported_encoding:{:?}", self.supported_encoding);
     }
 

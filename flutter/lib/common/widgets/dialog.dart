@@ -1838,66 +1838,80 @@ void showConfirmSwitchSidesDialog(
 }
 
 customImageQualityDialog(SessionID sessionId, String id, FFI ffi) async {
-  // A new controller may talk to an older host, which ignores these optional fields.
-  // Once the host has reported its version, use the negotiated video policy only for a
-  // compatible host; otherwise retain the legacy percentage and FPS controls.
-  final peerVersion = ffi.ffiModel.pi.version;
-  final supportsPolicy =
-      peerVersion.isNotEmpty && versionCmp(peerVersion, '1.5.3') >= 0;
-  if (supportsPolicy) {
-    final raw = await bind.sessionGetOption(
-        sessionId: sessionId, arg: kOptionCustomVideoPolicy);
-    final initial =
-        CustomVideoPolicy.tryParse(raw) ?? CustomVideoPolicy.defaults();
-    var policy = initial;
-    var error = '';
-    Future<void> onChanged(CustomVideoPolicy next) async {
-      policy = next;
-      error = '';
-      try {
-        final message = await bind.sessionSetCustomVideoPolicy(
-            sessionId: sessionId, json: jsonEncode(next.toJson()));
-        if (message.isNotEmpty) error = message;
-      } catch (value) {
-        error = value.toString();
-      }
-    }
+  // Use our unified custom video policy UI for both modified and upstream/legacy hosts.
+  // For legacy hosts that do not advertise `custom_video_policy`, Advanced (reference bitrate
+  // and min FPS) is greyed out and the header shows `[传统客户端 <X%> 码率]` (capped at 2000%),
+  // while the wire message carries both the new policy and the converted legacy percentage + FPS.
+  final supportsPolicy = ffi.ffiModel.pi.features.customVideoPolicy;
+  final activeDisplay = ffi.ffiModel.pi.tryGetDisplayIfNotAllDisplay();
+  final remoteWidth = (activeDisplay?.width ?? 0) > 0 ? activeDisplay!.width : 1920;
+  final remoteHeight = (activeDisplay?.height ?? 0) > 0 ? activeDisplay!.height : 1080;
 
-    final close = dialogButton('Close', onPressed: () async {
+  final raw = await bind.sessionGetOption(
+      sessionId: sessionId, arg: kOptionCustomVideoPolicy);
+  final initial =
+      CustomVideoPolicy.tryParse(raw) ?? CustomVideoPolicy.defaults();
+  var policy = initial;
+  var error = '';
+  Future<void> onChanged(CustomVideoPolicy next) async {
+    policy = next;
+    error = '';
+    try {
+      final payload = Map<String, dynamic>.from(next.toJson())
+        ..['remote_width'] = remoteWidth
+        ..['remote_height'] = remoteHeight;
       final message = await bind.sessionSetCustomVideoPolicy(
-          sessionId: sessionId, json: jsonEncode(policy.toJson()));
-      if (message.isNotEmpty) {
-        BotToast.showText(text: message, contentColor: Colors.red);
-        return;
-      }
-      ffi.dialogManager.dismissAll();
-    });
-    final content = StatefulBuilder(
-      builder: (context, setState) => Column(
-        mainAxisSize: MainAxisSize.min,
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          Text(translate('custom-policy-units-tip'),
-              style:
-                  TextStyle(fontSize: 12, color: Theme.of(context).hintColor)),
-          customVideoPolicyWidget(
-            policy,
-            (next) async {
-              await onChanged(next);
-              setState(() {});
-            },
-            onDraftChanged: (next) {
-              policy = next;
-            },
-            error: error,
-          ),
-          if (!supportsPolicy) Text(translate('custom-policy-legacy-host-tip')),
-        ],
-      ),
-    );
-    msgBoxCommon(ffi.dialogManager, 'Custom Image Quality', content, [close]);
-    return;
+          sessionId: sessionId, json: jsonEncode(payload));
+      if (message.isNotEmpty) error = message;
+    } catch (value) {
+      error = value.toString();
+    }
   }
+
+  final close = dialogButton('Close', onPressed: () async {
+    final payload = Map<String, dynamic>.from(policy.toJson())
+      ..['remote_width'] = remoteWidth
+      ..['remote_height'] = remoteHeight;
+    final message = await bind.sessionSetCustomVideoPolicy(
+        sessionId: sessionId, json: jsonEncode(payload));
+    if (message.isNotEmpty) {
+      BotToast.showText(text: message, contentColor: Colors.red);
+      return;
+    }
+    ffi.dialogManager.dismissAll();
+  });
+  final content = StatefulBuilder(
+    builder: (context, setState) => Column(
+      mainAxisSize: MainAxisSize.min,
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        Text(translate('custom-policy-units-tip'),
+            style:
+                TextStyle(fontSize: 12, color: Theme.of(context).hintColor)),
+        customVideoPolicyWidget(
+          policy,
+          (next) async {
+            await onChanged(next);
+            setState(() {});
+          },
+          onDraftChanged: (next) {
+            policy = next;
+          },
+          error: error,
+          legacyHost: !supportsPolicy,
+          remoteWidth: remoteWidth,
+          remoteHeight: remoteHeight,
+        ),
+      ],
+    ),
+  );
+  msgBoxCommon(ffi.dialogManager, 'Custom Image Quality', content, [close]);
+  return;
+}
+
+// Retained only as a helper reference for legacy percentage-only callers.
+// ignore: unused_element
+_legacyCustomImageQualityDialogUnused(SessionID sessionId, String id, FFI ffi) async {
   double initQuality = kDefaultQuality;
   double initFps = kDefaultFps;
   bool qualitySet = false;

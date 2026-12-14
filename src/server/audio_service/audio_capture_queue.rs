@@ -1,9 +1,9 @@
-use super::{send_f32, GenericService};
+use super::{send_f32, AudioQualityTier, GenericService};
 use hbb_common::{
     anyhow::{bail, Context, Result},
     log,
 };
-use magnum_opus::{Application::LowDelay, Channels, Encoder};
+use magnum_opus::{Channels, Encoder};
 use std::{
     collections::VecDeque,
     sync::{
@@ -86,6 +86,7 @@ pub(super) struct CaptureEncoderConfig {
     pub(super) sample_rate: u32,
     pub(super) encode_channel: Channels,
     pub(super) max_packet_samples: usize,
+    pub(super) tier: AudioQualityTier,
 }
 
 pub(super) struct CaptureEncoderWorker {
@@ -269,7 +270,9 @@ pub(super) fn start_capture_encoder(
     service: GenericService,
 ) -> Result<(CapturePcmSender, CaptureEncoderWorker)> {
     let (sender, receiver) = new_pcm_handoff(CAPTURE_PCM_QUEUE_PACKETS, config.max_packet_samples)?;
-    let encoder = Encoder::new(config.sample_rate, config.encode_channel, LowDelay)?;
+    let encoder = config
+        .tier
+        .build_encoder(config.sample_rate, config.encode_channel)?;
     let stop = Arc::new(AtomicBool::new(false));
     let context = CaptureEncoderContext {
         receiver,

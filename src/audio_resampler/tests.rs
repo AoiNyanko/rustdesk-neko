@@ -1,4 +1,6 @@
-use super::{AudioResampler, AudioResamplerConfig, FixedFrameAudioResampler};
+use super::{
+    AudioResampler, AudioResamplerConfig, AudioResamplerQuality, FixedFrameAudioResampler,
+};
 
 const INPUT_RATE: u32 = 24_000;
 const OUTPUT_RATE: u32 = 48_000;
@@ -8,7 +10,8 @@ const CHUNK_COUNT: usize = 4;
 const TONE_FREQUENCY_HZ: f32 = 997.0;
 const TONE_AMPLITUDE: f32 = 0.5;
 const MAX_BOUNDARY_RESIDUAL: f32 = 0.02;
-const LOOK_AHEAD_OUTPUT_FRAMES: usize = 1;
+const LINEAR_LOOK_AHEAD_OUTPUT_FRAMES: usize = 1;
+const SINC_LOOK_AHEAD_OUTPUT_FRAMES: usize = 32; // 16 input-frame half-tap window * (48k / 24k)
 const UNEVEN_CHUNK_FRAMES: usize = 73;
 const MONO_CHANNELS: u16 = 1;
 const UNIT_RATE: u32 = 1;
@@ -58,15 +61,18 @@ fn stereo_config() -> AudioResamplerConfig {
 }
 
 #[test]
-fn preserves_decoded_packet_continuity_and_output_ratio() {
+fn preserves_decoded_packet_continuity_and_output_ratio_linear() {
     let input = stereo_tone(CHUNK_FRAMES * CHUNK_COUNT);
-    let mut whole_resampler = AudioResampler::new(stereo_config()).unwrap();
+    let mut whole_resampler =
+        AudioResampler::new_with_quality(stereo_config(), AudioResamplerQuality::Linear).unwrap();
     let whole_output = whole_resampler.process(&input).unwrap();
     let expected_frames = CHUNK_FRAMES * CHUNK_COUNT * OUTPUT_RATE as usize / INPUT_RATE as usize
-        - LOOK_AHEAD_OUTPUT_FRAMES;
+        - LINEAR_LOOK_AHEAD_OUTPUT_FRAMES;
 
     for chunk_frames in [CHUNK_FRAMES, UNEVEN_CHUNK_FRAMES] {
-        let mut resampler = AudioResampler::new(stereo_config()).unwrap();
+        let mut resampler =
+            AudioResampler::new_with_quality(stereo_config(), AudioResamplerQuality::Linear)
+                .unwrap();
         let output: Vec<_> = input
             .chunks(chunk_frames * CHANNELS as usize)
             .map(|chunk| resampler.process(chunk).unwrap())
@@ -74,7 +80,7 @@ fn preserves_decoded_packet_continuity_and_output_ratio() {
         let residual = maximum_boundary_residual(&output);
         assert!(
             residual <= MAX_BOUNDARY_RESIDUAL,
-            "packet boundary residual {residual} exceeded {MAX_BOUNDARY_RESIDUAL}, chunk_frames={chunk_frames}"
+            "linear packet boundary residual {residual} exceeded {MAX_BOUNDARY_RESIDUAL}, chunk_frames={chunk_frames}"
         );
         let output_frames = output.iter().map(Vec::len).sum::<usize>() / CHANNELS as usize;
         assert_eq!(output_frames, expected_frames);
@@ -83,13 +89,71 @@ fn preserves_decoded_packet_continuity_and_output_ratio() {
 }
 
 #[test]
-fn downsamples_across_packet_boundaries() {
+fn preserves_decoded_packet_continuity_and_output_ratio_sinc() {
+    let input = stereo_tone(CHUNK_FRAMES * CHUNK_COUNT);
+    let mut whole_resampler = AudioResampler::new(stereo_config()).unwrap();
+    let whole_output = whole_resampler.process(&input).unwrap();
+    let expected_frames = CHUNK_FRAMES * CHUNK_COUNT * OUTPUT_RATE as usize / INPUT_RATE as usize
+        - SINC_LOOK_AHEAD_OUTPUT_FRAMES;
+
+    for chunk_frames in [CHUNK_FRAMES, UNEVEN_CHUNK_FRAMES] {
+        let mut resampler = AudioResampler::new(stereo_config()).unwrap();
+        let output: Vec<_> = input
+            .chunks(chunk_frames * CHANNELS as usize)
+            .map(|chunk| resampler.process(chunk).unwrap())
+            .collect();
+        let non_empty: Vec<_> = output
+            .iter()
+            .filter(|chunk| chunk.len() >= CHANNELS as usize * 2)
+            .cloned()
+            .collect();
+        let residual = maximum_boundary_residual(&non_empty);
+        assert!(
+            residual <= MAX_BOUNDARY_RESIDUAL,
+            "sinc packet boundary residual {residual} exceeded {MAX_BOUNDARY_RESIDUAL}, chunk_frames={chunk_frames}"
+        );
+        let output_frames = output.iter().map(Vec::len).sum::<usize>() / CHANNELS as usize;
+        assert_eq!(output_frames, expected_frames);
+        assert_eq!(output.concat(), whole_output, "chunk_frames={chunk_frames}");
+    }
+}
+
+#[test]
+fn sinc_44100_to_48000_preserves_tone_fidelity() {
+    let config = AudioResamplerConfig {
+        input_rate: 44_100,
+        output_rate: 48_000,
+        channels: CHANNELS,
+    };
+    let input = stereo_tone_at_rate(4410, 44_100);
+    let mut resampler =
+        AudioResampler::new_with_quality(config, AudioResamplerQuality::Sinc).unwrap();
+    let output = resampler.process(&input).unwrap();
+    let out_frames = output.len() / CHANNELS as usize;
+    assert!(out_frames > 4700 && out_frames <= 4800, "out_frames={out_frames}");
+    // Check steady-state region (skipping initial/final filter transients) matches exact sine.
+    let mut max_err = 0.0f32;
+    for frame in 100..(out_frames - 100) {
+        let phase = std::f32::consts::TAU * TONE_FREQUENCY_HZ * frame as f32 / 48_000.0;
+        let expected = TONE_AMPLITUDE * phase.sin();
+        let actual = output[frame * CHANNELS as usize];
+        max_err = max_err.max((actual - expected).abs());
+    }
+    assert!(
+        max_err < 0.005,
+        "44.1k->48k Sinc tone error {max_err} exceeded 0.005"
+    );
+}
+
+#[test]
+fn downsamples_across_packet_boundaries_linear() {
     let config = AudioResamplerConfig {
         input_rate: DOUBLE_RATE,
         output_rate: UNIT_RATE,
         channels: MONO_CHANNELS,
     };
-    let mut resampler = AudioResampler::new(config).unwrap();
+    let mut resampler =
+        AudioResampler::new_with_quality(config, AudioResamplerQuality::Linear).unwrap();
     let mut output = resampler.process(&FIRST_DOWNSAMPLE_PACKET).unwrap();
     output.extend(resampler.process(&SECOND_DOWNSAMPLE_PACKET).unwrap());
 

@@ -2947,6 +2947,13 @@ pub fn main_get_common(key: String) -> String {
         }
         return serde_json::to_string(&scrap::gpu_affinity::build_affinity_snapshot())
             .unwrap_or_default();
+    } else if key == "audio-quality-status" {
+        #[cfg(not(target_os = "ios"))]
+        {
+            return crate::audio_service::host_audio_quality_status_json();
+        }
+        #[cfg(target_os = "ios")]
+        return String::new();
     } else if key == "audio-host-status" {
         #[cfg(windows)]
         {

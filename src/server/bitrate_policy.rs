@@ -4,6 +4,50 @@ pub const MIN_BITRATE_KBPS: u32 = 200;
 pub const MAX_BITRATE_KBPS: u32 = 150_000;
 pub const MIN_FPS: u32 = 5;
 pub const MAX_FPS: u32 = 240;
+pub const LEGACY_QUALITY_MIN_PERCENT: i32 = 10;
+pub const LEGACY_QUALITY_MAX_PERCENT: i32 = 2000;
+
+/// Approximates an upstream/legacy RustDesk `custom_image_quality` percentage (`10..=2000`)
+/// from a target bitrate in kb/s at the given remote display resolution.
+///
+/// Upstream RustDesk maps `percent` to `ratio = (percent * 2) / 100.0` (so `50%` is `1.0`,
+/// `2000%` is `40.0`) and computes target bitrate monotonically via `scrap::calc_legacy_bitrate`.
+/// Values above `2000%` stay clamped at `2000%` so they never exceed upstream's cap or the
+/// 12-bit `0xFFF` wire mask.
+pub fn target_kbps_to_legacy_quality_percent(target_kbps: u32, width: u32, height: u32) -> i32 {
+    let w = if width > 0 { width as usize } else { 1920 };
+    let h = if height > 0 { height as usize } else { 1080 };
+    let max_kbps = scrap::calc_legacy_bitrate(
+        w,
+        h,
+        (LEGACY_QUALITY_MAX_PERCENT * 2) as f32 / 100.0,
+        false,
+    );
+    if target_kbps >= max_kbps {
+        return LEGACY_QUALITY_MAX_PERCENT;
+    }
+    let min_kbps = scrap::calc_legacy_bitrate(
+        w,
+        h,
+        (LEGACY_QUALITY_MIN_PERCENT * 2) as f32 / 100.0,
+        false,
+    );
+    if target_kbps <= min_kbps {
+        return LEGACY_QUALITY_MIN_PERCENT;
+    }
+    let mut lo = LEGACY_QUALITY_MIN_PERCENT;
+    let mut hi = LEGACY_QUALITY_MAX_PERCENT;
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2;
+        let kbps = scrap::calc_legacy_bitrate(w, h, (mid * 2) as f32 / 100.0, false);
+        if kbps < target_kbps {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    lo.clamp(LEGACY_QUALITY_MIN_PERCENT, LEGACY_QUALITY_MAX_PERCENT)
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CustomVideoPolicy {

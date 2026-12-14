@@ -533,6 +533,33 @@ impl<T: InvokeUiSession> Session<T> {
                 return "custom video policy fields are incomplete or invalid".to_owned();
             }
         };
+        let remote_w = number("remote_width").unwrap_or(1920);
+        let remote_h = number("remote_height").unwrap_or(1080);
+        let legacy_pct = crate::server::bitrate_policy::target_kbps_to_legacy_quality_percent(
+            policy.target_bitrate_kbps,
+            remote_w,
+            remote_h,
+        );
+        let mut config = self.load_config();
+        config.image_quality = "custom".to_owned();
+        config.custom_image_quality = vec![legacy_pct];
+        config.options.insert(
+            "custom-video-policy".to_owned(),
+            serde_json::json!({
+                "target_bitrate_kbps": policy.target_bitrate_kbps,
+                "reference_bitrate_kbps": policy.reference_bitrate_kbps,
+                "min_fps": policy.min_fps,
+                "max_fps": policy.max_fps,
+            })
+            .to_string(),
+        );
+        config
+            .options
+            .insert("custom-fps".to_owned(), policy.max_fps.to_string());
+        config
+            .options
+            .insert("custom-fps-min".to_owned(), policy.min_fps.to_string());
+        self.save_config(config);
         let request = format!(
             "rustdesk-video-policy-v1|{request_id}|{}|{}|{}|{}",
             policy.target_bitrate_kbps,
@@ -540,7 +567,18 @@ impl<T: InvokeUiSession> Session<T> {
             policy.min_fps,
             policy.max_fps
         );
+        let mut video_policy = VideoPolicy::new();
+        video_policy.target_bitrate_kbps = policy.target_bitrate_kbps;
+        video_policy.reference_bitrate_kbps = policy.reference_bitrate_kbps;
+        video_policy.min_fps = policy.min_fps;
+        video_policy.max_fps = policy.max_fps;
+        video_policy.rate_control = video_policy::RateControl::CONSTRAINED_VBR.into();
+        video_policy.adaptive = true;
         let mut option = OptionMessage::new();
+        option.image_quality = ImageQuality::NotSet.into();
+        option.custom_image_quality = legacy_pct << 8;
+        option.custom_fps = policy.max_fps as _;
+        option.video_policy = hbb_common::protobuf::MessageField::some(video_policy);
         option.custom_video_policy_request = request;
         let mut misc = Misc::new();
         misc.set_option(option);
@@ -551,8 +589,14 @@ impl<T: InvokeUiSession> Session<T> {
     }
 
     pub fn save_custom_video_policy(&self, policy: crate::server::bitrate_policy::CustomVideoPolicy) {
+        let legacy_pct = crate::server::bitrate_policy::target_kbps_to_legacy_quality_percent(
+            policy.target_bitrate_kbps,
+            1920,
+            1080,
+        );
         let mut config = self.load_config();
         config.image_quality = "custom".to_owned();
+        config.custom_image_quality = vec![legacy_pct];
         config.options.insert(
             "custom-video-policy".to_owned(),
             serde_json::json!({
@@ -580,6 +624,8 @@ impl<T: InvokeUiSession> Session<T> {
         video_policy.adaptive = true;
         let mut option = OptionMessage::new();
         option.image_quality = ImageQuality::NotSet.into();
+        option.custom_image_quality = legacy_pct << 8;
+        option.custom_fps = policy.max_fps as _;
         option.video_policy = hbb_common::protobuf::MessageField::some(video_policy);
         let mut misc = Misc::new();
         misc.set_option(option);
@@ -757,6 +803,9 @@ impl<T: InvokeUiSession> Session<T> {
         if k.eq("remote_dir") {
             return self.lc.read().unwrap().get_remote_dir();
         }
+        if k.eq("audio-quality-status") {
+            return self.lc.read().unwrap().audio_quality_status.clone();
+        }
         if k.eq("stream-profile-session") {
             return self
                 .lc
@@ -780,6 +829,29 @@ impl<T: InvokeUiSession> Session<T> {
             } else {
                 log::warn!("Invalid custom video policy");
             }
+            return;
+        }
+        if k.eq("audio-quality") {
+            let trimmed = v.trim().to_owned();
+            let req = if trimmed.is_empty() || trimmed == "follow" {
+                "follow".to_owned()
+            } else {
+                trimmed.clone()
+            };
+            let mut config = self.load_config();
+            if req == "follow" {
+                config.options.remove("audio-quality");
+            } else {
+                config.options.insert("audio-quality".to_owned(), req.clone());
+            }
+            self.save_config(config);
+            let mut option = OptionMessage::new();
+            option.audio_quality_request = req;
+            let mut misc = Misc::new();
+            misc.set_option(option);
+            let mut msg = Message::new();
+            msg.set_misc(misc);
+            self.send(Data::Message(msg));
             return;
         }
         if k.eq("hot-switch-transport") {

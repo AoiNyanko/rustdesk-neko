@@ -3389,6 +3389,10 @@ impl<T: InvokeUiSession> Remote<T> {
                         log::info!("remote accepted stream config: display={} size={}x{}", config.display, config.width, config.height);
                     }
                     Some(misc::Union::Option(option)) => {
+                        if !option.audio_quality_status.is_empty() {
+                            self.handler.lc.write().unwrap().audio_quality_status =
+                                option.audio_quality_status.clone();
+                        }
                         if let Some(reply) = option.custom_video_policy_reply.as_ref() {
                             let source = match reply.source.enum_value_or(VideoBudgetSource::VIDEO_BUDGET_SOURCE_UNKNOWN) {
                                 VideoBudgetSource::VIDEO_BUDGET_SOURCE_REFERENCE => "reference",

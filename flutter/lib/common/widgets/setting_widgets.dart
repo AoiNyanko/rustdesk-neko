@@ -592,12 +592,18 @@ Widget customVideoPolicyWidget(
   ValueChanged<CustomVideoPolicy> onChanged, {
   ValueChanged<CustomVideoPolicy>? onDraftChanged,
   String? error,
+  bool legacyHost = false,
+  int remoteWidth = 1920,
+  int remoteHeight = 1080,
 }) =>
     CustomVideoPolicyEditor(
       initial: initial,
       onChanged: onChanged,
       onDraftChanged: onDraftChanged,
       error: error,
+      legacyHost: legacyHost,
+      remoteWidth: remoteWidth,
+      remoteHeight: remoteHeight,
     );
 
 class CustomVideoPolicyEditor extends StatefulWidget {
@@ -605,6 +611,9 @@ class CustomVideoPolicyEditor extends StatefulWidget {
   final ValueChanged<CustomVideoPolicy> onChanged;
   final ValueChanged<CustomVideoPolicy>? onDraftChanged;
   final String? error;
+  final bool legacyHost;
+  final int remoteWidth;
+  final int remoteHeight;
 
   const CustomVideoPolicyEditor({
     Key? key,
@@ -612,6 +621,9 @@ class CustomVideoPolicyEditor extends StatefulWidget {
     required this.onChanged,
     this.onDraftChanged,
     this.error,
+    this.legacyHost = false,
+    this.remoteWidth = 1920,
+    this.remoteHeight = 1080,
   }) : super(key: key);
 
   @override
@@ -958,6 +970,14 @@ class _CustomVideoPolicyEditorState extends State<CustomVideoPolicyEditor> {
         (_moreFps ? kMaxCustomFps : kNormalMaxFps).toDouble();
     final fpsStep = _moreFps ? kMoreFpsStep : kNormalFpsStep;
 
+    final legacyPct = widget.legacyHost
+        ? legacyBitratePercentForKbps(
+            _target,
+            width: widget.remoteWidth,
+            height: widget.remoteHeight,
+          )
+        : null;
+
     return Column(
       mainAxisSize: MainAxisSize.min,
       crossAxisAlignment: CrossAxisAlignment.start,
@@ -966,6 +986,26 @@ class _CustomVideoPolicyEditorState extends State<CustomVideoPolicyEditor> {
           label: 'Target bitrate (kb/s)',
           badge:
               '${_formatKbps(_target)} · ${_moreBitrate ? '0.5–25 / 25–150M' : '0.5–25 / 25–85M'}',
+          headerTrailing: legacyPct != null
+              ? Container(
+                  padding:
+                      const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
+                  decoration: BoxDecoration(
+                    color: Theme.of(context)
+                        .colorScheme
+                        .surfaceVariant
+                        .withOpacity(0.75),
+                    borderRadius: BorderRadius.circular(4),
+                  ),
+                  child: Text(
+                    '[传统客户端 $legacyPct% 码率]',
+                    style: TextStyle(
+                      fontSize: 11,
+                      color: Theme.of(context).hintColor,
+                    ),
+                  ),
+                )
+              : null,
           sliderValue: bitrateToSliderPos(_target, more: _moreBitrate),
           sliderMin: 0.0,
           sliderMax: 1.0,
@@ -1029,89 +1069,97 @@ class _CustomVideoPolicyEditorState extends State<CustomVideoPolicyEditor> {
           },
         ),
         const SizedBox(height: 6),
-        Theme(
-          data: Theme.of(context).copyWith(dividerColor: Colors.transparent),
-          child: ExpansionTile(
-            tilePadding: EdgeInsets.zero,
-            childrenPadding: const EdgeInsets.only(bottom: 4),
-            dense: true,
-            title: Text(
-              '${translate('Advanced')}  (${_formatKbps(_reference)} · ≥$_minFps FPS)',
-              style: TextStyle(
-                fontSize: 13,
-                color: Theme.of(context).hintColor,
-              ),
-            ),
-            children: [
-              _buildSliderControl(
-                label: 'Reference bitrate (kb/s)',
-                badge: _formatKbps(_reference),
-                headerTrailing: InkWell(
-                  onTap: () => _setFollowTargetBitrate(!_followTargetBitrate),
-                  borderRadius: BorderRadius.circular(4),
-                  child: Row(
-                    mainAxisSize: MainAxisSize.min,
-                    children: [
-                      Checkbox(
-                        value: _followTargetBitrate,
-                        visualDensity: VisualDensity.compact,
-                        materialTapTargetSize: MaterialTapTargetSize.shrinkWrap,
-                        onChanged: (v) {
-                          if (v != null) _setFollowTargetBitrate(v);
-                        },
-                      ),
-                      Text(
-                        translate('Follow target bitrate'),
-                        style: const TextStyle(fontSize: 12),
-                      ),
-                    ],
+        IgnorePointer(
+          ignoring: widget.legacyHost,
+          child: Opacity(
+            opacity: widget.legacyHost ? 0.42 : 1.0,
+            child: Theme(
+              data: Theme.of(context).copyWith(dividerColor: Colors.transparent),
+              child: ExpansionTile(
+                tilePadding: EdgeInsets.zero,
+                childrenPadding: const EdgeInsets.only(bottom: 4),
+                dense: true,
+                title: Text(
+                  '${translate('Advanced')}  (${_formatKbps(_reference)} · ≥$_minFps FPS)',
+                  style: TextStyle(
+                    fontSize: 13,
+                    color: Theme.of(context).hintColor,
                   ),
                 ),
-                sliderValue: _reference.toDouble(),
-                sliderMin: kMinCustomBitrateKbps.toDouble(),
-                sliderMax: _target.toDouble(),
-                onSlide: (v) => _setReference(
-                  snapCustomSliderValue(v, kMinCustomBitrateKbps, _target),
-                ),
-                onSlideEnd: (v) => _setReference(
-                  snapCustomSliderValue(v, kMinCustomBitrateKbps, _target),
-                  commit: true,
-                ),
-                controller: _refCtrl,
-                focusNode: _refFocus,
-                suffix: 'kb/s',
-                inputWidth: 118,
-                onTextLive: (v) {
-                  if (v >= kMinCustomBitrateKbps && v <= _target) {
-                    _setReference(v, fromText: true);
-                  }
-                },
-                onTextCommit: (v) => _setReference(v, commit: true),
+                children: [
+                  _buildSliderControl(
+                    label: 'Reference bitrate (kb/s)',
+                    badge: _formatKbps(_reference),
+                    headerTrailing: InkWell(
+                      onTap: () =>
+                          _setFollowTargetBitrate(!_followTargetBitrate),
+                      borderRadius: BorderRadius.circular(4),
+                      child: Row(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          Checkbox(
+                            value: _followTargetBitrate,
+                            visualDensity: VisualDensity.compact,
+                            materialTapTargetSize:
+                                MaterialTapTargetSize.shrinkWrap,
+                            onChanged: (v) {
+                              if (v != null) _setFollowTargetBitrate(v);
+                            },
+                          ),
+                          Text(
+                            translate('Follow target bitrate'),
+                            style: const TextStyle(fontSize: 12),
+                          ),
+                        ],
+                      ),
+                    ),
+                    sliderValue: _reference.toDouble(),
+                    sliderMin: kMinCustomBitrateKbps.toDouble(),
+                    sliderMax: _target.toDouble(),
+                    onSlide: (v) => _setReference(
+                      snapCustomSliderValue(v, kMinCustomBitrateKbps, _target),
+                    ),
+                    onSlideEnd: (v) => _setReference(
+                      snapCustomSliderValue(v, kMinCustomBitrateKbps, _target),
+                      commit: true,
+                    ),
+                    controller: _refCtrl,
+                    focusNode: _refFocus,
+                    suffix: 'kb/s',
+                    inputWidth: 118,
+                    onTextLive: (v) {
+                      if (v >= kMinCustomBitrateKbps && v <= _target) {
+                        _setReference(v, fromText: true);
+                      }
+                    },
+                    onTextCommit: (v) => _setReference(v, commit: true),
+                  ),
+                  _buildSliderControl(
+                    label: 'Minimum FPS',
+                    sliderValue: _minFps.toDouble(),
+                    sliderMin: kMinCustomFps.toDouble(),
+                    sliderMax: _maxFps.toDouble(),
+                    onSlide: (v) => _setMinFps(
+                      snapToStep(v, kMinCustomFps, _maxFps, 1),
+                    ),
+                    onSlideEnd: (v) => _setMinFps(
+                      snapToStep(v, kMinCustomFps, _maxFps, 1),
+                      commit: true,
+                    ),
+                    controller: _minFpsCtrl,
+                    focusNode: _minFpsFocus,
+                    suffix: 'FPS',
+                    inputWidth: 112,
+                    onTextLive: (v) {
+                      if (v >= kMinCustomFps && v <= _maxFps) {
+                        _setMinFps(v, fromText: true);
+                      }
+                    },
+                    onTextCommit: (v) => _setMinFps(v, commit: true),
+                  ),
+                ],
               ),
-              _buildSliderControl(
-                label: 'Minimum FPS',
-                sliderValue: _minFps.toDouble(),
-                sliderMin: kMinCustomFps.toDouble(),
-                sliderMax: _maxFps.toDouble(),
-                onSlide: (v) => _setMinFps(
-                  snapToStep(v, kMinCustomFps, _maxFps, 1),
-                ),
-                onSlideEnd: (v) => _setMinFps(
-                  snapToStep(v, kMinCustomFps, _maxFps, 1),
-                  commit: true,
-                ),
-                controller: _minFpsCtrl,
-                focusNode: _minFpsFocus,
-                suffix: 'FPS',
-                inputWidth: 112,
-                onTextLive: (v) {
-                  if (v >= kMinCustomFps && v <= _maxFps) {
-                    _setMinFps(v, fromText: true);
-                  }
-                },
-                onTextCommit: (v) => _setMinFps(v, commit: true),
-              ),
-            ],
+            ),
           ),
         ),
         if (widget.error != null && widget.error!.isNotEmpty)
@@ -1162,3 +1210,74 @@ int customBitrateStep(int kbps) {
 
 String _formatKbps(int kbps) =>
     kbps >= 1000 ? '${(kbps / 1000).toStringAsFixed(1)} Mb/s' : '$kbps kb/s';
+
+int _legacyBaseBitrate(int width, int height) {
+  const presets = [
+    [640, 480, 400],
+    [800, 600, 500],
+    [1024, 768, 800],
+    [1280, 720, 1000],
+    [1366, 768, 1100],
+    [1440, 900, 1300],
+    [1600, 900, 1500],
+    [1920, 1080, 2073],
+    [2048, 1080, 2200],
+    [2560, 1440, 3000],
+    [3440, 1440, 4000],
+    [3840, 2160, 5000],
+    [7680, 4320, 12000],
+  ];
+  final w = width > 0 ? width : 1920;
+  final h = height > 0 ? height : 1080;
+  final pixels = w * h;
+  var bestPixels = 1920 * 1080;
+  var bestBitrate = 2073;
+  var bestDiff = (bestPixels - pixels).abs();
+  for (final p in presets) {
+    final pp = p[0] * p[1];
+    final diff = (pp - pixels).abs();
+    if (diff < bestDiff) {
+      bestDiff = diff;
+      bestPixels = pp;
+      bestBitrate = p[2];
+    }
+  }
+  return (bestBitrate * (pixels / bestPixels)).round();
+}
+
+int _calcLegacyBitrateKbps(int width, int height, double ratio) {
+  final base = _legacyBaseBitrate(width, height) * ratio;
+  const threshold = 2000.0;
+  const decayRate = 0.001;
+  final factor = base > threshold
+      ? 1.0 + 0.5 / (1.0 + (base - threshold) * decayRate)
+      : 1.5;
+  return (base * factor).floor();
+}
+
+int legacyBitratePercentForKbps(
+  int targetKbps, {
+  int width = 1920,
+  int height = 1080,
+}) {
+  const minPct = 10;
+  const maxPct = 2000;
+  if (targetKbps >= _calcLegacyBitrateKbps(width, height, maxPct * 2 / 100.0)) {
+    return maxPct;
+  }
+  if (targetKbps <= _calcLegacyBitrateKbps(width, height, minPct * 2 / 100.0)) {
+    return minPct;
+  }
+  var lo = minPct;
+  var hi = maxPct;
+  while (lo < hi) {
+    final mid = lo + ((hi - lo) >> 1);
+    final kbps = _calcLegacyBitrateKbps(width, height, mid * 2 / 100.0);
+    if (kbps < targetKbps) {
+      lo = mid + 1;
+    } else {
+      hi = mid;
+    }
+  }
+  return lo.clamp(minPct, maxPct);
+}

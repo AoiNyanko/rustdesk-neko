@@ -15,17 +15,319 @@
 use super::*;
 #[cfg(not(any(target_os = "linux", target_os = "android")))]
 use hbb_common::anyhow::anyhow;
-#[cfg(any(target_os = "linux", target_os = "android"))]
-use magnum_opus::Application::LowDelay;
-use magnum_opus::{Channels::*, Encoder};
+use magnum_opus::{Application, Bitrate, Channels::*, Encoder};
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 pub const NAME: &'static str = "audio";
 pub const AUDIO_DATA_SIZE_U8: usize = 960 * 4; // 10ms in 48000 stereo
 static RESTARTING: AtomicBool = AtomicBool::new(false);
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum AudioQualityTier {
+    Legacy = 0,
+    OpusLow = 1,
+    OpusMedium = 2,
+    OpusHigh = 3,
+    OpusMax = 4,
+}
+
+impl Default for AudioQualityTier {
+    fn default() -> Self {
+        Self::OpusMedium
+    }
+}
+
+impl AudioQualityTier {
+    pub fn from_key(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "legacy" | "traditional" | "rustdesk-legacy" => Some(Self::Legacy),
+            "opus-low" | "low" => Some(Self::OpusLow),
+            "opus-medium" | "medium" | "balanced" | "default" => Some(Self::OpusMedium),
+            "opus-high" | "high" => Some(Self::OpusHigh),
+            "opus-max" | "max" | "ultra" => Some(Self::OpusMax),
+            _ => None,
+        }
+    }
+
+    pub fn as_key(self) -> &'static str {
+        match self {
+            Self::Legacy => "legacy",
+            Self::OpusLow => "opus-low",
+            Self::OpusMedium => "opus-medium",
+            Self::OpusHigh => "opus-high",
+            Self::OpusMax => "opus-max",
+        }
+    }
+
+    pub fn packets_per_second(self) -> usize {
+        match self {
+            Self::Legacy => 100, // 10 ms
+            _ => 50,             // 20 ms
+        }
+    }
+
+    pub fn frame_ms(self) -> u32 {
+        match self {
+            Self::Legacy => 10,
+            _ => 20,
+        }
+    }
+
+    pub fn bitrate_kbps(self) -> u32 {
+        match self {
+            Self::Legacy => 64,
+            Self::OpusLow => 96,
+            Self::OpusMedium => 192,
+            Self::OpusHigh => 384,
+            Self::OpusMax => 510,
+        }
+    }
+
+    pub fn fec_enabled(self) -> bool {
+        !matches!(self, Self::Legacy)
+    }
+
+    pub fn resampler_quality(self) -> crate::audio_resampler::AudioResamplerQuality {
+        match self {
+            Self::Legacy => crate::audio_resampler::AudioResamplerQuality::Linear,
+            _ => crate::audio_resampler::AudioResamplerQuality::Sinc,
+        }
+    }
+
+    pub fn encode_sample_rate(self, input_rate: u32) -> u32 {
+        if matches!(self, Self::Legacy) {
+            if input_rate < 12000 {
+                8000
+            } else if input_rate < 16000 {
+                12000
+            } else if input_rate < 24000 {
+                16000
+            } else if input_rate < 48000 {
+                24000
+            } else {
+                48000
+            }
+        } else {
+            // Never downsample 44.1 kHz (or any >24 kHz audio) down to 24 kHz:
+            // Opus Fullband native 48 kHz preserves full 20 Hz - 20 kHz spectrum.
+            if input_rate <= 8000 {
+                8000
+            } else if input_rate <= 12000 {
+                12000
+            } else if input_rate <= 16000 {
+                16000
+            } else if input_rate <= 24000 {
+                24000
+            } else {
+                48000
+            }
+        }
+    }
+
+    pub fn application(self) -> Application {
+        match self {
+            Self::Legacy | Self::OpusLow => Application::LowDelay,
+            Self::OpusMedium | Self::OpusHigh | Self::OpusMax => Application::Audio,
+        }
+    }
+
+    pub fn codec_label(self) -> &'static str {
+        match self {
+            Self::Legacy => "Opus LowDelay",
+            Self::OpusLow => "Opus LowDelay + FEC",
+            Self::OpusMedium => "Opus Audio + FEC",
+            Self::OpusHigh | Self::OpusMax => "Opus Audio (C10) + FEC",
+        }
+    }
+
+    pub fn build_encoder(self, sample_rate: u32, channels: magnum_opus::Channels) -> ResultType<Encoder> {
+        let mut encoder = Encoder::new(sample_rate, channels, self.application())?;
+        match self {
+            Self::Legacy => {}
+            Self::OpusLow => {
+                let _ = encoder.set_bitrate(Bitrate::Bits(96_000));
+                let _ = encoder.set_vbr(true);
+                let _ = encoder.set_inband_fec(true);
+                let _ = encoder.set_packet_loss_perc(10);
+                let _ = encoder.set_dtx(false);
+            }
+            Self::OpusMedium => {
+                let _ = encoder.set_bitrate(Bitrate::Bits(192_000));
+                let _ = encoder.set_vbr(true);
+                let _ = encoder.set_inband_fec(true);
+                let _ = encoder.set_packet_loss_perc(8);
+                let _ = encoder.set_dtx(false);
+            }
+            Self::OpusHigh => {
+                let _ = encoder.set_bitrate(Bitrate::Bits(384_000));
+                let _ = encoder.set_vbr(true);
+                let _ = encoder.set_inband_fec(true);
+                let _ = encoder.set_packet_loss_perc(5);
+                let _ = encoder.set_dtx(false);
+            }
+            Self::OpusMax => {
+                let _ = encoder.set_bitrate(Bitrate::Max);
+                let _ = encoder.set_vbr(true);
+                let _ = encoder.set_inband_fec(true);
+                let _ = encoder.set_packet_loss_perc(5);
+                let _ = encoder.set_dtx(false);
+            }
+        }
+        Ok(encoder)
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+struct AudioRuntimeSnapshot {
+    input_sample_rate: u32,
+    encode_sample_rate: u32,
+    channels: u16,
+    resampler: &'static str,
+    active_tier: AudioQualityTier,
+    running: bool,
+}
+
 lazy_static::lazy_static! {
     static ref VOICE_CALL_INPUT_DEVICE: Arc::<Mutex::<Option<String>>> = Default::default();
+    static ref CONTROLLER_AUDIO_TIERS: Mutex<HashMap<i32, AudioQualityTier>> = Default::default();
+    static ref AUDIO_RUNTIME_SNAPSHOT: Mutex<AudioRuntimeSnapshot> = Default::default();
+}
+
+pub fn host_audio_quality_tier() -> AudioQualityTier {
+    let raw = Config::get_option("audio-quality");
+    AudioQualityTier::from_key(&raw).unwrap_or_default()
+}
+
+pub fn effective_audio_quality_tier() -> AudioQualityTier {
+    let host_tier = host_audio_quality_tier();
+    let max_peer = CONTROLLER_AUDIO_TIERS
+        .lock()
+        .unwrap()
+        .values()
+        .copied()
+        .max();
+    match max_peer {
+        Some(peer_tier) => host_tier.max(peer_tier),
+        None => host_tier,
+    }
+}
+
+pub fn set_controller_audio_quality(conn_id: i32, raw_request: &str) -> String {
+    let before = effective_audio_quality_tier();
+    let requested = AudioQualityTier::from_key(raw_request);
+    {
+        let mut map = CONTROLLER_AUDIO_TIERS.lock().unwrap();
+        if let Some(tier) = requested {
+            map.insert(conn_id, tier);
+        } else {
+            map.remove(&conn_id);
+        }
+    }
+    let after = effective_audio_quality_tier();
+    if after != before {
+        log::info!(
+            "Audio quality effective tier changed: {:?} -> {:?} (conn_id={}, request={:?})",
+            before,
+            after,
+            conn_id,
+            raw_request
+        );
+        restart();
+    }
+    audio_quality_status_json_for_conn(Some(conn_id))
+}
+
+pub fn remove_controller_audio_quality(conn_id: i32) {
+    let before = effective_audio_quality_tier();
+    let removed = CONTROLLER_AUDIO_TIERS.lock().unwrap().remove(&conn_id).is_some();
+    if removed {
+        let after = effective_audio_quality_tier();
+        if after != before {
+            log::info!(
+                "Audio quality effective tier changed after disconnect: {:?} -> {:?} (conn_id={})",
+                before,
+                after,
+                conn_id
+            );
+            restart();
+        }
+    }
+}
+
+pub fn audio_quality_status_json_for_conn(conn_id: Option<i32>) -> String {
+    let host_tier = host_audio_quality_tier();
+    let requested_tier = conn_id.and_then(|id| CONTROLLER_AUDIO_TIERS.lock().unwrap().get(&id).copied());
+    let effective_tier = effective_audio_quality_tier();
+    let snap = AUDIO_RUNTIME_SNAPSHOT.lock().unwrap().clone();
+    let upgraded_by_host = requested_tier
+        .map(|req| host_tier > req && effective_tier >= host_tier)
+        .unwrap_or(false);
+    let upgraded_by_controller = requested_tier
+        .map(|req| req > host_tier && effective_tier == req)
+        .unwrap_or(false);
+    let upgraded_by_other_peer = requested_tier
+        .map(|req| effective_tier > host_tier && effective_tier > req)
+        .unwrap_or(effective_tier > host_tier);
+    let resampler = if snap.running {
+        snap.resampler
+    } else if matches!(effective_tier, AudioQualityTier::Legacy) {
+        "linear"
+    } else {
+        "sinc"
+    };
+    serde_json::json!({
+        "host_tier": host_tier.as_key(),
+        "requested_tier": requested_tier.map(|t| t.as_key()).unwrap_or("follow"),
+        "effective_tier": effective_tier.as_key(),
+        "upgraded_by_host": upgraded_by_host,
+        "upgraded_by_controller": upgraded_by_controller,
+        "upgraded_by_other_peer": upgraded_by_other_peer,
+        "input_sample_rate": snap.input_sample_rate,
+        "encode_sample_rate": if snap.encode_sample_rate > 0 { snap.encode_sample_rate } else { 48000 },
+        "channels": if snap.channels > 0 { snap.channels } else { 2 },
+        "resampler": resampler,
+        "codec": effective_tier.codec_label(),
+        "bitrate_kbps": effective_tier.bitrate_kbps(),
+        "frame_ms": effective_tier.frame_ms(),
+        "fec": effective_tier.fec_enabled(),
+        "running": snap.running,
+    })
+    .to_string()
+}
+
+pub fn host_audio_quality_status_json() -> String {
+    audio_quality_status_json_for_conn(None)
+}
+
+fn update_runtime_snapshot(
+    input_sample_rate: u32,
+    encode_sample_rate: u32,
+    channels: u16,
+    tier: AudioQualityTier,
+    running: bool,
+) {
+    let resampler = if !running {
+        if matches!(tier, AudioQualityTier::Legacy) {
+            "linear"
+        } else {
+            "sinc"
+        }
+    } else if input_sample_rate == encode_sample_rate {
+        "direct"
+    } else if matches!(tier, AudioQualityTier::Legacy) {
+        "linear"
+    } else {
+        "sinc"
+    };
+    *AUDIO_RUNTIME_SNAPSHOT.lock().unwrap() = AudioRuntimeSnapshot {
+        input_sample_rate,
+        encode_sample_rate,
+        channels,
+        resampler,
+        active_tier: tier,
+        running,
+    };
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "android")))]
@@ -210,8 +512,6 @@ mod cpal_impl {
         static ref HOST: Host = cpal::default_host();
     }
 
-    const AUDIO_PACKETS_PER_SECOND: usize = 100;
-
     #[cfg(feature = "screencapturekit")]
     lazy_static::lazy_static! {
         static ref HOST_SCREEN_CAPTURE_KIT: Result<Host, cpal::HostUnavailable> = cpal::host_from_id(cpal::HostId::ScreenCaptureKit);
@@ -245,6 +545,8 @@ mod cpal_impl {
     impl super::service::Reset for State {
         fn reset(&mut self) {
             self.stream.take();
+            let tier = super::effective_audio_quality_tier();
+            super::update_runtime_snapshot(0, 48000, 2, tier, false);
         }
     }
 
@@ -303,6 +605,8 @@ mod cpal_impl {
         output_rate: u32,
         device_channel: u16,
         encode_channel: u16,
+        packets_per_second: usize,
+        resampler_quality: crate::audio_resampler::AudioResamplerQuality,
     }
 
     struct CaptureFrameProcessor {
@@ -316,6 +620,7 @@ mod cpal_impl {
         sender: audio_capture_queue::CapturePcmSender,
         sample_rate: u32,
         encode_channel: magnum_opus::Channels,
+        tier: AudioQualityTier,
     }
 
     impl CaptureFrameProcessor {
@@ -326,14 +631,15 @@ mod cpal_impl {
             let resampler = if config.input_rate == config.output_rate {
                 None
             } else {
-                let output_frames = config.output_rate as usize / AUDIO_PACKETS_PER_SECOND;
-                Some(crate::audio_resampler::FixedFrameAudioResampler::new(
+                let output_frames = config.output_rate as usize / config.packets_per_second;
+                Some(crate::audio_resampler::FixedFrameAudioResampler::new_with_quality(
                     crate::audio_resampler::AudioResamplerConfig {
                         input_rate: config.input_rate,
                         output_rate: config.output_rate,
                         channels: config.device_channel,
                     },
                     output_frames,
+                    config.resampler_quality,
                 )?)
             };
             Ok(Self {
@@ -341,7 +647,12 @@ mod cpal_impl {
                 resampler,
                 sender,
                 rechannel_buffer: Vec::with_capacity(
-                    capture_packet_layout(config.output_rate, config.encode_channel)?.1,
+                    capture_packet_layout(
+                        config.output_rate,
+                        config.encode_channel,
+                        config.packets_per_second,
+                    )?
+                    .1,
                 ),
             })
         }
@@ -369,11 +680,15 @@ mod cpal_impl {
         }
     }
 
-    fn capture_packet_layout(sample_rate: u32, channels: u16) -> ResultType<(usize, usize)> {
-        if sample_rate < AUDIO_PACKETS_PER_SECOND as u32 || channels == 0 {
-            bail!("Invalid audio capture layout: sample_rate={sample_rate}, channels={channels}");
+    fn capture_packet_layout(
+        sample_rate: u32,
+        channels: u16,
+        packets_per_second: usize,
+    ) -> ResultType<(usize, usize)> {
+        if sample_rate < packets_per_second as u32 || channels == 0 || packets_per_second == 0 {
+            bail!("Invalid audio capture layout: sample_rate={sample_rate}, channels={channels}, pps={packets_per_second}");
         }
-        let frames = sample_rate as usize / AUDIO_PACKETS_PER_SECOND;
+        let frames = sample_rate as usize / packets_per_second;
         let samples = frames.checked_mul(channels as usize).with_context(|| {
             format!(
                 "Audio capture frame size overflow: sample_rate={sample_rate}, channels={channels}"
@@ -489,26 +804,19 @@ mod cpal_impl {
         use cpal::SampleFormat::*;
         let (device, config) = get_device()?;
         let sp = sp.clone();
+        let tier = super::effective_audio_quality_tier();
+        let pps = tier.packets_per_second();
         // Sample rate must be one of 8000, 12000, 16000, 24000, or 48000.
         let sample_rate_0 = config.sample_rate().0;
-        let sample_rate = if sample_rate_0 < 12000 {
-            8000
-        } else if sample_rate_0 < 16000 {
-            12000
-        } else if sample_rate_0 < 24000 {
-            16000
-        } else if sample_rate_0 < 48000 {
-            24000
-        } else {
-            48000
-        };
+        let sample_rate = tier.encode_sample_rate(sample_rate_0);
         let ch = if config.channels() > 1 { Stereo } else { Mono };
         let max_channels = config.channels().max(ch as u16);
-        let (_, max_packet_samples) = capture_packet_layout(sample_rate, max_channels)?;
+        let (_, max_packet_samples) = capture_packet_layout(sample_rate, max_channels, pps)?;
         let encoder_config = audio_capture_queue::CaptureEncoderConfig {
             sample_rate,
             encode_channel: ch,
             max_packet_samples,
+            tier,
         };
         let (sender, encoder_worker) =
             audio_capture_queue::start_capture_encoder(encoder_config, sp)?;
@@ -516,6 +824,7 @@ mod cpal_impl {
             sender,
             sample_rate,
             encode_channel: ch,
+            tier,
         };
         let (stream, errors) = match config.sample_format() {
             I8 => build_input_stream::<i8>(device, &config, output)?,
@@ -531,6 +840,17 @@ mod cpal_impl {
             f => bail!("unsupported audio format: {:?}", f),
         };
         stream.play()?;
+        super::update_runtime_snapshot(sample_rate_0, sample_rate, ch as u16, tier, true);
+        log::info!(
+            "Audio capture started: tier={} ({} kbps, {} ms, fec={}), {} Hz -> {} Hz ({})",
+            tier.as_key(),
+            tier.bitrate_kbps(),
+            tier.frame_ms(),
+            tier.fec_enabled(),
+            sample_rate_0,
+            sample_rate,
+            if sample_rate_0 == sample_rate { "direct" } else if matches!(tier, AudioQualityTier::Legacy) { "linear" } else { "sinc" },
+        );
         #[cfg(target_os = "macos")]
         log::info!("Audio capture start call succeeded");
         Ok(ActiveCaptureStream {
@@ -555,10 +875,6 @@ mod cpal_impl {
         // Start capture with a lazy pipeline initialized on the first format-known state.
         // We probe/initialize WASAPI first via a small channel handshake inside `start`.
         let sp_clone = sp.clone();
-        // We need the format before creating the encoder worker, so use a oneshot-buffered
-        // sample bridge only until the stream starts, or create encoder once `start` returns.
-        // Even cleaner: queue samples into a mutex-protected Option<Pipeline> set right after
-        // `WasapiLoopbackStream::start` returns (the first 10 ms packet arrives after start).
         struct WasapiPipeline {
             frame: audio_capture::CaptureFrameBuffer,
             processor: CaptureFrameProcessor,
@@ -585,31 +901,24 @@ mod cpal_impl {
             },
         )?;
 
+        let tier = super::effective_audio_quality_tier();
+        let pps = tier.packets_per_second();
         let fmt = stream.format();
         let sample_rate_0 = fmt.sample_rate;
-        let sample_rate = if sample_rate_0 < 12000 {
-            8000
-        } else if sample_rate_0 < 16000 {
-            12000
-        } else if sample_rate_0 < 24000 {
-            16000
-        } else if sample_rate_0 < 48000 {
-            24000
-        } else {
-            48000
-        };
+        let sample_rate = tier.encode_sample_rate(sample_rate_0);
         let ch = if fmt.channels > 1 { Stereo } else { Mono };
         let max_channels = fmt.channels.max(ch as u16);
-        let (_, max_packet_samples) = capture_packet_layout(sample_rate, max_channels)?;
+        let (_, max_packet_samples) = capture_packet_layout(sample_rate, max_channels, pps)?;
         let encoder_config = audio_capture_queue::CaptureEncoderConfig {
             sample_rate,
             encode_channel: ch,
             max_packet_samples,
+            tier,
         };
         let (sender, encoder_worker) =
             audio_capture_queue::start_capture_encoder(encoder_config, sp_clone)?;
 
-        let (_, capture_frame_samples) = capture_packet_layout(sample_rate_0, fmt.channels)?;
+        let (_, capture_frame_samples) = capture_packet_layout(sample_rate_0, fmt.channels, pps)?;
         let frame = audio_capture::CaptureFrameBuffer::new(capture_frame_samples)?;
         let processor = CaptureFrameProcessor::new(
             CaptureFrameProcessorConfig {
@@ -617,10 +926,23 @@ mod cpal_impl {
                 output_rate: sample_rate,
                 device_channel: fmt.channels,
                 encode_channel: ch as u16,
+                packets_per_second: pps,
+                resampler_quality: tier.resampler_quality(),
             },
             sender,
         )?;
         *pipeline_slot.lock().unwrap() = Some(WasapiPipeline { frame, processor });
+        super::update_runtime_snapshot(sample_rate_0, sample_rate, ch as u16, tier, true);
+        log::info!(
+            "WASAPI loopback capture started: tier={} ({} kbps, {} ms, fec={}), {} Hz -> {} Hz ({})",
+            tier.as_key(),
+            tier.bitrate_kbps(),
+            tier.frame_ms(),
+            tier.fec_enabled(),
+            sample_rate_0,
+            sample_rate,
+            if sample_rate_0 == sample_rate { "direct" } else if matches!(tier, AudioQualityTier::Legacy) { "linear" } else { "sinc" },
+        );
 
         Ok(ActiveCaptureStream {
             stream: Some(ActiveStreamHandle::WasapiLoopback(stream)),
@@ -682,13 +1004,16 @@ mod cpal_impl {
         let sample_rate_0 = config.sample_rate().0;
         log::debug!("Audio sample rate : {}", output.sample_rate);
         let device_channel = config.channels();
-        let (_, capture_frame_samples) = capture_packet_layout(sample_rate_0, device_channel)?;
+        let pps = output.tier.packets_per_second();
+        let (_, capture_frame_samples) = capture_packet_layout(sample_rate_0, device_channel, pps)?;
         let mut frame = audio_capture::CaptureFrameBuffer::new(capture_frame_samples)?;
         let processor_config = CaptureFrameProcessorConfig {
             input_rate: sample_rate_0,
             output_rate: output.sample_rate,
             device_channel,
             encode_channel: output.encode_channel as _,
+            packets_per_second: pps,
+            resampler_quality: output.tier.resampler_quality(),
         };
         let mut processor = CaptureFrameProcessor::new(processor_config, output.sender)?;
         let timeout = None;
@@ -735,6 +1060,7 @@ const MAX_AUDIO_ZERO_COUNT: u16 = 800;
 struct AudioEncoder {
     encoder: Encoder,
     zero_count: u16,
+    limiter_buf: Vec<f32>,
 }
 
 impl AudioEncoder {
@@ -742,7 +1068,25 @@ impl AudioEncoder {
         Self {
             encoder,
             zero_count: 0,
+            limiter_buf: Vec::new(),
         }
+    }
+
+    fn sanitize_and_limit(&mut self, data: &[f32]) -> &[f32] {
+        self.limiter_buf.clear();
+        self.limiter_buf.reserve(data.len());
+        for &s in data {
+            let v = if !s.is_finite() {
+                0.0
+            } else if s.abs() > 0.98 {
+                let excess = (s.abs() - 0.98) / 0.02;
+                s.signum() * (0.98 + 0.02 * excess.tanh())
+            } else {
+                s
+            };
+            self.limiter_buf.push(v);
+        }
+        &self.limiter_buf
     }
 
     fn should_encode(&mut self, data: &[f32]) -> bool {
@@ -797,15 +1141,18 @@ fn send_f32(data: &[f32], encoder: &mut AudioEncoder, sp: &GenericService) {
     }
 
     #[cfg(not(target_os = "android"))]
-    match encoder.encoder.encode_vec_float(data, data.len() * 6) {
-        Ok(data) => {
-            let mut msg_out = Message::new();
-            msg_out.set_audio_frame(AudioFrame {
-                data: data.into(),
-                ..Default::default()
-            });
-            sp.send(msg_out);
+    {
+        let limited = encoder.sanitize_and_limit(data).to_vec();
+        match encoder.encoder.encode_vec_float(&limited, limited.len() * 6) {
+            Ok(data) => {
+                let mut msg_out = Message::new();
+                msg_out.set_audio_frame(AudioFrame {
+                    data: data.into(),
+                    ..Default::default()
+                });
+                sp.send(msg_out);
+            }
+            Err(error) => log::warn!("Failed to encode audio frame: {error:?}"),
         }
-        Err(error) => log::warn!("Failed to encode audio frame: {error:?}"),
     }
 }

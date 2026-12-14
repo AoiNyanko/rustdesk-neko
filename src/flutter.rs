@@ -994,6 +994,8 @@ impl InvokeUiSession for FlutterHandler {
                 features.insert("multi_touch", sc.multi_touch);
                 features.insert("pen", sc.pen);
                 features.insert("gamepad", sc.gamepad);
+                features.insert("custom_video_policy", sc.independent_profiles);
+                features.insert("audio_quality", sc.independent_profiles);
             }
         }
         // compatible with 1.1.9

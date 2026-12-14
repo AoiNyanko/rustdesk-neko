@@ -1476,6 +1476,8 @@ class FfiModel with ChangeNotifier {
       _pi.features.multiTouch = features['multi_touch'] == true;
       _pi.features.pen = features['pen'] == true;
       _pi.features.gamepad = features['gamepad'] == true;
+      _pi.features.customVideoPolicy = features['custom_video_policy'] == true;
+      _pi.features.audioQuality = features['audio_quality'] == true;
       if (!isCache) {
         handleResolutions(peerId, evt["resolutions"]);
       }
@@ -4682,6 +4684,8 @@ class Features {
   bool multiTouch = false;
   bool pen = false;
   bool gamepad = false;
+  bool customVideoPolicy = false;
+  bool audioQuality = false;
 }
 
 const kInvalidDisplayIndex = -1;

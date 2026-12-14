@@ -8,6 +8,7 @@ import 'package:flutter_hbb/common/widgets/dialog.dart';
 import 'package:flutter_hbb/common/widgets/game_mouse_dialog.dart';
 import 'package:flutter_hbb/common/widgets/keyboard_shortcuts/display.dart';
 import 'package:flutter_hbb/common/widgets/toolbar.dart';
+import 'package:flutter_hbb/desktop/widgets/audio_quality_setting.dart';
 import 'package:flutter_hbb/models/chat_model.dart';
 import 'package:flutter_hbb/models/state_model.dart';
 import 'package:flutter_hbb/consts.dart';
@@ -1771,6 +1772,15 @@ class _DisplayMenuState extends State<_DisplayMenu> {
         scrollStyle(state, colorScheme),
         imageQuality(),
         codec(),
+        if (ffi.connType == ConnType.defaultConn &&
+            ffiModel.permissions['audio'] != false)
+          MenuButton(
+            ffi: widget.ffi,
+            onPressed: () {
+              showSessionAudioQualityDialog(widget.ffi.sessionId, widget.ffi);
+            },
+            child: const Text('音频质量'),
+          ),
         if (ffi.connType == ConnType.defaultConn) streamProfile(),
         if (ffi.connType == ConnType.defaultConn) transportHotSwitchMenu(),
         if (ffi.connType == ConnType.defaultConn) peerTransportPolicyMenu(),

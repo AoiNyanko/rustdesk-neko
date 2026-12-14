@@ -2676,6 +2676,12 @@ impl Connection<'_> {
             );
             platform_additions.insert("input_backends".into(), json!(input_backends));
         }
+        #[cfg(not(target_os = "ios"))]
+        if let Ok(audio_status) = serde_json::from_str::<serde_json::Value>(
+            &crate::audio_service::audio_quality_status_json_for_conn(Some(self.inner.id())),
+        ) {
+            platform_additions.insert("audio_quality_status".into(), audio_status);
+        }
         #[cfg(target_os = "linux")]
         {
             platform_additions.insert(
@@ -5984,6 +5990,22 @@ impl Connection<'_> {
                 }
             }
         }
+        if !o.audio_quality_request.is_empty() {
+            #[cfg(not(target_os = "ios"))]
+            {
+                let status_json = crate::audio_service::set_controller_audio_quality(
+                    self.inner.id(),
+                    &o.audio_quality_request,
+                );
+                let mut reply_opt = OptionMessage::new();
+                reply_opt.audio_quality_status = status_json;
+                let mut misc = Misc::new();
+                misc.set_option(reply_opt);
+                let mut msg = Message::new();
+                msg.set_misc(misc);
+                self.send(msg).await;
+            }
+        }
         if o.auto_fps_cap > 0 {
             let cap = if o.auto_fps_cap >= super::video_qos::MAX_FPS {
                 None
@@ -6450,6 +6472,8 @@ impl Connection<'_> {
         //
         // We can add a (Vec<conn_id>, input device) to avoid this.
         // But it's not necessary now and we have to consider two audio services(client, server).
+        #[cfg(not(target_os = "ios"))]
+        crate::audio_service::remove_controller_audio_quality(self.inner.id());
         crate::audio_service::set_voice_call_input_device(None, true);
         log::info!("#{} Connection closed: {}", self.inner.id(), reason);
         if lock
@@ -7273,6 +7297,9 @@ impl Connection<'_> {
         if let Ok(value) = option.disable_audio.enum_value() {
             scoped.disable_audio = value.into();
         }
+        if !option.audio_quality_request.is_empty() {
+            scoped.audio_quality_request = option.audio_quality_request.clone();
+        }
         if Self::option_has_non_view_camera_login_field(option) {
             violation = true;
         }
@@ -7307,6 +7334,7 @@ impl Connection<'_> {
             || !Self::is_bool_option_not_set(option.privacy_mode)
             || !Self::is_bool_option_not_set(option.block_input)
             || !Self::is_bool_option_not_set(option.disable_audio)
+            || !option.audio_quality_request.is_empty()
             || !Self::is_bool_option_not_set(option.disable_clipboard)
             || !Self::is_bool_option_not_set(option.enable_file_transfer)
             || !Self::is_bool_option_not_set(option.disable_keyboard)

@@ -762,6 +762,11 @@ message OptionMessage {
   VideoBudgetUpdate custom_video_policy_reply = 23;
   // Transient client decoder backpressure FPS cap (0 clears the cap). Never overwrites custom_fps.
   uint32 auto_fps_cap = 24;
+  // Controller audio quality tier request ("", "follow", "legacy", "opus-low", "opus-medium", "opus-high", "opus-max").
+  // Host applies max(host_tier, max(active_controller_tiers)) so audio can only be upgraded, never degraded.
+  string audio_quality_request = 25;
+  // Host-reported JSON audio quality negotiation & live sample-rate status.
+  string audio_quality_status = 26;
 }
 
 enum VideoBudgetSource {

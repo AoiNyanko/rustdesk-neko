@@ -15,6 +15,7 @@ import 'package:flutter_hbb/desktop/pages/desktop_keyboard_shortcuts_page.dart';
 import 'package:flutter_hbb/desktop/pages/desktop_tab_page.dart';
 import 'package:flutter_hbb/desktop/widgets/remote_toolbar.dart';
 import 'package:flutter_hbb/desktop/widgets/audio_host_status_section.dart';
+import 'package:flutter_hbb/desktop/widgets/audio_quality_setting.dart';
 import 'package:flutter_hbb/desktop/widgets/input_drivers_setting_section.dart';
 import 'package:flutter_hbb/desktop/widgets/hwcodec_affinity_setting.dart';
 import 'package:flutter_hbb/mobile/widgets/dialog.dart';
@@ -929,6 +930,9 @@ class _GeneralState extends State<_General> {
       ).marginOnly(left: _kContentHMargin);
       return _Card(title: 'Audio Input Device', children: [
         child,
+        HostAudioQualitySection(
+          horizontalMargin: _kContentHMargin,
+        ),
         if (isWindows)
           AudioHostStatusSection(
             horizontalMargin: _kContentHMargin,
