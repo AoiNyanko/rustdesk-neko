@@ -5929,6 +5929,7 @@ impl Connection<'_> {
 
     async fn update_options(&mut self, o: &OptionMessage) {
         log::info!("Option update: {:?}", o);
+        let mut handled_custom_policy_request = false;
         if !o.custom_video_policy_request.is_empty() {
             if let Some(reply) =
                 video_service::handle_custom_policy_request(
@@ -5938,42 +5939,48 @@ impl Connection<'_> {
                 )
             {
                 self.send(reply).await;
-                return;
+                handled_custom_policy_request = true;
             }
         }
-        let video_policy = o.video_policy.as_ref().and_then(|policy| {
-            crate::server::bitrate_policy::CustomVideoPolicy::bounded(
-                policy.target_bitrate_kbps,
-                policy.reference_bitrate_kbps,
-                policy.min_fps,
-                policy.max_fps,
-            )
-            .ok()
-        });
-        if let Some(policy) = &video_policy {
-            video_service::set_custom_video_policy(self.inner.id(), Some(policy.clone()), false);
-        } else {
-            if o.image_quality.enum_value() != Ok(ImageQuality::NotSet)
-                || o.custom_image_quality > 0
-            {
-                video_service::set_custom_video_policy(self.inner.id(), None, false);
-            }
-            if let Ok(q) = o.image_quality.enum_value() {
-                let image_quality;
-                if let ImageQuality::NotSet = q {
-                    if o.custom_image_quality > 0 {
-                        image_quality = o.custom_image_quality;
-                    } else {
-                        image_quality = -1;
-                    }
-                } else {
-                    image_quality = q.value();
+        if !handled_custom_policy_request {
+            let video_policy = o.video_policy.as_ref().and_then(|policy| {
+                crate::server::bitrate_policy::CustomVideoPolicy::bounded(
+                    policy.target_bitrate_kbps,
+                    policy.reference_bitrate_kbps,
+                    policy.min_fps,
+                    policy.max_fps,
+                )
+                .ok()
+            });
+            if let Some(policy) = &video_policy {
+                video_service::set_custom_video_policy(
+                    self.inner.id(),
+                    Some(policy.clone()),
+                    false,
+                );
+            } else {
+                if o.image_quality.enum_value() != Ok(ImageQuality::NotSet)
+                    || o.custom_image_quality > 0
+                {
+                    video_service::set_custom_video_policy(self.inner.id(), None, false);
                 }
-                if image_quality > 0 {
-                    video_service::VIDEO_QOS
-                        .lock()
-                        .unwrap()
-                        .user_image_quality(self.inner.id(), image_quality);
+                if let Ok(q) = o.image_quality.enum_value() {
+                    let image_quality;
+                    if let ImageQuality::NotSet = q {
+                        if o.custom_image_quality > 0 {
+                            image_quality = o.custom_image_quality;
+                        } else {
+                            image_quality = -1;
+                        }
+                    } else {
+                        image_quality = q.value();
+                    }
+                    if image_quality > 0 {
+                        video_service::VIDEO_QOS
+                            .lock()
+                            .unwrap()
+                            .user_image_quality(self.inner.id(), image_quality);
+                    }
                 }
             }
         }
