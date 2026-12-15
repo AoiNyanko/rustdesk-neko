@@ -20,7 +20,9 @@ import '../../models/state_model.dart';
 import '../common/widgets/keyboard_shortcuts/shortcut_utils.dart';
 import 'input_modifier_utils.dart';
 import 'local_flutter_shortcuts.dart';
+import 'wheel_page_scroll.dart';
 import 'relative_mouse_model.dart';
+import 'wheel_notch_accumulator.dart';
 import '../common.dart';
 import '../consts.dart';
 
@@ -462,6 +464,15 @@ class InputModel {
   int _pressedMouseButtons = 0;
   Offset lastMousePos = Offset.zero;
   int _lastWheelTsUs = 0;
+  // Android speeds up a wheel turned fast, to up to four notches a notch:
+  // there an event of a notch or more goes the old way, one step.
+  final _wheelNotchParts =
+      WheelNotchAccumulator(maxNotches: isAndroid ? 1 : 10);
+  // Flutter reads it once per window, and each window has its own isolate.
+  static final _windowsWheelScrollLines = getWindowsWheelScrollLines();
+  static final _linuxGdkX11 = isLinuxGdkX11();
+  static Future<void>? _androidScrollFactorRead;
+  static double? _androidScrollFactor;
 
   // Wheel acceleration thresholds.
   static const int _wheelAccelFastThresholdUs = 40000; // 40ms
@@ -538,6 +549,13 @@ class InputModel {
       setPointerInsideImage: (inside) => _pointerInsideImage = inside,
     );
     _relativeMouse.onDisabled = () => onRelativeMouseModeDisabled?.call();
+    // Flutter reads lines per notch when it makes the window: read them now too,
+    // or a change before the first scroll leaves the two apart.
+    if (isWindows && kWindowType == WindowType.RemoteDesktop) {
+      _windowsWheelScrollLines;
+    }
+    // Read before the first wheel event, which would otherwise go unsummed.
+    if (isAndroid) _androidWheelScrollFactor();
 
     // Sync relative mouse mode state to global state for UI components (e.g., tab bar hint).
     _relativeMouseModeDisposer = ever(relativeMouseMode, (bool value) {
@@ -1477,6 +1495,7 @@ class InputModel {
     _pointerMovedAfterEnter = false;
     _pointerInsideImage = enter;
     _lastWheelTsUs = 0;
+    _wheelNotchParts.reset();
 
     // Track active model for side button events (Linux).
     if (enter) {
@@ -2319,8 +2338,10 @@ class InputModel {
     if (isViewOnly) return;
     if (isViewCamera) return;
     if (e is PointerScrollEvent) {
-      final rawDx = e.scrollDelta.dx;
-      final rawDy = e.scrollDelta.dy;
+      final scrollDelta = windowsWheelDelta(e.scrollDelta);
+      if (_sendWheelNotchParts(scrollDelta)) return;
+      final rawDx = scrollDelta.dx;
+      final rawDy = scrollDelta.dy;
       final dominantDelta = rawDx.abs() > rawDy.abs() ? rawDx.abs() : rawDy.abs();
       final isSmooth = dominantDelta < 1;
       final nowUs = DateTime.now().microsecondsSinceEpoch;
@@ -2362,6 +2383,61 @@ class InputModel {
           sessionId: sessionId,
           msg: '{"type": "wheel", "x": "$dx", "y": "$dy"}');
     }
+  }
+
+  /// Sends the whole notches that partial-notch wheel events add up to.
+  /// Returns false for an event of a whole notch, left to the code above.
+  bool _sendWheelNotchParts(Offset delta) {
+    final notch = _wheelNotchDelta();
+    if (notch == null) return false;
+    final steps = _wheelNotchParts.add(delta, notch);
+    if (steps == null) return false;
+    // One message per step, as the old path sends: an Android peer swipes once
+    // per message, whatever its size.
+    for (var i = 0; i < steps.x.abs() + steps.y.abs(); i++) {
+      bind.sessionSendMouse(
+          sessionId: sessionId,
+          msg:
+              '{"type": "wheel", "x": "${-steps.x.sign}", "y": "${-steps.y.sign}"}');
+    }
+    return true;
+  }
+
+  /// The scroll delta Flutter reports for one wheel notch, where its embedder
+  /// fixes one. On macOS a notch is a line count with acceleration, so null.
+  double? _wheelNotchDelta() {
+    // kScrollOffsetMultiplier in fl_scrolling_manager.cc. On Wayland, GTK 3
+    // binds wl_pointer version 5, so the compositor already sends whole notches
+    // there, in its own units (KWin: 0.7, then 1.5 a notch).
+    if (isLinux) return _linuxGdkX11 ? 53 : null;
+    if (isWindows) {
+      // flutter_window.cc: lines * 100 / 3 physical pixels, cut to an int.
+      // Windows lets the user pick 1 to 100 lines, or a screen at a time.
+      final lines = _windowsWheelScrollLines;
+      // The framework divides the delta by the view's pixel ratio.
+      final ratio =
+          ui.PlatformDispatcher.instance.implicitView?.devicePixelRatio;
+      if (lines < 1 || lines > 100 || ratio == null) return null;
+      return (lines * 100 / 3).truncate() / ratio;
+    }
+    if (isAndroid) {
+      // AndroidTouchProcessor: AXIS_VSCROLL, 1 a notch, times the view's
+      // scroll factor in physical pixels, which the framework divides by the
+      // pixel ratio. Android 16 reports a part of a notch from a
+      // high-resolution wheel.
+      return _androidWheelScrollFactor();
+    }
+    return null;
+  }
+
+  /// The embedder's scroll factor in logical pixels: null until it has been
+  /// read, or below Android 8.
+  static double? _androidWheelScrollFactor() {
+    _androidScrollFactorRead ??= platformFFI
+        .invokeMethodWithResult<double>('get_scroll_factor')
+        .then((v) => _androidScrollFactor = v,
+            onError: (_) => _androidScrollFactorRead = null);
+    return _androidScrollFactor;
   }
 
   void refreshMousePos() => handleMouse({
