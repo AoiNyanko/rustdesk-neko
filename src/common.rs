@@ -3436,6 +3436,126 @@ pub fn is_valid_untrusted_peer_id(id: &str) -> bool {
         })
 }
 
+pub fn parse_relay_host_port(
+    relay_server: &str,
+    default_relay_port: u16,
+) -> ResultType<(String, u16)> {
+    let relay_server = relay_server.trim();
+    if relay_server.is_empty() {
+        bail!("empty relay server");
+    }
+    let (host, tcp_port) = if let Some(rest) = relay_server.strip_prefix('[') {
+        let (host, tail) = rest
+            .split_once(']')
+            .ok_or_else(|| anyhow!("invalid bracketed relay address"))?;
+        let port = tail
+            .strip_prefix(':')
+            .and_then(|port| port.parse::<u16>().ok())
+            .unwrap_or(default_relay_port);
+        (host.to_owned(), port)
+    } else if relay_server.matches(':').count() == 1 {
+        let (host, port) = relay_server.rsplit_once(':').unwrap();
+        (host.to_owned(), port.parse::<u16>().unwrap_or(default_relay_port))
+    } else {
+        (relay_server.to_owned(), default_relay_port)
+    };
+    Ok((host, tcp_port))
+}
+
+/// Orders resolved relay socket addresses without hard-dropping the alternate IP family so
+/// single-stack IPv4-only / IPv6-only `hbbr` nodes remain reachable as fallback:
+/// - `prefer_ipv4 = None`: preserve OS `lookup_host` order (independent of `hbbs`'s IP family).
+/// - `prefer_ipv4 = Some(true)`: place IPv4 addresses first, keeping IPv6 as fallback.
+/// - `prefer_ipv4 = Some(false)`: place IPv6 addresses first, keeping IPv4 as fallback.
+/// When `one_per_family` is true (UDP relay), keep at most one address per family in order so
+/// fallback to the alternate family does not stall across multiple records of a broken stack.
+pub fn order_relay_addrs(
+    addrs: Vec<SocketAddr>,
+    prefer_ipv4: Option<bool>,
+    one_per_family: bool,
+) -> Vec<SocketAddr> {
+    let mut deduped = Vec::with_capacity(addrs.len());
+    for addr in addrs {
+        if !deduped.contains(&addr) {
+            deduped.push(addr);
+        }
+    }
+    let ordered = match prefer_ipv4 {
+        None => deduped,
+        Some(want_v4) => {
+            let mut primary = Vec::with_capacity(deduped.len());
+            let mut fallback = Vec::new();
+            for addr in deduped {
+                if addr.is_ipv4() == want_v4 {
+                    primary.push(addr);
+                } else {
+                    fallback.push(addr);
+                }
+            }
+            primary.extend(fallback);
+            primary
+        }
+    };
+    if !one_per_family {
+        return ordered;
+    }
+    let mut compact = Vec::with_capacity(2);
+    let mut seen_v4 = false;
+    let mut seen_v6 = false;
+    for addr in ordered {
+        if addr.is_ipv4() {
+            if !seen_v4 {
+                seen_v4 = true;
+                compact.push(addr);
+            }
+        } else if !seen_v6 {
+            seen_v6 = true;
+            compact.push(addr);
+        }
+    }
+    compact
+}
+
+pub async fn resolve_relay_udp_addrs(
+    relay_server: &str,
+    default_relay_port: u16,
+    udp_port_override: i32,
+    prefer_ipv4: Option<bool>,
+) -> ResultType<Vec<SocketAddr>> {
+    let (host, tcp_port) = parse_relay_host_port(relay_server, default_relay_port)?;
+    let udp_port = if udp_port_override > 0 {
+        u16::try_from(udp_port_override)?
+    } else {
+        tcp_port
+            .checked_add(1)
+            .ok_or_else(|| anyhow!("relay port overflow"))?
+    };
+    let resolved: Vec<SocketAddr> = hbb_common::tokio::net::lookup_host((host.as_str(), udp_port))
+        .await?
+        .collect();
+    let ordered = order_relay_addrs(resolved, prefer_ipv4, true);
+    if ordered.is_empty() {
+        bail!("relay UDP address did not resolve");
+    }
+    Ok(ordered)
+}
+
+pub async fn resolve_relay_tcp_addrs(
+    relay_server: &str,
+    default_relay_port: u16,
+    prefer_ipv4: Option<bool>,
+) -> ResultType<Vec<SocketAddr>> {
+    let (host, tcp_port) = parse_relay_host_port(relay_server, default_relay_port)?;
+    let resolved: Vec<SocketAddr> = hbb_common::tokio::net::lookup_host((host.as_str(), tcp_port))
+        .await?
+        .collect();
+    let ordered = order_relay_addrs(resolved, prefer_ipv4, false);
+    if ordered.is_empty() {
+        bail!("relay TCP address did not resolve");
+    }
+    Ok(ordered)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -4027,5 +4147,43 @@ mod tests {
         let (seen_client, init) = server_task.await.unwrap().unwrap();
         assert_eq!(seen_client, client_addr);
         assert_eq!(init.unwrap().as_ref(), b"hello");
+    }
+
+    #[test]
+    fn order_relay_addrs_prefers_family_without_dropping_fallback() {
+        let v4_a: SocketAddr = "43.143.231.160:21118".parse().unwrap();
+        let v4_b: SocketAddr = "43.143.231.161:21118".parse().unwrap();
+        let v6_a: SocketAddr = "[2402:4e00:c050:d00:aaf0:335e:26e:1]:21118".parse().unwrap();
+        let v6_b: SocketAddr = "[2402:4e00:c050:d00:aaf0:335e:26e:2]:21118".parse().unwrap();
+
+        // Auto preserves OS order and compacts UDP candidates to one per family.
+        assert_eq!(
+            order_relay_addrs(vec![v6_a, v6_b, v4_a, v4_b], None, true),
+            vec![v6_a, v4_a]
+        );
+        assert_eq!(
+            order_relay_addrs(vec![v4_a, v4_b, v6_a, v6_b], None, true),
+            vec![v4_a, v6_a]
+        );
+
+        // Explicit V6Only puts V6 first while keeping V4 fallback (including single-stack V4 relay).
+        assert_eq!(
+            order_relay_addrs(vec![v4_a, v6_a], Some(false), false),
+            vec![v6_a, v4_a]
+        );
+        assert_eq!(
+            order_relay_addrs(vec![v4_a], Some(false), true),
+            vec![v4_a]
+        );
+
+        // Explicit V4Only puts V4 first while keeping V6 fallback (including single-stack V6 relay).
+        assert_eq!(
+            order_relay_addrs(vec![v6_a, v4_a], Some(true), false),
+            vec![v4_a, v6_a]
+        );
+        assert_eq!(
+            order_relay_addrs(vec![v6_a], Some(true), true),
+            vec![v6_a]
+        );
     }
 }

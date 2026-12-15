@@ -793,15 +793,15 @@ impl RendezvousMediator {
         }
 
         let (udp, udp_port) = if udp {
-            match hbb_common::udp_relay::resolve_relay_udp(
+            match crate::common::resolve_relay_udp_addrs(
                 &relay_server,
                 config::RELAY_PORT as u16,
                 0,
-                is_ipv4(&self.addr),
+                None,
             )
             .await
             {
-                Ok(addr) => (true, addr.port() as i32),
+                Ok(addrs) => (true, addrs[0].port() as i32),
                 Err(err) => {
                     log::warn!(
                         "UDP relay address for {} is unavailable, falling back to TCP: {}",

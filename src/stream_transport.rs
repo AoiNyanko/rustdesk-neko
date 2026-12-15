@@ -283,6 +283,20 @@ impl TransportPolicy {
         }
     }
 
+    /// Explicit IP family preference for ordering relay candidates without hard-rejecting
+    /// single-stack `hbbr` nodes:
+    /// - `Some(true)`: try IPv4 first, keep IPv6 as fallback
+    /// - `Some(false)`: try IPv6 first, keep IPv4 as fallback
+    /// - `None` (`Auto`): follow the OS resolution order of `relay_server` itself (decoupled from
+    ///   `hbbs`'s address family) and fall back to the alternate family if needed.
+    pub fn relay_ip_preference(self) -> Option<bool> {
+        match self.ip {
+            IpPreference::V4Only => Some(true),
+            IpPreference::V6Only => Some(false),
+            IpPreference::Auto => None,
+        }
+    }
+
     pub fn allow_quic_direct(self) -> bool {
         self.allow_direct()
             && matches!(

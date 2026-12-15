@@ -492,15 +492,16 @@ async fn create_relay_connection_(
         if use_ws_proxy {
             bail!("UDP relay cannot run through a WebSocket-only relay proxy");
         }
-        Some(
-            hbb_common::udp_relay::resolve_relay_udp(
-                &relay_server,
-                RELAY_PORT as u16,
-                0,
-                ipv4,
-            )
-            .await?,
+        // Resolve the relay's own address order independently of `hbbs`'s IP family so a
+        // single-stack IPv4 backup `hbbs` does not force a dual-stack `hbbr` onto IPv4.
+        let addrs = crate::common::resolve_relay_udp_addrs(
+            &relay_server,
+            RELAY_PORT as u16,
+            0,
+            None,
         )
+        .await?;
+        Some(addrs[0])
     } else {
         None
     };

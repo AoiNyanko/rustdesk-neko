@@ -733,12 +733,6 @@ impl Client {
     /// enough for GameViewer's full 150×500 birthday punch + ICE + DTLS + SCTP handshake to land.
     const WEBRTC_EXPLICIT_PREFERENCE_MS: u64 = 10_000;
 
-    /// RFC 8305-style Happy Eyeballs head start for the OS-preferred IP family (inferred from the
-    /// Dual-Stack rendezvous TCP socket, respecting Linux `gai.conf` / Windows prefix policy).
-    /// When both IPv4 and IPv6 direct candidates are present, the OS-preferred family runs first;
-    /// if that stack is broken or unreachable, the secondary family starts after this delay.
-    const HAPPY_EYEBALLS_HEAD_START_MS: u64 = 250;
-
     /// The total budget for racing every direct candidate before handing over to the relay.
     /// Sized above `WEBRTC_EXPLICIT_PREFERENCE_MS` so explicit WebRTC GameViewer punching is not
     /// truncated by the outer race cap.
@@ -1823,20 +1817,10 @@ impl Client {
         let udp_socket_nat = udp_socket_nat.filter(|_| peer_lan_ok && policy.allow_ipv4());
         let udp_socket_v6 =
             udp_socket_v6.filter(|_| policy.allow_ipv6() && (!policy.is_lan_only() || is_local));
-        let both_udp_families = udp_socket_nat.is_some() && udp_socket_v6.is_some();
-        // Follow the OS preference observed on the Dual-Stack rendezvous socket (respecting
-        // Linux `gai.conf` / Windows prefix policy): give the OS-preferred family a short head
-        // start rather than racing both blindly, while still recovering cleanly if that stack fails.
-        let v4_head_start = if both_udp_families && local_addr.is_ipv6() {
-            Duration::from_millis(Self::HAPPY_EYEBALLS_HEAD_START_MS)
-        } else {
-            Duration::ZERO
-        };
-        let v6_head_start = if both_udp_families && local_addr.is_ipv4() {
-            Duration::from_millis(Self::HAPPY_EYEBALLS_HEAD_START_MS)
-        } else {
-            Duration::ZERO
-        };
+        // Race IPv4 and IPv6 direct UDP punches concurrently with zero head-start penalty.
+        // Do NOT infer direct IP family preference from the `hbbs` TCP socket's `local_addr`:
+        // an IPv4-only TUN adapter or a single-stack IPv4 backup `hbbs` makes `local_addr` IPv4
+        // even when both peers have fast native public IPv6 direct connectivity.
         if let Some(udp_socket_nat) = udp_socket_nat {
             candidates.push(TransportCandidate::for_route(TransportKind::KcpDirect, IpFamily::V4, true));
             let remote_nat_hint = if peer_nat_type == NatType::SYMMETRIC {
@@ -1850,9 +1834,6 @@ impl Client {
             };
             direct_futures.push(
                 async move {
-                    if !v4_head_start.is_zero() {
-                        tokio::time::sleep(v4_head_start).await;
-                    }
                     let (conn, kcp, typ, family) = udp_nat_connect(
                         udp_socket_nat,
                         Some(peer),
@@ -1871,9 +1852,6 @@ impl Client {
             candidates.push(TransportCandidate::for_route(TransportKind::KcpDirect, IpFamily::V6, true));
             direct_futures.push(
                 async move {
-                    if !v6_head_start.is_zero() {
-                        tokio::time::sleep(v6_head_start).await;
-                    }
                     let (conn, kcp, typ, family) = udp_nat_connect(
                         udp_socket_v6,
                         None,
@@ -2303,52 +2281,63 @@ impl Client {
         const UDP_RELAY_HANDSHAKE_TIMEOUT: Duration = Duration::from_millis(3500);
         let mut udp_relay_pairing_timed_out = false;
         let relay_ipv4 = policy.prefer_ipv4_for_relay(ipv4);
+        let relay_ip_pref = policy.relay_ip_preference();
         if quic && udp_attempt != 0 && !quic_fingerprint.is_empty() {
-            match hbb_common::udp_relay::resolve_relay_udp(
+            match crate::common::resolve_relay_udp_addrs(
                 &relay_server,
                 RELAY_PORT as u16,
                 udp_port,
-                relay_ipv4,
+                relay_ip_pref,
             )
             .await
             {
-                Ok(relay_udp_addr) => {
-                    log::info!(
-                        "Trying QUIC relay via {} (attempt={}, prefer_ipv4={})",
-                        relay_udp_addr,
-                        udp_attempt,
-                        relay_ipv4
-                    );
-                    match tokio::time::timeout(
-                        UDP_RELAY_HANDSHAKE_TIMEOUT + Duration::from_millis(500),
-                        crate::quic_stream::connect_via_udp_relay(
+                Ok(relay_udp_addrs) => {
+                    for relay_udp_addr in relay_udp_addrs {
+                        log::info!(
+                            "Trying QUIC relay via {} (attempt={}, ip_pref={:?})",
                             relay_udp_addr,
-                            &uuid,
-                            key,
                             udp_attempt,
-                            quic_fingerprint,
-                            UDP_RELAY_HANDSHAKE_TIMEOUT,
-                        ),
-                    )
-                    .await
-                    {
-                        Ok(Ok(stream)) => {
-                            let fam = if relay_udp_addr.is_ipv4() {
-                                IpFamily::V4
-                            } else {
-                                IpFamily::V6
-                            };
-                            return Ok((stream, None, TransportKind::QuicRelay, fam));
-                        }
-                        Ok(Err(err)) => {
-                            let lower = err.to_string().to_ascii_lowercase();
-                            if lower.contains("pairing") {
-                                udp_relay_pairing_timed_out = true;
+                            relay_ip_pref
+                        );
+                        match tokio::time::timeout(
+                            UDP_RELAY_HANDSHAKE_TIMEOUT + Duration::from_millis(500),
+                            crate::quic_stream::connect_via_udp_relay(
+                                relay_udp_addr,
+                                &uuid,
+                                key,
+                                udp_attempt,
+                                quic_fingerprint,
+                                UDP_RELAY_HANDSHAKE_TIMEOUT,
+                            ),
+                        )
+                        .await
+                        {
+                            Ok(Ok(stream)) => {
+                                let fam = if relay_udp_addr.is_ipv4() {
+                                    IpFamily::V4
+                                } else {
+                                    IpFamily::V6
+                                };
+                                return Ok((stream, None, TransportKind::QuicRelay, fam));
                             }
-                            log::warn!("QUIC relay failed, trying the next relay transport: {err}");
-                        }
-                        Err(_) => {
-                            log::warn!("QUIC relay handshake timed out, trying the next relay transport");
+                            Ok(Err(err)) => {
+                                let lower = err.to_string().to_ascii_lowercase();
+                                if lower.contains("pairing") {
+                                    udp_relay_pairing_timed_out = true;
+                                    log::warn!(
+                                        "QUIC relay pairing timed out on {relay_udp_addr}, skipping secondary UDP relay: {err}"
+                                    );
+                                    break;
+                                }
+                                log::warn!(
+                                    "QUIC relay failed on {relay_udp_addr}, trying next candidate/transport: {err}"
+                                );
+                            }
+                            Err(_) => {
+                                log::warn!(
+                                    "QUIC relay handshake timed out on {relay_udp_addr}, trying next candidate/transport"
+                                );
+                            }
                         }
                     }
                 }
@@ -2365,41 +2354,52 @@ impl Client {
             } else {
                 udp_attempt
             };
-            match hbb_common::udp_relay::resolve_relay_udp(
+            match crate::common::resolve_relay_udp_addrs(
                 &relay_server,
                 RELAY_PORT as u16,
                 udp_port,
-                relay_ipv4,
+                relay_ip_pref,
             )
             .await
             {
-                Ok(relay_udp_addr) => {
-                    log::info!(
-                        "Trying KCP UDP relay via {} (attempt={}, quic_offered={}, prefer_ipv4={})",
-                        relay_udp_addr,
-                        kcp_attempt,
-                        !quic_fingerprint.is_empty(),
-                        relay_ipv4
-                    );
-                    match KcpStream::connect_via_udp_relay(
-                        relay_udp_addr,
-                        &uuid,
-                        key,
-                        kcp_attempt,
-                        UDP_RELAY_HANDSHAKE_TIMEOUT,
-                    )
-                    .await
-                    {
-                        Ok((kcp, stream)) => {
-                            let fam = if relay_udp_addr.is_ipv4() {
-                                IpFamily::V4
-                            } else {
-                                IpFamily::V6
-                            };
-                            return Ok((stream, Some(kcp), TransportKind::KcpRelay, fam));
-                        }
-                        Err(err) => {
-                            log::warn!("UDP relay failed, falling back to TCP relay: {err}");
+                Ok(relay_udp_addrs) => {
+                    for relay_udp_addr in relay_udp_addrs {
+                        log::info!(
+                            "Trying KCP UDP relay via {} (attempt={}, quic_offered={}, ip_pref={:?})",
+                            relay_udp_addr,
+                            kcp_attempt,
+                            !quic_fingerprint.is_empty(),
+                            relay_ip_pref
+                        );
+                        match KcpStream::connect_via_udp_relay(
+                            relay_udp_addr,
+                            &uuid,
+                            key,
+                            kcp_attempt,
+                            UDP_RELAY_HANDSHAKE_TIMEOUT,
+                        )
+                        .await
+                        {
+                            Ok((kcp, stream)) => {
+                                let fam = if relay_udp_addr.is_ipv4() {
+                                    IpFamily::V4
+                                } else {
+                                    IpFamily::V6
+                                };
+                                return Ok((stream, Some(kcp), TransportKind::KcpRelay, fam));
+                            }
+                            Err(err) => {
+                                let lower = err.to_string().to_ascii_lowercase();
+                                if lower.contains("pairing") {
+                                    log::warn!(
+                                        "KCP UDP relay pairing timed out on {relay_udp_addr}, falling back to TCP relay: {err}"
+                                    );
+                                    break;
+                                }
+                                log::warn!(
+                                    "UDP relay failed on {relay_udp_addr}, trying next candidate/transport: {err}"
+                                );
+                            }
                         }
                     }
                 }
@@ -2434,6 +2434,7 @@ impl Client {
             key,
             conn_type,
             relay_ipv4,
+            relay_ip_pref,
         )
         .await
         {
@@ -2569,6 +2570,8 @@ impl Client {
     }
 
     /// Create a raw TCP relay connection (bypasses `check_ws` so TCP strictly precedes WebSocket).
+    /// Respects `relay_ip_pref` as preferred ordering while keeping the alternate IP family as
+    /// fallback so single-stack `hbbr` servers remain reachable.
     async fn create_relay_tcp_only(
         peer: &str,
         uuid: String,
@@ -2576,16 +2579,47 @@ impl Client {
         key: &str,
         conn_type: ConnType,
         ipv4: bool,
+        relay_ip_pref: Option<bool>,
     ) -> ResultType<Stream> {
         crate::common::check_relay_uuid(&uuid)?;
         let relay_server = check_port(relay_server, RELAY_PORT);
-        let mut conn = connect_tcp_local(
-            ipv4_to_ipv6(relay_server, ipv4),
-            None,
-            CONNECT_TIMEOUT,
-        )
-        .await
-        .with_context(|| "Failed to connect to TCP relay server")?;
+        let mut conn_opt = None;
+        let mut last_err = None;
+        if Config::get_socks().is_none() {
+            if let Ok(addrs) = crate::common::resolve_relay_tcp_addrs(
+                &relay_server,
+                RELAY_PORT as u16,
+                relay_ip_pref,
+            )
+            .await
+            {
+                for addr in addrs {
+                    match connect_tcp_local(addr, None, CONNECT_TIMEOUT).await {
+                        Ok(c) => {
+                            conn_opt = Some(c);
+                            break;
+                        }
+                        Err(err) => {
+                            last_err = Some(err);
+                        }
+                    }
+                }
+            }
+        }
+        let mut conn = match conn_opt {
+            Some(c) => c,
+            None => {
+                // Proxy mode or NAT64 IPv4-literal fallback (`ipv4_to_ipv6` -> `nip.io`).
+                let fallback_target = ipv4_to_ipv6(relay_server, ipv4);
+                match connect_tcp_local(fallback_target, None, CONNECT_TIMEOUT).await {
+                    Ok(c) => c,
+                    Err(err) => {
+                        return Err(last_err.unwrap_or(err))
+                            .with_context(|| "Failed to connect to TCP relay server");
+                    }
+                }
+            }
+        };
         let mut msg_out = RendezvousMessage::new();
         msg_out.set_request_relay(RequestRelay {
             licence_key: key.to_owned(),
