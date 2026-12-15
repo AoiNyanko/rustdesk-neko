@@ -85,7 +85,9 @@ impl AudioQualityTier {
     }
 
     pub fn fec_enabled(self) -> bool {
-        !matches!(self, Self::Legacy)
+        // RustDesk carries AudioFrame over reliable ordered streams (TCP/WS/KCP/QUIC stream),
+        // so Opus in-band FEC wastes bitrate without recovering transport-level loss.
+        false
     }
 
     pub fn resampler_quality(self) -> crate::audio_resampler::AudioResamplerQuality {
@@ -134,10 +136,9 @@ impl AudioQualityTier {
 
     pub fn codec_label(self) -> &'static str {
         match self {
-            Self::Legacy => "Opus LowDelay",
-            Self::OpusLow => "Opus LowDelay + FEC",
-            Self::OpusMedium => "Opus Audio + FEC",
-            Self::OpusHigh | Self::OpusMax => "Opus Audio (C10) + FEC",
+            Self::Legacy | Self::OpusLow => "Opus LowDelay",
+            Self::OpusMedium => "Opus Audio",
+            Self::OpusHigh | Self::OpusMax => "Opus Audio (High)",
         }
     }
 
@@ -148,29 +149,21 @@ impl AudioQualityTier {
             Self::OpusLow => {
                 let _ = encoder.set_bitrate(Bitrate::Bits(96_000));
                 let _ = encoder.set_vbr(true);
-                let _ = encoder.set_inband_fec(true);
-                let _ = encoder.set_packet_loss_perc(10);
                 let _ = encoder.set_dtx(false);
             }
             Self::OpusMedium => {
                 let _ = encoder.set_bitrate(Bitrate::Bits(192_000));
                 let _ = encoder.set_vbr(true);
-                let _ = encoder.set_inband_fec(true);
-                let _ = encoder.set_packet_loss_perc(8);
                 let _ = encoder.set_dtx(false);
             }
             Self::OpusHigh => {
                 let _ = encoder.set_bitrate(Bitrate::Bits(384_000));
                 let _ = encoder.set_vbr(true);
-                let _ = encoder.set_inband_fec(true);
-                let _ = encoder.set_packet_loss_perc(5);
                 let _ = encoder.set_dtx(false);
             }
             Self::OpusMax => {
                 let _ = encoder.set_bitrate(Bitrate::Max);
                 let _ = encoder.set_vbr(true);
-                let _ = encoder.set_inband_fec(true);
-                let _ = encoder.set_packet_loss_perc(5);
                 let _ = encoder.set_dtx(false);
             }
         }

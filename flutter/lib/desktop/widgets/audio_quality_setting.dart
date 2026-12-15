@@ -32,25 +32,25 @@ const List<AudioQualityTierSpec> kAudioQualityTiers = [
   AudioQualityTierSpec(
     key: 'opus-low',
     label: 'Opus 低',
-    detail: '48 kHz · Sinc · Opus LowDelay + FEC · 96 kbps · 20 ms',
+    detail: '48 kHz · Sinc · Opus LowDelay · 96 kbps · 20 ms',
     rank: 1,
   ),
   AudioQualityTierSpec(
     key: 'opus-medium',
     label: 'Opus 中',
-    detail: '48 kHz · Sinc · Opus Audio + FEC · 192 kbps · 20 ms',
+    detail: '48 kHz · Sinc · Opus Audio · 192 kbps · 20 ms',
     rank: 2,
   ),
   AudioQualityTierSpec(
     key: 'opus-high',
     label: 'Opus 高',
-    detail: '48 kHz · Sinc · Opus Audio (C10) + FEC · 384 kbps · 20 ms',
+    detail: '48 kHz · Sinc · Opus Audio (High) · 384 kbps · 20 ms',
     rank: 3,
   ),
   AudioQualityTierSpec(
     key: 'opus-max',
     label: 'Opus 极高',
-    detail: '48 kHz · Sinc · Opus Audio (C10) + FEC · 510 kbps · 20 ms',
+    detail: '48 kHz · Sinc · Opus Audio (High) · 510 kbps · 20 ms',
     rank: 4,
   ),
 ];
@@ -177,6 +177,8 @@ class _HostAudioQualitySectionState extends State<HostAudioQualitySection> {
               DropdownButton<String>(
                 value: _selectedKey,
                 isDense: true,
+                itemHeight: null,
+                menuMaxHeight: 420,
                 underline: Container(
                   height: 1,
                   color: Theme.of(context).dividerColor,
@@ -193,33 +195,37 @@ class _HostAudioQualitySectionState extends State<HostAudioQualitySection> {
                       ),
                     )
                     .toList(),
-                // Dropdown list shows tier name + grey technical parameters.
+                // Dropdown list shows tier name + grey technical parameters without vertical overflow.
                 items: kAudioQualityTiers
                     .map(
                       (tier) => DropdownMenuItem<String>(
                         value: tier.key,
-                        child: Padding(
-                          padding: const EdgeInsets.symmetric(vertical: 4),
-                          child: Column(
-                            mainAxisSize: MainAxisSize.min,
-                            crossAxisAlignment: CrossAxisAlignment.start,
-                            children: [
-                              Text(
-                                tier.label,
-                                style: const TextStyle(
-                                  fontSize: 13.5,
-                                  fontWeight: FontWeight.w500,
+                        child: ConstrainedBox(
+                          constraints: const BoxConstraints(minWidth: 320),
+                          child: Padding(
+                            padding: const EdgeInsets.symmetric(vertical: 6),
+                            child: Column(
+                              mainAxisSize: MainAxisSize.min,
+                              crossAxisAlignment: CrossAxisAlignment.start,
+                              children: [
+                                Text(
+                                  tier.label,
+                                  style: const TextStyle(
+                                    fontSize: 13.5,
+                                    fontWeight: FontWeight.w500,
+                                  ),
                                 ),
-                              ),
-                              const SizedBox(height: 1),
-                              Text(
-                                tier.detail,
-                                style: TextStyle(
-                                  fontSize: 11,
-                                  color: hintColor,
+                                const SizedBox(height: 2),
+                                Text(
+                                  tier.detail,
+                                  style: TextStyle(
+                                    fontSize: 11,
+                                    color: hintColor,
+                                    height: 1.25,
+                                  ),
                                 ),
-                              ),
-                            ],
+                              ],
+                            ),
                           ),
                         ),
                       ),
@@ -244,6 +250,51 @@ class _HostAudioQualitySectionState extends State<HostAudioQualitySection> {
       ),
     );
   }
+}
+
+class SessionAudioQualityState {
+  final String selected;
+  final Map<String, dynamic>? status;
+  final bool supportsNegotiation;
+
+  const SessionAudioQualityState({
+    required this.selected,
+    required this.status,
+    required this.supportsNegotiation,
+  });
+}
+
+Future<SessionAudioQualityState> loadSessionAudioQualityState(
+  SessionID sessionId,
+  FFI ffi,
+) async {
+  final savedRaw = (await bind.sessionGetOption(
+        sessionId: sessionId,
+        arg: kOptionAudioQuality,
+      )) ??
+      '';
+  final selected = savedRaw.trim().isEmpty ? 'follow' : savedRaw.trim();
+  Map<String, dynamic>? status;
+  try {
+    final raw = (await bind.sessionGetOption(
+          sessionId: sessionId,
+          arg: kOptionAudioQualityStatus,
+        )) ??
+        '';
+    if (raw.isNotEmpty) {
+      final decoded = jsonDecode(raw);
+      if (decoded is Map<String, dynamic>) {
+        status = decoded;
+      }
+    }
+  } catch (_) {}
+  final supportsNegotiation =
+      ffi.ffiModel.pi.features.audioQuality || status != null;
+  return SessionAudioQualityState(
+    selected: selected,
+    status: status,
+    supportsNegotiation: supportsNegotiation,
+  );
 }
 
 /// Controller-side per-peer Audio Quality dialog with upgrade-only negotiation transparency.

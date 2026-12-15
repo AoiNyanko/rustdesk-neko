@@ -2906,9 +2906,6 @@ pub struct AudioHandler {
     playback_status: Arc<audio_playback::AudioPlaybackStatus>,
     #[cfg(target_os = "windows")]
     playback_recovery: audio_playback_recovery::PlaybackRecovery,
-    last_frame_at: Option<Instant>,
-    last_decoded_frames: usize,
-    fec_buffer: Vec<f32>,
 }
 
 #[cfg(not(target_os = "linux"))]
@@ -3268,71 +3265,11 @@ impl AudioHandler {
             log::trace!("PulseAudio simple binding does not exists");
             return;
         }
-        let now = Instant::now();
-        let stream_rate = self.sample_rate.0.max(8000);
-        let expected_frame_ms = if self.last_decoded_frames > 0 {
-            ((self.last_decoded_frames as u64) * 1000 / (stream_rate as u64)).clamp(10, 40)
-        } else {
-            20
-        };
-        let gap_ms = self
-            .last_frame_at
-            .map(|prev| now.saturating_duration_since(prev).as_millis() as u64)
-            .unwrap_or(0);
-        let try_fec = self.last_frame_at.is_some()
-            && gap_ms >= (expected_frame_ms * 7 / 4)
-            && gap_ms <= 120;
-        self.last_frame_at = Some(now);
         let channels = self.channels;
         let sample_rate_out = self.sample_rate.1;
         #[cfg(not(target_os = "linux"))]
         let device_channel = self.device_channel;
-        let fec_buf = &mut self.fec_buffer;
-        let mut last_frames = self.last_decoded_frames;
-        let sanitize_slice = |pcm: &mut [f32]| {
-            for s in pcm.iter_mut() {
-                if !s.is_finite() {
-                    *s = 0.0;
-                } else if s.abs() > 0.98 {
-                    let excess = (s.abs() - 0.98) / 0.02;
-                    *s = s.signum() * (0.98 + 0.02 * excess.tanh());
-                }
-            }
-        };
         self.audio_decoder.as_mut().map(|(d, buffer)| {
-            if try_fec && !frame.data.is_empty() {
-                if fec_buf.len() < buffer.len() {
-                    fec_buf.resize(buffer.len(), 0.0);
-                }
-                if let Ok(fec_frames) = d.decode_float(&frame.data, fec_buf, true) {
-                    let fec_n = fec_frames * channels as usize;
-                    if fec_n > 0 && fec_n <= fec_buf.len() {
-                        sanitize_slice(&mut fec_buf[..fec_n]);
-                        #[cfg(not(target_os = "linux"))]
-                        {
-                            let config = DecodedAudioConfig {
-                                sample_rate: sample_rate_out,
-                                input_channels: channels,
-                                output_channels: device_channel,
-                            };
-                            if let Ok(output) = prepare_decoded_audio(
-                                &fec_buf[..fec_n],
-                                self.audio_resampler.as_mut(),
-                                config,
-                            ) {
-                                self.audio_buffer.append_pcm(&output);
-                            }
-                        }
-                        #[cfg(target_os = "linux")]
-                        {
-                            let data_u8 = unsafe {
-                                std::slice::from_raw_parts::<u8>(fec_buf.as_ptr() as _, fec_n * 4)
-                            };
-                            self.simple.as_mut().map(|x| x.write(data_u8));
-                        }
-                    }
-                }
-            }
             let decoded_frames = match d.decode_float(&frame.data, buffer, false) {
                 Ok(decoded_frames) => decoded_frames,
                 Err(error) => {
@@ -3340,9 +3277,15 @@ impl AudioHandler {
                     return;
                 }
             };
-            last_frames = decoded_frames;
             let n = decoded_frames * channels as usize;
-            sanitize_slice(&mut buffer[0..n]);
+            for s in &mut buffer[0..n] {
+                if !s.is_finite() {
+                    *s = 0.0;
+                } else if s.abs() > 0.98 {
+                    let excess = (s.abs() - 0.98) / 0.02;
+                    *s = s.signum() * (0.98 + 0.02 * excess.tanh());
+                }
+            }
             #[cfg(not(target_os = "linux"))]
             {
                 let config = DecodedAudioConfig {
@@ -3370,7 +3313,6 @@ impl AudioHandler {
                 self.simple.as_mut().map(|x| x.write(data_u8));
             }
         });
-        self.last_decoded_frames = last_frames;
     }
 
     /// Build audio output stream for current device.

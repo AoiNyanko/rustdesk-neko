@@ -3,9 +3,12 @@ import 'dart:convert';
 
 import 'package:flutter/material.dart';
 import 'package:flutter_hbb/common.dart';
+import 'package:flutter_hbb/main.dart';
 import 'package:flutter_hbb/models/model.dart';
 import 'package:flutter_hbb/models/server_model.dart';
+import 'package:flutter_hbb/models/state_model.dart';
 import 'package:get/get.dart';
+import 'package:window_manager/window_manager.dart';
 import 'file_model.dart';
 
 class CmFileModel {
@@ -70,7 +73,7 @@ class CmFileModel {
     if (job == null) {
       job = CmFileLog();
       jobTable.add(job);
-      _addUnread(data.connId);
+      _notifyNewTransfer(data.connId);
     }
     job.id = data.id;
     job.action =
@@ -210,6 +213,32 @@ class CmFileModel {
         currentSelectedTab.key == connId.toString())) {
       client?.unreadChatMessageCount.value += 1;
     }
+  }
+
+  void _notifyNewTransfer(int connId) {
+    if (!isDesktop || desktopType != DesktopType.cm || gFFI.serverModel.hideCm) {
+      _addUnread(connId);
+      return;
+    }
+    gFFI.serverModel.cmHiddenTimer?.cancel();
+    gFFI.serverModel.cmHiddenTimer = null;
+    Future(() async {
+      final isMinimized =
+          stateGlobal.isMinimized || await windowManager.isMinimized();
+      final isVisible = await windowManager.isVisible();
+      final isHidden = await windowManager.getOpacity() != 1;
+      final sideOpen = gFFI.chatModel.isShowCMSidePage;
+      if (!isMinimized && isVisible && !isHidden && sideOpen) {
+        _addUnread(connId);
+        return;
+      }
+      await showCmWindow(forceRestore: true);
+      gFFI.serverModel.jumpTo(connId);
+      if (!gFFI.chatModel.isShowCMSidePage) {
+        await gFFI.chatModel.toggleCMFilePage();
+      }
+      await windowOnTop(null);
+    });
   }
 }
 

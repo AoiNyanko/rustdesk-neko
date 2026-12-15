@@ -1774,13 +1774,7 @@ class _DisplayMenuState extends State<_DisplayMenu> {
         codec(),
         if (ffi.connType == ConnType.defaultConn &&
             ffiModel.permissions['audio'] != false)
-          MenuButton(
-            ffi: widget.ffi,
-            onPressed: () {
-              showSessionAudioQualityDialog(widget.ffi.sessionId, widget.ffi);
-            },
-            child: const Text('音频质量'),
-          ),
+          audioQuality(),
         if (ffi.connType == ConnType.defaultConn) streamProfile(),
         if (ffi.connType == ConnType.defaultConn) transportHotSwitchMenu(),
         if (ffi.connType == ConnType.defaultConn) peerTransportPolicyMenu(),
@@ -2023,6 +2017,102 @@ class _DisplayMenuState extends State<_DisplayMenu> {
                       child: e.child,
                       ffi: ffi))
                   .toList());
+        });
+  }
+
+  audioQuality() {
+    return futureBuilder(
+        future: loadSessionAudioQualityState(widget.ffi.sessionId, widget.ffi),
+        hasData: (data) {
+          final state = data as SessionAudioQualityState;
+          final hintColor = Theme.of(context).hintColor;
+          final summary = formatAudioEffectiveSummary(state.status);
+          final hostTier = state.status != null
+              ? audioQualityTierByKey(state.status!['host_tier']?.toString())
+              : null;
+          final upgradedByHost = state.status?['upgraded_by_host'] == true;
+          final String statusText;
+          if (!state.supportsNegotiation) {
+            statusText = '传统被控端：沿用被控端默认音频输出';
+          } else if (upgradedByHost && hostTier != null) {
+            statusText = '被控端基线更高（${hostTier.label}）· 生效：$summary';
+          } else if (summary.isNotEmpty) {
+            statusText = '当前生效：$summary';
+          } else {
+            statusText = '跟随被控端基线，可向上提升音质';
+          }
+
+          Future<void> choose(String? next) async {
+            if (next == null) return;
+            await bind.sessionPeerOption(
+              sessionId: widget.ffi.sessionId,
+              name: kOptionAudioQuality,
+              value: next,
+            );
+            if (mounted) {
+              setState(() {});
+            }
+          }
+
+          return _SubmenuButton(
+            ffi: widget.ffi,
+            child: const Text('音频质量'),
+            menuChildren: [
+              Padding(
+                padding: const EdgeInsets.fromLTRB(14, 8, 14, 6),
+                child: ConstrainedBox(
+                  constraints: const BoxConstraints(maxWidth: 320),
+                  child: Text(
+                    statusText,
+                    style: TextStyle(fontSize: 11.5, color: hintColor),
+                  ),
+                ),
+              ),
+              const Divider(height: 1),
+              RdoMenuButton<String>(
+                value: 'follow',
+                groupValue: state.selected,
+                onChanged: state.supportsNegotiation ? choose : null,
+                ffi: ffi,
+                child: Padding(
+                  padding: const EdgeInsets.symmetric(vertical: 3),
+                  child: Column(
+                    mainAxisSize: MainAxisSize.min,
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      const Text('跟随被控端', style: TextStyle(fontSize: 13.5)),
+                      Text(
+                        '使用被控端默认音质设定',
+                        style: TextStyle(fontSize: 11, color: hintColor),
+                      ),
+                    ],
+                  ),
+                ),
+              ),
+              ...kAudioQualityTiers.map(
+                (tier) => RdoMenuButton<String>(
+                  value: tier.key,
+                  groupValue: state.selected,
+                  onChanged: state.supportsNegotiation ? choose : null,
+                  ffi: ffi,
+                  child: Padding(
+                    padding: const EdgeInsets.symmetric(vertical: 3),
+                    child: Column(
+                      mainAxisSize: MainAxisSize.min,
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Text(tier.label, style: const TextStyle(fontSize: 13.5)),
+                        Text(
+                          tier.detail,
+                          style: TextStyle(fontSize: 11, color: hintColor),
+                        ),
+                      ],
+                    ),
+                  ),
+                ),
+              ),
+            ],
+          );
         });
   }
 

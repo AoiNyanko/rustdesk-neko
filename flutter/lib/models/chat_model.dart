@@ -387,9 +387,6 @@ class ChatModel with ChangeNotifier {
       return;
     }
     if (text.isEmpty) return;
-    if (desktopType == DesktopType.cm) {
-      await showCmWindow();
-    }
     String? peerId;
     if (id == clientModeID) {
       peerId = session.id;
@@ -409,10 +406,10 @@ class ChatModel with ChangeNotifier {
     if (!isDesktop && chatIconOverlayEntry == null) {
       showChatIconOverlay();
     }
-    // show chat page
-    await showChatPage(messagekey);
     late final ChatUser chatUser;
     if (id == clientModeID) {
+      // show chat page for controller side
+      await showChatPage(messagekey);
       chatUser = ChatUser(
         firstName: session.ffiModel.pi.username,
         id: peerId,
@@ -448,16 +445,33 @@ class ChatModel with ChangeNotifier {
         return;
       }
       if (isDesktop) {
-        windowOnTop(null);
-        // disable auto jumpTo other tab when hasFocus, and mark unread message
+        session.serverModel.cmHiddenTimer?.cancel();
+        session.serverModel.cmHiddenTimer = null;
+        final isMinimized =
+            stateGlobal.isMinimized || await windowManager.isMinimized();
+        final isVisible = await windowManager.isVisible();
+        final isHidden = await windowManager.getOpacity() != 1;
         final currentSelectedTab =
             session.serverModel.tabController.state.value.selectedTabInfo;
-        if (currentSelectedTab.key != id.toString() && inputNode.hasFocus) {
-          client.unreadChatMessageCount.value += 1;
+        final isSameTab = currentSelectedTab.key == id.toString();
+
+        // If CM is already un-minimized & visible with chat side panel open,
+        // keep current chat undisturbed and show unread badge on other tabs.
+        if (!isMinimized && isVisible && !isHidden && _isShowCMSidePage) {
+          if (!isSameTab) {
+            client.unreadChatMessageCount.value += 1;
+          }
         } else {
+          // CM is minimized/hidden OR chat side page is closed: restore & switch to chat.
+          if (desktopType == DesktopType.cm) {
+            await showCmWindow(forceRestore: true);
+          }
           parent.target?.serverModel.jumpTo(id);
+          await showChatPage(messagekey);
+          await windowOnTop(null);
         }
       } else {
+        await showChatPage(messagekey);
         if (HomePage.homeKey.currentState?.isChatPageCurrentTab != true ||
             _currentKey != messagekey) {
           client.unreadChatMessageCount.value += 1;
