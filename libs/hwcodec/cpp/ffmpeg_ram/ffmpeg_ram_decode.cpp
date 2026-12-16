@@ -47,6 +47,7 @@ public:
   int64_t luid_ = 0;
   RamDecodeCallback callback_ = NULL;
   DataFormat data_format_;
+  bool seh_faulted_ = false;
 
 #ifdef CFG_PKG_TRACE
   int in_ = 0;
@@ -331,19 +332,36 @@ private:
   }
 };
 
-} // namespace
-
-extern "C" void ffmpeg_ram_free_decoder(FFmpegRamDecoder *decoder) {
+static bool ram_free_decoder_impl(void *raw) {
+  auto *decoder = static_cast<FFmpegRamDecoder *>(raw);
   try {
     if (!decoder)
-      return;
+      return true;
     decoder->free_decoder();
     delete decoder;
-    decoder = NULL;
+    return true;
   } catch (const std::exception &e) {
     LOG_ERROR(std::string("ffmpeg_ram_free_decoder exception:") + e.what());
   } catch (...) {
     LOG_ERROR("ffmpeg_ram_free_decoder: unknown exception");
+  }
+  return false;
+}
+
+} // namespace
+
+extern "C" void ffmpeg_ram_free_decoder(FFmpegRamDecoder *decoder) {
+  if (!decoder)
+    return;
+  if (decoder->seh_faulted_) {
+    LOG_WARN(std::string("ffmpeg_ram_free_decoder: skipping teardown of SEH-faulted decoder ") +
+             decoder->name_);
+    return;
+  }
+  unsigned long seh_code = 0;
+  if (!hwcodec_seh::invoke(ram_free_decoder_impl, decoder, &seh_code) && seh_code != 0) {
+    LOG_ERROR(std::string("ffmpeg_ram_free_decoder: SEH exception code=") +
+              std::to_string(seh_code));
   }
 }
 
@@ -431,6 +449,9 @@ extern "C" int ffmpeg_ram_decode(FFmpegRamDecoder *decoder, const uint8_t *data,
   RamDecodeCtx ctx{decoder, data, length, obj, HWCODEC_ERR_COMMON};
   unsigned long seh_code = 0;
   if (!hwcodec_seh::invoke(ram_decode_impl, &ctx, &seh_code) && seh_code != 0) {
+    if (decoder) {
+      decoder->seh_faulted_ = true;
+    }
     LOG_ERROR(std::string("ffmpeg_ram_decode: SEH exception code=") +
               std::to_string(seh_code));
     return HWCODEC_ERR_COMMON;

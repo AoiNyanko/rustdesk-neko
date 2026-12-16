@@ -123,6 +123,7 @@ public:
   AVBufferRef *hw_device_ctx_ = NULL;
   AVFrame *hw_frame_ = NULL;
   bool force_keyframe_ = false;
+  bool seh_faulted_ = false;
 
   FFmpegRamEncoder(const char *name, const char *mc_name, int width, int height,
                    int pixfmt, int align, int fps, int gop, int rc, int quality,
@@ -539,6 +540,9 @@ extern "C" int ffmpeg_ram_encode(FFmpegRamEncoder *encoder, const uint8_t *data,
   RamEncodeCtx ctx{encoder, data, length, obj, ms, -1};
   unsigned long seh_code = 0;
   if (!hwcodec_seh::invoke(ram_encode_impl, &ctx, &seh_code) && seh_code != 0) {
+    if (encoder) {
+      encoder->seh_faulted_ = true;
+    }
     LOG_ERROR(std::string("ffmpeg_ram_encode: SEH exception code=") +
               std::to_string(seh_code));
     return -1;
@@ -547,6 +551,13 @@ extern "C" int ffmpeg_ram_encode(FFmpegRamEncoder *encoder, const uint8_t *data,
 }
 
 extern "C" void ffmpeg_ram_free_encoder(FFmpegRamEncoder *encoder) {
+  if (!encoder)
+    return;
+  if (encoder->seh_faulted_) {
+    LOG_WARN(std::string("ffmpeg_ram_free_encoder: skipping teardown of SEH-faulted encoder ") +
+             encoder->name_);
+    return;
+  }
   unsigned long seh_code = 0;
   if (!hwcodec_seh::invoke(ram_free_encoder_impl, encoder, &seh_code) && seh_code != 0) {
     LOG_ERROR(std::string("ffmpeg_ram_free_encoder: SEH exception code=") +

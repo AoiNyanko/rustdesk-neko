@@ -565,7 +565,7 @@ fn get_mime_type(codec: DataFormat) -> &'static str {
     }
 }
 
-pub const HWCODEC_PROBE_VERSION: u32 = 4;
+pub const HWCODEC_PROBE_VERSION: u32 = 5;
 
 #[derive(Debug, Default, Serialize, Deserialize, Clone)]
 pub struct HwCodecConfig {
@@ -879,8 +879,9 @@ fn spawn_check_hwcodec_child() {
             if let Ok(mut child) = std::process::Command::new(exe).arg(arg).spawn() {
                 #[cfg(windows)]
                 hwcodec::common::child_exit_when_parent_exit(child.id());
-                // wait up to 30 seconds, it maybe slow on windows startup for poorly performing machines
-                for _ in 0..30 {
+                // Wait up to 60 seconds: multi-adapter and virtualized GPU-PV environments
+                // can legitimately take 25-35s across VRAM + RAM encode/decode probes.
+                for _ in 0..60 {
                     std::thread::sleep(std::time::Duration::from_secs(1));
                     if let Ok(Some(_)) = child.try_wait() {
                         break;
