@@ -202,7 +202,12 @@ impl Encoder {
                             if let Ok(available) =
                                 crate::vram::Available::deserialize(_vram.as_str())
                             {
-                                return available.contains(true, _vendor, _format);
+                                // Only narrow RAM probe by VRAM results when this vendor has at
+                                // least one working VRAM encoder; otherwise let RAM probe try
+                                // this vendor independently (still gated by supported_gpu).
+                                if available.e.iter().any(|f| f.vendor == _vendor) {
+                                    return available.contains(true, _vendor, _format);
+                                }
                             }
                         }
                     }

@@ -15,6 +15,7 @@
 
 #define LOG_MODULE "WIN"
 #include "log.h"
+#include "seh_guard.h"
 
 #define NUMVERTICES 6
 
@@ -683,6 +684,20 @@ bool Adapter::SetMultithreadProtected() {
   return true;
 }
 
+namespace {
+
+struct SingleAdapterInitCtx {
+  Adapter *adapter;
+  IDXGIAdapter1 *dxgi_adapter;
+};
+
+static bool single_adapter_init_impl(void *raw) {
+  auto *c = static_cast<SingleAdapterInitCtx *>(raw);
+  return c->adapter->Init(c->dxgi_adapter);
+}
+
+} // namespace
+
 bool Adapters::Init(AdapterVendor vendor) {
   HRB(CreateDXGIFactory1(IID_IDXGIFactory1,
                          (void **)factory1_.ReleaseAndGetAddressOf()));
@@ -696,8 +711,15 @@ bool Adapters::Init(AdapterVendor vendor) {
     tmpAdapter->GetDesc1(&desc);
     if (desc.VendorId == static_cast<UINT>(vendor)) {
       auto adapter = std::make_unique<Adapter>();
-      if (adapter->Init(tmpAdapter.Get())) {
+      SingleAdapterInitCtx ctx{adapter.get(), tmpAdapter.Get()};
+      unsigned long seh_code = 0;
+      if (hwcodec_seh::invoke(single_adapter_init_impl, &ctx, &seh_code)) {
         adapters_.push_back(std::move(adapter));
+      } else if (seh_code != 0) {
+        LOG_ERROR(std::string("Adapters::Init: SEH exception on adapter luid=") +
+                  std::to_string(LUID(desc)) + " vendor=0x" +
+                  std::to_string(desc.VendorId) + " code=" +
+                  std::to_string(seh_code));
       }
     }
   }
