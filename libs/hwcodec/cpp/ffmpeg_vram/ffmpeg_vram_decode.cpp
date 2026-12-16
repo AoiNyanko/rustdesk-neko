@@ -9,6 +9,7 @@ extern "C" {
 #include <libavutil/pixdesc.h>
 }
 #include <libavutil/hwcontext_d3d11va.h>
+#include "seh_guard.h"
 #include <memory>
 #include <mutex>
 #include <stdbool.h>
@@ -377,14 +378,55 @@ extern "C" int ffmpeg_vram_decode(FFmpegVRamDecoder *decoder,
   return HWCODEC_ERR_COMMON;
 }
 
+namespace {
+
+struct VramDecodeInitAdaptersCtx {
+  Adapters *adapters;
+  AdapterVendor vendor;
+};
+
+static bool vram_decode_init_adapters_impl(void *raw) {
+  auto *c = static_cast<VramDecodeInitAdaptersCtx *>(raw);
+  return c->adapters->Init(c->vendor);
+}
+
+struct VramDecodeProbeCtx {
+  int64_t luid;
+  DataFormat data_format;
+  uint8_t *data;
+  int32_t length;
+  bool ok;
+};
+
+static bool vram_decode_probe_impl(void *raw) {
+  auto *c = static_cast<VramDecodeProbeCtx *>(raw);
+  using DecoderPtr = std::unique_ptr<FFmpegVRamDecoder,
+                                     decltype(&ffmpeg_vram_destroy_decoder)>;
+  DecoderPtr p(ffmpeg_vram_new_decoder(nullptr, c->luid, c->data_format),
+               ffmpeg_vram_destroy_decoder);
+  if (!p)
+    return false;
+  bool succ = true;
+  int64_t elapsed = 0;
+  if (c->data && c->length > 0) {
+    auto start = util::now();
+    succ = ffmpeg_vram_decode(p.get(), c->data, c->length, nullptr, nullptr) == 0;
+    elapsed = util::elapsed_ms(start);
+  }
+  if (succ && elapsed < TEST_TIMEOUT_MS) {
+    c->ok = true;
+  }
+  return true;
+}
+
+} // namespace
+
 extern "C" int ffmpeg_vram_test_decode(int64_t *outLuids, int32_t *outVendors,
                                        int32_t maxDescNum, int32_t *outDescNum,
                                        DataFormat dataFormat,
                                        uint8_t *data, int32_t length,
                                        const int64_t *excludedLuids, const int32_t *excludeFormats, int32_t excludeCount) noexcept {
   try {
-    using DecoderPtr = std::unique_ptr<FFmpegVRamDecoder,
-                                      decltype(&ffmpeg_vram_destroy_decoder)>;
     int count = 0;
     struct VendorMapping {
       AdapterVendor adapter_vendor;
@@ -398,29 +440,34 @@ extern "C" int ffmpeg_vram_test_decode(int64_t *outLuids, int32_t *outVendors,
     
     for (auto vendorMap : vendors) {
       Adapters adapters;
-      if (!adapters.Init(vendorMap.adapter_vendor))
+      VramDecodeInitAdaptersCtx init_ctx{&adapters, vendorMap.adapter_vendor};
+      unsigned long seh_code = 0;
+      if (!hwcodec_seh::invoke(vram_decode_init_adapters_impl, &init_ctx, &seh_code)) {
+        if (seh_code != 0) {
+          LOG_ERROR(std::string("ffmpeg_vram_test_decode: SEH exception in Adapters::Init, code=") +
+                    std::to_string(seh_code));
+        }
         continue;
+      }
       for (auto &adapter : adapters.adapters_) {
         int64_t currentLuid = LUID(adapter.get()->desc1_);
         if (util::skip_test(excludedLuids, excludeFormats, excludeCount, currentLuid, dataFormat)) {
           continue;
         }
 
-        DecoderPtr p(
-            ffmpeg_vram_new_decoder(nullptr, LUID(adapter.get()->desc1_), dataFormat),
-            ffmpeg_vram_destroy_decoder);
-        if (!p)
+        VramDecodeProbeCtx probe_ctx{currentLuid, dataFormat, data, length, false};
+        unsigned long probe_seh = 0;
+        if (!hwcodec_seh::invoke(vram_decode_probe_impl, &probe_ctx, &probe_seh)) {
+          if (probe_seh != 0) {
+            LOG_ERROR(std::string("ffmpeg_vram_test_decode: SEH exception on luid=") +
+                      std::to_string(currentLuid) + " format=" + std::to_string(dataFormat) +
+                      " code=" + std::to_string(probe_seh));
+          }
           continue;
-        bool succ = true;
-        int64_t elapsed = 0;
-        if (data && length > 0) {
-          auto start = util::now();
-          succ = ffmpeg_vram_decode(p.get(), data, length, nullptr, nullptr) == 0;
-          elapsed = util::elapsed_ms(start);
         }
-        if (succ && elapsed < TEST_TIMEOUT_MS) {
-          outLuids[count] = LUID(adapter.get()->desc1_);
-          outVendors[count] = (int32_t)vendorMap.driver_vendor;  // Map adapter vendor to driver vendor
+        if (probe_ctx.ok) {
+          outLuids[count] = currentLuid;
+          outVendors[count] = (int32_t)vendorMap.driver_vendor;
           count += 1;
         }
         if (count >= maxDescNum)

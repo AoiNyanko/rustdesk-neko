@@ -13,6 +13,7 @@ extern "C" {
 #include <string.h>
 
 #include "common.h"
+#include "seh_guard.h"
 
 #define LOG_MODULE "FFMPEG_RAM_ENC"
 #include <log.h>
@@ -423,20 +424,42 @@ private:
 
 } // namespace
 
-extern "C" FFmpegRamEncoder *
-ffmpeg_ram_new_encoder(const char *name, const char *mc_name, int width,
-                       int height, int pixfmt, int align, int fps, int gop,
-                       int rc, int quality, int kbs, int q, int thread_count,
-                       int gpu, int *linesize, int *offset, int *length,
-                       RamEncodeCallback callback) {
+namespace {
+
+struct RamNewEncoderCtx {
+  const char *name;
+  const char *mc_name;
+  int width;
+  int height;
+  int pixfmt;
+  int align;
+  int fps;
+  int gop;
+  int rc;
+  int quality;
+  int kbs;
+  int q;
+  int thread_count;
+  int gpu;
+  int *linesize;
+  int *offset;
+  int *length;
+  RamEncodeCallback callback;
+  FFmpegRamEncoder *out;
+};
+
+static bool ram_new_encoder_impl(void *raw) {
+  auto *c = static_cast<RamNewEncoderCtx *>(raw);
   FFmpegRamEncoder *encoder = NULL;
   try {
-    encoder = new FFmpegRamEncoder(name, mc_name, width, height, pixfmt, align,
-                                   fps, gop, rc, quality, kbs, q, thread_count,
-                                   gpu, callback);
+    encoder = new FFmpegRamEncoder(c->name, c->mc_name, c->width, c->height,
+                                   c->pixfmt, c->align, c->fps, c->gop, c->rc,
+                                   c->quality, c->kbs, c->q, c->thread_count,
+                                   c->gpu, c->callback);
     if (encoder) {
-      if (encoder->init(linesize, offset, length)) {
-        return encoder;
+      if (encoder->init(c->linesize, c->offset, c->length)) {
+        c->out = encoder;
+        return true;
       }
     }
   } catch (const std::exception &e) {
@@ -447,34 +470,87 @@ ffmpeg_ram_new_encoder(const char *name, const char *mc_name, int width,
   if (encoder) {
     encoder->free_encoder();
     delete encoder;
-    encoder = NULL;
   }
-  return NULL;
+  c->out = NULL;
+  return false;
 }
 
-extern "C" int ffmpeg_ram_encode(FFmpegRamEncoder *encoder, const uint8_t *data,
-                                 int length, const void *obj, uint64_t ms) {
+struct RamEncodeCtx {
+  FFmpegRamEncoder *encoder;
+  const uint8_t *data;
+  int length;
+  const void *obj;
+  uint64_t ms;
+  int ret;
+};
+
+static bool ram_encode_impl(void *raw) {
+  auto *c = static_cast<RamEncodeCtx *>(raw);
   try {
-    return encoder->encode(data, length, obj, ms);
+    c->ret = c->encoder->encode(c->data, c->length, c->obj, c->ms);
+    return true;
   } catch (const std::exception &e) {
     LOG_ERROR(std::string("ffmpeg_ram_encode failed, ") + std::string(e.what()));
   } catch (...) {
     LOG_ERROR("ffmpeg_ram_encode: unknown exception");
   }
-  return -1;
+  c->ret = -1;
+  return false;
 }
 
-extern "C" void ffmpeg_ram_free_encoder(FFmpegRamEncoder *encoder) {
+static bool ram_free_encoder_impl(void *raw) {
+  auto *encoder = static_cast<FFmpegRamEncoder *>(raw);
   try {
     if (!encoder)
-      return;
+      return true;
     encoder->free_encoder();
     delete encoder;
-    encoder = NULL;
+    return true;
   } catch (const std::exception &e) {
     LOG_ERROR(std::string("free encoder failed, ") + std::string(e.what()));
   } catch (...) {
     LOG_ERROR("ffmpeg_ram_free_encoder: unknown exception");
+  }
+  return false;
+}
+
+} // namespace
+
+extern "C" FFmpegRamEncoder *
+ffmpeg_ram_new_encoder(const char *name, const char *mc_name, int width,
+                       int height, int pixfmt, int align, int fps, int gop,
+                       int rc, int quality, int kbs, int q, int thread_count,
+                       int gpu, int *linesize, int *offset, int *length,
+                       RamEncodeCallback callback) {
+  RamNewEncoderCtx ctx{name, mc_name, width, height, pixfmt, align, fps, gop,
+                       rc, quality, kbs, q, thread_count, gpu, linesize, offset,
+                       length, callback, NULL};
+  unsigned long seh_code = 0;
+  if (!hwcodec_seh::invoke(ram_new_encoder_impl, &ctx, &seh_code) && seh_code != 0) {
+    LOG_ERROR(std::string("ffmpeg_ram_new_encoder: SEH exception for ") +
+              (name ? name : "null") + " code=" + std::to_string(seh_code));
+    return NULL;
+  }
+  return ctx.out;
+}
+
+extern "C" int ffmpeg_ram_encode(FFmpegRamEncoder *encoder, const uint8_t *data,
+                                 int length, const void *obj, uint64_t ms) {
+  RamEncodeCtx ctx{encoder, data, length, obj, ms, -1};
+  unsigned long seh_code = 0;
+  if (!hwcodec_seh::invoke(ram_encode_impl, &ctx, &seh_code) && seh_code != 0) {
+    LOG_ERROR(std::string("ffmpeg_ram_encode: SEH exception code=") +
+              std::to_string(seh_code));
+    return -1;
+  }
+  return ctx.ret;
+}
+
+extern "C" void ffmpeg_ram_free_encoder(FFmpegRamEncoder *encoder) {
+  unsigned long seh_code = 0;
+  if (!hwcodec_seh::invoke(ram_free_encoder_impl, encoder, &seh_code) && seh_code != 0) {
+    LOG_ERROR(std::string("ffmpeg_ram_free_encoder: SEH exception code=") +
+              std::to_string(seh_code));
   }
 }
 

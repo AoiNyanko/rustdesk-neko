@@ -9,6 +9,7 @@ extern "C" {
 #ifdef _WIN32
 #include <libavutil/hwcontext_d3d11va.h>
 #endif
+#include "seh_guard.h"
 
 #include <memory>
 #include <stdbool.h>
@@ -583,14 +584,64 @@ int ffmpeg_vram_request_keyframe(FFmpegVRamEncoder *encoder) noexcept {
   return -1;
 }
 
+namespace {
+
+struct VramInitAdaptersCtx {
+  Adapters *adapters;
+  AdapterVendor vendor;
+};
+
+static bool vram_init_adapters_impl(void *raw) {
+  auto *c = static_cast<VramInitAdaptersCtx *>(raw);
+  return c->adapters->Init(c->vendor);
+}
+
+struct VramEncodeProbeCtx {
+  void *device;
+  int64_t luid;
+  DataFormat data_format;
+  int32_t width;
+  int32_t height;
+  int32_t kbs;
+  int32_t framerate;
+  int32_t gop;
+  bool ok;
+};
+
+static bool vram_encode_probe_impl(void *raw) {
+  auto *c = static_cast<VramEncodeProbeCtx *>(raw);
+  using EncoderPtr = std::unique_ptr<FFmpegVRamEncoder,
+                                     decltype(&ffmpeg_vram_destroy_encoder)>;
+  EncoderPtr e(
+      ffmpeg_vram_new_encoder(c->device, c->luid, c->data_format, c->width,
+                              c->height, c->kbs, c->framerate, c->gop),
+      ffmpeg_vram_destroy_encoder);
+  if (!e)
+    return false;
+  if (e->native_->EnsureTexture(e->width_, e->height_)) {
+    e->native_->next();
+    int32_t key_obj = 0;
+    auto start = util::now();
+    bool succ = ffmpeg_vram_encode(e.get(), e->native_->GetCurrentTexture(),
+                                   util_encode::vram_encode_test_callback,
+                                   &key_obj, 0) == 0 &&
+                key_obj == 1;
+    int64_t elapsed = util::elapsed_ms(start);
+    if (succ && elapsed < TEST_TIMEOUT_MS) {
+      c->ok = true;
+    }
+  }
+  return true;
+}
+
+} // namespace
+
 int ffmpeg_vram_test_encode(int64_t *outLuids, int32_t *outVendors, int32_t maxDescNum,
                             int32_t *outDescNum, DataFormat dataFormat,
                             int32_t width, int32_t height, int32_t kbs,
                             int32_t framerate, int32_t gop,
                             const int64_t *excludedLuids, const int32_t *excludeFormats, int32_t excludeCount) noexcept {
   try {
-    using EncoderPtr = std::unique_ptr<FFmpegVRamEncoder,
-                                      decltype(&ffmpeg_vram_destroy_encoder)>;
     int count = 0;
     struct VendorMapping {
        AdapterVendor adapter_vendor;
@@ -604,33 +655,37 @@ int ffmpeg_vram_test_encode(int64_t *outLuids, int32_t *outVendors, int32_t maxD
     
     for (auto vendorMap : vendors) {
       Adapters adapters;
-      if (!adapters.Init(vendorMap.adapter_vendor))
+      VramInitAdaptersCtx init_ctx{&adapters, vendorMap.adapter_vendor};
+      unsigned long seh_code = 0;
+      if (!hwcodec_seh::invoke(vram_init_adapters_impl, &init_ctx, &seh_code)) {
+        if (seh_code != 0) {
+          LOG_ERROR(std::string("ffmpeg_vram_test_encode: SEH exception in Adapters::Init, code=") +
+                    std::to_string(seh_code));
+        }
         continue;
+      }
       for (auto &adapter : adapters.adapters_) {
         int64_t currentLuid = LUID(adapter.get()->desc1_);
         if (util::skip_test(excludedLuids, excludeFormats, excludeCount, currentLuid, dataFormat)) {
           continue;
         }
         
-        EncoderPtr e(
-            ffmpeg_vram_new_encoder(
-                (void *)adapter.get()->device_.Get(), currentLuid,
-                dataFormat, width, height, kbs, framerate, gop),
-            ffmpeg_vram_destroy_encoder);
-        if (!e)
-          continue;
-        if (e->native_->EnsureTexture(e->width_, e->height_)) {
-          e->native_->next();
-          int32_t key_obj = 0;
-          auto start = util::now();
-          bool succ = ffmpeg_vram_encode(e.get(), e->native_->GetCurrentTexture(), util_encode::vram_encode_test_callback,
-                                 &key_obj, 0) == 0 && key_obj == 1;
-          int64_t elapsed = util::elapsed_ms(start);
-          if (succ && elapsed < TEST_TIMEOUT_MS) {
-            outLuids[count] = currentLuid;
-            outVendors[count] = (int32_t)vendorMap.driver_vendor;  // Map adapter vendor to driver vendor
-            count += 1;
+        VramEncodeProbeCtx probe_ctx{
+            (void *)adapter.get()->device_.Get(), currentLuid, dataFormat,
+            width, height, kbs, framerate, gop, false};
+        unsigned long probe_seh = 0;
+        if (!hwcodec_seh::invoke(vram_encode_probe_impl, &probe_ctx, &probe_seh)) {
+          if (probe_seh != 0) {
+            LOG_ERROR(std::string("ffmpeg_vram_test_encode: SEH exception on luid=") +
+                      std::to_string(currentLuid) + " format=" + std::to_string(dataFormat) +
+                      " code=" + std::to_string(probe_seh));
           }
+          continue;
+        }
+        if (probe_ctx.ok) {
+          outLuids[count] = currentLuid;
+          outVendors[count] = (int32_t)vendorMap.driver_vendor;
+          count += 1;
         }
         if (count >= maxDescNum)
           break;

@@ -3,10 +3,12 @@
 
 #define LOG_MODULE "AMF_SUPPORT"
 #include "log.h"
+#include "seh_guard.h"
 
-extern "C" {
+namespace {
 
-int amf_driver_support() noexcept {
+static bool amf_driver_support_impl(void *raw) {
+  int *ret = static_cast<int *>(raw);
   // Keep the DLL loaded until any driver exception has been handled.
   struct ProbeFactory : AMFFactoryHelper {
     ~ProbeFactory() {
@@ -21,13 +23,30 @@ int amf_driver_support() noexcept {
     AMF_RESULT res = factory.Init();
     if (res == AMF_OK) {
       factory.Terminate();
-      return 0;
+      *ret = 0;
+      return true;
     }
   } catch (const std::exception &e) {
     LOG_TRACE(std::string("AMF driver unavailable: ") + e.what());
   } catch (...) {
     LOG_ERROR("amf_driver_support: unknown exception");
   }
-  return -1;
+  *ret = -1;
+  return false;
+}
+
+} // namespace
+
+extern "C" {
+
+int amf_driver_support() noexcept {
+  int ret = -1;
+  unsigned long seh_code = 0;
+  if (!hwcodec_seh::invoke(amf_driver_support_impl, &ret, &seh_code) && seh_code != 0) {
+    LOG_ERROR(std::string("amf_driver_support: SEH exception code=") +
+              std::to_string(seh_code));
+    return -1;
+  }
+  return ret;
 }
 } // extern "C"

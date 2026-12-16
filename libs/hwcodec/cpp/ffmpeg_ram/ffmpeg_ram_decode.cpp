@@ -14,6 +14,7 @@ extern "C" {
 
 #define LOG_MODULE "FFMPEG_RAM_DEC"
 #include <log.h>
+#include "seh_guard.h"
 #include <util.h>
 
 #ifdef _WIN32
@@ -346,16 +347,27 @@ extern "C" void ffmpeg_ram_free_decoder(FFmpegRamDecoder *decoder) {
   }
 }
 
-extern "C" FFmpegRamDecoder *
-ffmpeg_ram_new_decoder(const char *name, int device_type, int thread_count,
-                       int64_t luid, RamDecodeCallback callback) {
+namespace {
+
+struct RamNewDecoderCtx {
+  const char *name;
+  int device_type;
+  int thread_count;
+  int64_t luid;
+  RamDecodeCallback callback;
+  FFmpegRamDecoder *out;
+};
+
+static bool ram_new_decoder_impl(void *raw) {
+  auto *c = static_cast<RamNewDecoderCtx *>(raw);
   FFmpegRamDecoder *decoder = NULL;
   try {
-    decoder =
-        new FFmpegRamDecoder(name, device_type, thread_count, luid, callback);
+    decoder = new FFmpegRamDecoder(c->name, c->device_type, c->thread_count,
+                                   c->luid, c->callback);
     if (decoder) {
       if (decoder->reset() == 0) {
-        return decoder;
+        c->out = decoder;
+        return true;
       }
     }
   } catch (std::exception &e) {
@@ -366,24 +378,62 @@ ffmpeg_ram_new_decoder(const char *name, int device_type, int thread_count,
   if (decoder) {
     decoder->free_decoder();
     delete decoder;
-    decoder = NULL;
   }
-  return NULL;
+  c->out = NULL;
+  return false;
 }
 
-extern "C" int ffmpeg_ram_decode(FFmpegRamDecoder *decoder, const uint8_t *data,
-                                 int length, const void *obj) {
+struct RamDecodeCtx {
+  FFmpegRamDecoder *decoder;
+  const uint8_t *data;
+  int length;
+  const void *obj;
+  int ret;
+};
+
+static bool ram_decode_impl(void *raw) {
+  auto *c = static_cast<RamDecodeCtx *>(raw);
   try {
-    int ret = decoder->decode(data, length, obj);
-    if (DataFormat::H265 == decoder->data_format_ && util_decode::has_flag_could_not_find_ref_with_poc()) {
-      return HWCODEC_ERR_HEVC_COULD_NOT_FIND_POC;
+    int ret = c->decoder->decode(c->data, c->length, c->obj);
+    if (DataFormat::H265 == c->decoder->data_format_ &&
+        util_decode::has_flag_could_not_find_ref_with_poc()) {
+      c->ret = HWCODEC_ERR_HEVC_COULD_NOT_FIND_POC;
     } else {
-      return ret == 0 ? HWCODEC_SUCCESS : HWCODEC_ERR_COMMON;
+      c->ret = ret == 0 ? HWCODEC_SUCCESS : HWCODEC_ERR_COMMON;
     }
+    return true;
   } catch (const std::exception &e) {
     LOG_ERROR(std::string("ffmpeg_ram_decode exception:") + e.what());
   } catch (...) {
     LOG_ERROR("ffmpeg_ram_decode: unknown exception");
   }
-  return HWCODEC_ERR_COMMON;
+  c->ret = HWCODEC_ERR_COMMON;
+  return false;
+}
+
+} // namespace
+
+extern "C" FFmpegRamDecoder *
+ffmpeg_ram_new_decoder(const char *name, int device_type, int thread_count,
+                       int64_t luid, RamDecodeCallback callback) {
+  RamNewDecoderCtx ctx{name, device_type, thread_count, luid, callback, NULL};
+  unsigned long seh_code = 0;
+  if (!hwcodec_seh::invoke(ram_new_decoder_impl, &ctx, &seh_code) && seh_code != 0) {
+    LOG_ERROR(std::string("ffmpeg_ram_new_decoder: SEH exception for ") +
+              (name ? name : "null") + " code=" + std::to_string(seh_code));
+    return NULL;
+  }
+  return ctx.out;
+}
+
+extern "C" int ffmpeg_ram_decode(FFmpegRamDecoder *decoder, const uint8_t *data,
+                                 int length, const void *obj) {
+  RamDecodeCtx ctx{decoder, data, length, obj, HWCODEC_ERR_COMMON};
+  unsigned long seh_code = 0;
+  if (!hwcodec_seh::invoke(ram_decode_impl, &ctx, &seh_code) && seh_code != 0) {
+    LOG_ERROR(std::string("ffmpeg_ram_decode: SEH exception code=") +
+              std::to_string(seh_code));
+    return HWCODEC_ERR_COMMON;
+  }
+  return ctx.ret;
 }

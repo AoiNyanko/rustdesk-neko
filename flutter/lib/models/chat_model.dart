@@ -292,6 +292,24 @@ class ChatModel with ChangeNotifier {
       if (isConnManager) {
         if (!_isShowCMSidePage) {
           await toggleCMChatPage(key);
+        } else {
+          if (gFFI.chatModel.currentKey != key) {
+            gFFI.chatModel.changeCurrentKey(key);
+          }
+          // Self-heal if _isShowCMSidePage stayed true while the CM window was
+          // minimized/restored or shrunk to ClosedChat width.
+          final curSize = await windowManager.getSize();
+          if (curSize.width <= kConnectionManagerWindowSizeClosedChat.width + 1) {
+            await windowManager.show();
+            if (isWindows) {
+              await setWindowsCmWindowBounds(
+                  kConnectionManagerWindowSizeOpenChat);
+            } else {
+              await windowManager.setSizeAlignment(
+                  kConnectionManagerWindowSizeOpenChat, Alignment.topRight);
+            }
+          }
+          requestChatInputFocus();
         }
       } else {
         if (_isChatOverlayHide()) {

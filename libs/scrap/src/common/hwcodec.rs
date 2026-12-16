@@ -728,17 +728,20 @@ impl HwCodecConfig {
                         *CONFIG.lock().unwrap() = Some(c.clone());
                         c
                     } else {
+                        let vendor_compatible = cached_backends_match_live_gpus(&c);
                         let has_cached_caps = c.probe_version == HWCODEC_PROBE_VERSION
+                            && vendor_compatible
                             && (!c.ram_encode.is_empty()
                                 || !c.ram_decode.is_empty()
                                 || !c.vram_encode.is_empty()
                                 || !c.vram_decode.is_empty());
                         log::info!(
-                            "hwcodec cache stale (sig {} -> {}, ver {} -> {}); triggering background re-probe (keep_cached={})",
+                            "hwcodec cache stale (sig {} -> {}, ver {} -> {}, vendor_compatible={}); triggering background re-probe (keep_cached={})",
                             c.signature,
                             new_signature,
                             c.probe_version,
                             HWCODEC_PROBE_VERSION,
+                            vendor_compatible,
                             has_cached_caps
                         );
                         trigger_recheck_async();
@@ -917,9 +920,59 @@ pub fn start_check_process() {
     });
 }
 
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+fn cached_vendor_backends_compatible(
+    cached_backends: &[&str],
+    live_backends: &[&str],
+) -> bool {
+    if cached_backends.is_empty() || live_backends.is_empty() {
+        return true;
+    }
+    cached_backends
+        .iter()
+        .any(|cb| live_backends.iter().any(|lb| lb.eq_ignore_ascii_case(cb)))
+}
+
+#[cfg(target_os = "windows")]
+fn cached_backends_match_live_gpus(c: &HwCodecConfig) -> bool {
+    let live_adapters = crate::dxgi::enumerate_dxgi_adapters();
+    let live_backends: Vec<&str> = live_adapters
+        .iter()
+        .filter_map(|a| a.key.vendor_backend())
+        .collect();
+    let mut cached_backends: Vec<&str> = Vec::new();
+    #[cfg(feature = "vram")]
+    for e in &c.vram_encode {
+        let b = crate::gpu_affinity::driver_to_backend(e.vendor.clone());
+        if b != crate::gpu_affinity::BACKEND_AUTO {
+            cached_backends.push(b);
+        }
+    }
+    for e in &c.ram_encode {
+        let b = crate::gpu_affinity::hwram_name_to_backend(&e.name);
+        if b != crate::gpu_affinity::BACKEND_AUTO {
+            cached_backends.push(b);
+        }
+    }
+    cached_vendor_backends_compatible(&cached_backends, &live_backends)
+}
+
+#[cfg(all(not(target_os = "windows"), not(any(target_os = "android", target_os = "ios"))))]
+fn cached_backends_match_live_gpus(_c: &HwCodecConfig) -> bool {
+    true
+}
+
 #[cfg(all(test, windows, feature = "hwcodec"))]
 mod decode_probe_tests {
     use super::*;
+
+    #[test]
+    fn cross_vendor_cache_is_not_reused() {
+        assert!(!cached_vendor_backends_compatible(&["nvenc"], &["amf"]));
+        assert!(cached_vendor_backends_compatible(&["amf"], &["amf"]));
+        assert!(cached_vendor_backends_compatible(&["nvenc", "qsv"], &["qsv"]));
+        assert!(cached_vendor_backends_compatible(&[], &["amf"]));
+    }
 
     #[test]
     fn d3d11va_decoder_probe_and_luid_binding() {
