@@ -334,5 +334,13 @@ pub static ref T: std::collections::HashMap<&'static str, &'static str> =
         ("wayland-drm-tip", "For unattended access on Wayland, try DRM screen capture, or use X11 if it does not work."),
         ("login-wayland-drm-tip", "To access the Wayland login screen, try DRM screen capture or switch it to X11."),
         ("unicode-input-tip", "Capture Unicode text sent by tools such as KeePassXC Auto-Type. Requires input source 1."),
+        ("audio-tier-legacy-detail", "24/48 kHz · Linear · Opus LowDelay · ~64 kbps · 10 ms"),
+        ("audio-tier-low-detail", "48 kHz · Sinc · Opus LowDelay · 96 kbps · 20 ms"),
+        ("audio-tier-medium-detail", "48 kHz · Sinc · Opus Audio · 192 kbps · 20 ms"),
+        ("audio-tier-high-detail", "48 kHz · Sinc · Opus Audio (High) · 384 kbps · 20 ms"),
+        ("audio-tier-max-detail", "48 kHz · Sinc · Opus Audio (High) · 510 kbps · 20 ms"),
+        ("audio-negotiation-legacy-host", "Legacy host: using host default audio output"),
+        ("audio-negotiation-follow-hint", "Follows host baseline; can only upgrade quality"),
+        ("screen-capture-locked-tip", "Locked by active session"),
     ].iter().cloned().collect();
 }

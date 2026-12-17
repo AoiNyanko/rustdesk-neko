@@ -177,6 +177,260 @@ lazy_static::lazy_static! {
     pub static ref IS_UAC_RUNNING: Arc<Mutex<bool>> = Default::default();
     pub static ref IS_FOREGROUND_WINDOW_ELEVATED: Arc<Mutex<bool>> = Default::default();
     static ref SCREENSHOTS: Mutex<HashMap<(VideoSource, usize), Screenshot>> = Default::default();
+    static ref SCREEN_CAPTURE_POLICY: Mutex<ScreenCapturePolicyState> =
+        Mutex::new(ScreenCapturePolicyState::default());
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ScreenCaptureMode {
+    Auto,
+    Dxgi,
+    Gdi,
+    Wgc, // Reserved in protocol for future Windows Graphics Capture support.
+}
+
+impl ScreenCaptureMode {
+    pub fn parse(raw: &str) -> Self {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "dxgi" => Self::Dxgi,
+            "gdi" => Self::Gdi,
+            "wgc" => Self::Wgc,
+            _ => Self::Auto,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Dxgi => "dxgi",
+            Self::Gdi => "gdi",
+            Self::Wgc => "wgc",
+        }
+    }
+}
+
+#[derive(Debug, Default)]
+struct ScreenCapturePolicyState {
+    active_conns: HashSet<i32>,
+    owner_conn_id: Option<i32>,
+    owner_request: Option<ScreenCaptureMode>,
+    frozen_effective: Option<ScreenCaptureMode>,
+    active_backend: Option<&'static str>,
+    generation: u64,
+}
+
+impl ScreenCapturePolicyState {
+    fn register_conn(&mut self, conn_id: i32) {
+        let was_empty = self.active_conns.is_empty();
+        self.active_conns.insert(conn_id);
+        if was_empty {
+            self.owner_conn_id = Some(conn_id);
+            self.owner_request = Some(ScreenCaptureMode::Auto);
+            self.frozen_effective = None;
+        }
+    }
+
+    fn unregister_conn(&mut self, conn_id: i32, host_allows_dxgi: bool, host_always_dxgi: bool) {
+        if !self.active_conns.remove(&conn_id) {
+            return;
+        }
+        if self.active_conns.is_empty() {
+            let had_override = matches!(
+                self.owner_request,
+                Some(ScreenCaptureMode::Dxgi | ScreenCaptureMode::Gdi)
+            ) || self.frozen_effective.is_some();
+            self.owner_conn_id = None;
+            self.owner_request = None;
+            self.frozen_effective = None;
+            if had_override {
+                self.generation = self.generation.wrapping_add(1);
+            }
+        } else if self.owner_conn_id == Some(conn_id) {
+            let eff = self.effective_mode_with(host_allows_dxgi, host_always_dxgi);
+            self.frozen_effective = Some(eff);
+            self.owner_conn_id = None;
+        }
+    }
+
+    fn can_change(&self, conn_id: i32) -> bool {
+        self.frozen_effective.is_none() && self.owner_conn_id == Some(conn_id)
+    }
+
+    fn effective_mode_with(
+        &self,
+        host_allows_dxgi: bool,
+        host_always_dxgi: bool,
+    ) -> ScreenCaptureMode {
+        if !host_allows_dxgi {
+            return ScreenCaptureMode::Gdi;
+        }
+        if let Some(frozen) = self.frozen_effective {
+            return match frozen {
+                ScreenCaptureMode::Dxgi => ScreenCaptureMode::Dxgi,
+                ScreenCaptureMode::Gdi => ScreenCaptureMode::Gdi,
+                _ => {
+                    if host_always_dxgi {
+                        ScreenCaptureMode::Dxgi
+                    } else {
+                        ScreenCaptureMode::Auto
+                    }
+                }
+            };
+        }
+        match self.owner_request.unwrap_or(ScreenCaptureMode::Auto) {
+            ScreenCaptureMode::Dxgi => ScreenCaptureMode::Dxgi,
+            ScreenCaptureMode::Gdi => ScreenCaptureMode::Gdi,
+            ScreenCaptureMode::Auto | ScreenCaptureMode::Wgc => {
+                if host_always_dxgi {
+                    ScreenCaptureMode::Dxgi
+                } else {
+                    ScreenCaptureMode::Auto
+                }
+            }
+        }
+    }
+
+    fn apply_request(
+        &mut self,
+        conn_id: i32,
+        raw: &str,
+        host_allows_dxgi: bool,
+        host_always_dxgi: bool,
+    ) -> bool {
+        if !self.active_conns.contains(&conn_id) {
+            self.register_conn(conn_id);
+        }
+        if !self.can_change(conn_id) {
+            return false;
+        }
+        let parsed = ScreenCaptureMode::parse(raw);
+        let requested = match parsed {
+            ScreenCaptureMode::Dxgi if host_allows_dxgi => ScreenCaptureMode::Dxgi,
+            ScreenCaptureMode::Dxgi => return false,
+            ScreenCaptureMode::Gdi => ScreenCaptureMode::Gdi,
+            ScreenCaptureMode::Auto | ScreenCaptureMode::Wgc => ScreenCaptureMode::Auto,
+        };
+        let old_eff = self.effective_mode_with(host_allows_dxgi, host_always_dxgi);
+        self.owner_request = Some(requested);
+        let new_eff = self.effective_mode_with(host_allows_dxgi, host_always_dxgi);
+        if old_eff != new_eff {
+            self.generation = self.generation.wrapping_add(1);
+            true
+        } else {
+            false
+        }
+    }
+
+    fn status_json_for(
+        &self,
+        conn_id: Option<i32>,
+        host_allows_dxgi: bool,
+        host_always_dxgi: bool,
+    ) -> String {
+        let supported: Vec<&str> = if host_allows_dxgi {
+            vec!["auto", "dxgi", "gdi"]
+        } else {
+            vec!["auto", "gdi"]
+        };
+        let host_policy = if !host_allows_dxgi {
+            "gdi_only"
+        } else if host_always_dxgi {
+            "always_dxgi"
+        } else {
+            "default"
+        };
+        let effective = self.effective_mode_with(host_allows_dxgi, host_always_dxgi);
+        let can_change = conn_id.map(|id| self.can_change(id)).unwrap_or(false);
+        let requested = if can_change {
+            self.owner_request.unwrap_or(ScreenCaptureMode::Auto).as_str()
+        } else {
+            effective.as_str()
+        };
+        let active_backend = self.active_backend.unwrap_or_else(|| {
+            if !host_allows_dxgi || effective == ScreenCaptureMode::Gdi {
+                "gdi"
+            } else {
+                "dxgi"
+            }
+        });
+        serde_json::json!({
+            "supported": supported,
+            "host_policy": host_policy,
+            "requested_policy": requested,
+            "effective_policy": effective.as_str(),
+            "active_backend": active_backend,
+            "can_change": can_change,
+            "locked": !can_change,
+        })
+        .to_string()
+    }
+}
+
+#[inline]
+fn host_directx_flags() -> (bool, bool) {
+    #[cfg(windows)]
+    {
+        (
+            scrap::codec::enable_directx_capture(),
+            scrap::codec::always_directx_capture(),
+        )
+    }
+    #[cfg(not(windows))]
+    {
+        (false, false)
+    }
+}
+
+pub fn register_screen_capture_controller(conn_id: i32) {
+    SCREEN_CAPTURE_POLICY.lock().unwrap().register_conn(conn_id);
+}
+
+pub fn unregister_screen_capture_controller(conn_id: i32) {
+    let (allows_dxgi, always_dxgi) = host_directx_flags();
+    SCREEN_CAPTURE_POLICY
+        .lock()
+        .unwrap()
+        .unregister_conn(conn_id, allows_dxgi, always_dxgi);
+}
+
+pub fn set_controller_screen_capture_request(conn_id: i32, raw: &str) -> String {
+    let (allows_dxgi, always_dxgi) = host_directx_flags();
+    let mut state = SCREEN_CAPTURE_POLICY.lock().unwrap();
+    let changed = state.apply_request(conn_id, raw, allows_dxgi, always_dxgi);
+    let json = state.status_json_for(Some(conn_id), allows_dxgi, always_dxgi);
+    if changed {
+        log::info!(
+            "screen capture policy updated by conn #{conn_id}: request={raw}, status={json}"
+        );
+    }
+    json
+}
+
+pub fn screen_capture_status_json_for_conn(conn_id: Option<i32>) -> String {
+    let (allows_dxgi, always_dxgi) = host_directx_flags();
+    SCREEN_CAPTURE_POLICY
+        .lock()
+        .unwrap()
+        .status_json_for(conn_id, allows_dxgi, always_dxgi)
+}
+
+#[cfg(windows)]
+fn effective_screen_capture_mode() -> ScreenCaptureMode {
+    let (allows_dxgi, always_dxgi) = host_directx_flags();
+    SCREEN_CAPTURE_POLICY
+        .lock()
+        .unwrap()
+        .effective_mode_with(allows_dxgi, always_dxgi)
+}
+
+#[cfg(windows)]
+fn screen_capture_policy_generation() -> u64 {
+    SCREEN_CAPTURE_POLICY.lock().unwrap().generation
+}
+
+#[cfg(windows)]
+fn set_active_screen_capture_backend(backend: &'static str) {
+    SCREEN_CAPTURE_POLICY.lock().unwrap().active_backend = Some(backend);
 }
 
 struct Screenshot {
@@ -1038,7 +1292,20 @@ fn run(vs: VideoService) -> ResultType<()> {
         .take_restart_pending()
         .then(Instant::now);
     #[cfg(windows)]
-    if dxgi_recovery_state.lock().unwrap().take_fallback_pending() {
+    let capture_policy_gen = screen_capture_policy_generation();
+    #[cfg(windows)]
+    let initial_capture_mode = effective_screen_capture_mode();
+    #[cfg(windows)]
+    let always_dxgi = initial_capture_mode == ScreenCaptureMode::Dxgi;
+    #[cfg(windows)]
+    if initial_capture_mode == ScreenCaptureMode::Gdi {
+        if !c.is_gdi() {
+            log::info!("screen capture policy requires gdi, switching to gdi");
+            c.set_gdi();
+        }
+        #[cfg(feature = "vram")]
+        VRamEncoder::set_fallback_gdi(sp.name(), true);
+    } else if !always_dxgi && dxgi_recovery_state.lock().unwrap().take_fallback_pending() {
         c.set_gdi();
         log::info!("dxgi recovery exhausted, fall back to gdi");
     }
@@ -1046,6 +1313,17 @@ fn run(vs: VideoService) -> ResultType<()> {
     if !scrap::codec::enable_directx_capture() && !c.is_gdi() {
         log::info!("disable dxgi with option, fall back to gdi");
         c.set_gdi();
+    }
+    #[cfg(windows)]
+    {
+        let backend = if get_privacy_mode_conn_id().unwrap_or(INVALID_PRIVACY_MODE_CONN_ID) > 0 {
+            "winmag"
+        } else if c.is_gdi() {
+            "gdi"
+        } else {
+            "dxgi"
+        };
+        set_active_screen_capture_backend(backend);
     }
     let mut video_qos = VIDEO_QOS.lock().unwrap();
     let mut spf = video_qos.spf();
@@ -1232,6 +1510,21 @@ fn run(vs: VideoService) -> ResultType<()> {
         }
         if affinity_gen != scrap::gpu_affinity::affinity_generation() {
             log::info!("switch due to encoder affinity changed");
+            bail!("SWITCH");
+        }
+        #[cfg(windows)]
+        if capture_policy_gen != screen_capture_policy_generation()
+            || initial_capture_mode != effective_screen_capture_mode()
+        {
+            let next_mode = effective_screen_capture_mode();
+            log::info!(
+                "switch due to screen capture policy changed: {:?} -> {:?}",
+                initial_capture_mode,
+                next_mode
+            );
+            dxgi_recovery_state.lock().unwrap().reset();
+            #[cfg(feature = "vram")]
+            VRamEncoder::set_fallback_gdi(sp.name(), next_mode == ScreenCaptureMode::Gdi);
             bail!("SWITCH");
         }
         #[cfg(windows)]
@@ -2197,10 +2490,11 @@ fn run(vs: VideoService) -> ResultType<()> {
                     .map(|started| started.elapsed() >= DXGI_RECOVERY_FRAME_GRACE)
                     .unwrap_or(true)
                 {
-                    if try_gdi > 0 && !c.is_gdi() {
+                    if try_gdi > 0 && !c.is_gdi() && !always_dxgi {
                         if try_gdi > 3 && start.elapsed() >= GDI_FALLBACK_MIN_DELAY {
                             let diag = c.dxgi_diag().unwrap_or_default();
                             c.set_gdi();
+                            set_active_screen_capture_backend("gdi");
                             try_gdi = 0;
                             log::info!(
                                 "No image after {:?}, fall back to gdi ({diag})",
@@ -2424,6 +2718,22 @@ fn run(vs: VideoService) -> ResultType<()> {
 
                 #[cfg(windows)]
                 if !c.is_gdi() {
+                    if always_dxgi && err.kind() == ConnectionReset {
+                        log::debug!(
+                            "dxgi access lost under always-directx policy, retrying DXGI capture: {err:?}"
+                        );
+                        // Bounded backoff that wakes promptly if policy changes or session ends.
+                        for _ in 0..5 {
+                            if !sp.ok()
+                                || capture_policy_gen != screen_capture_policy_generation()
+                                || effective_screen_capture_mode() != ScreenCaptureMode::Dxgi
+                            {
+                                break;
+                            }
+                            std::thread::sleep(Duration::from_millis(50));
+                        }
+                        bail!("SWITCH");
+                    }
                     if err.kind() == ConnectionReset {
                         if let Some(attempt) = recovery_attempt {
                             log::debug!(
@@ -2438,6 +2748,7 @@ fn run(vs: VideoService) -> ResultType<()> {
                         dxgi_recovery_state.lock().unwrap().take_fallback_pending();
                     }
                     c.set_gdi();
+                    set_active_screen_capture_backend("gdi");
                     log::info!("dxgi error, fall back to gdi: {:?}", err);
                     continue;
                 }
@@ -3939,5 +4250,49 @@ mod tests {
             v: 0,
         };
         assert_eq!(scaled_buffer_len(&nv12), 384);
+    }
+
+    #[test]
+    fn screen_capture_policy_respects_priority_owner_freeze_and_host_gate() {
+        use super::{ScreenCaptureMode, ScreenCapturePolicyState};
+        let mut s = ScreenCapturePolicyState::default();
+
+        // 1. First controller (e.g. legacy or new) becomes owner.
+        s.register_conn(1);
+        assert!(s.can_change(1));
+        assert_eq!(s.effective_mode_with(true, false), ScreenCaptureMode::Auto);
+        assert_eq!(s.effective_mode_with(true, true), ScreenCaptureMode::Dxgi);
+
+        // 2. Host disabled DirectX: controller cannot force DXGI.
+        assert!(!s.apply_request(1, "dxgi", false, false));
+        assert_eq!(s.effective_mode_with(false, false), ScreenCaptureMode::Gdi);
+
+        // 3. Host enabled Always-DXGI, owner can explicitly downgrade to GDI.
+        assert!(s.apply_request(1, "gdi", true, true));
+        assert_eq!(s.effective_mode_with(true, true), ScreenCaptureMode::Gdi);
+
+        // 4. Owner switches to DXGI; latecomer #2 cannot change capture policy.
+        assert!(s.apply_request(1, "dxgi", true, false));
+        assert_eq!(s.effective_mode_with(true, false), ScreenCaptureMode::Dxgi);
+        s.register_conn(2);
+        assert!(!s.can_change(2));
+        assert!(!s.apply_request(2, "gdi", true, false));
+        assert_eq!(s.effective_mode_with(true, false), ScreenCaptureMode::Dxgi);
+
+        // 5. Owner #1 disconnects while #2 is still active -> policy freezes until all disconnect.
+        s.unregister_conn(1, true, false);
+        assert!(!s.can_change(2));
+        assert!(!s.apply_request(2, "gdi", true, false));
+        assert_eq!(s.effective_mode_with(true, false), ScreenCaptureMode::Dxgi);
+
+        // 6. All controllers disconnect -> state resets cleanly for next session #3.
+        s.unregister_conn(2, true, false);
+        s.register_conn(3);
+        assert!(s.can_change(3));
+        assert_eq!(s.effective_mode_with(true, false), ScreenCaptureMode::Auto);
+
+        // 7. Reserved "wgc" falls back cleanly to Auto without panicking.
+        assert!(!s.apply_request(3, "wgc", true, false));
+        assert_eq!(s.effective_mode_with(true, false), ScreenCaptureMode::Auto);
     }
 }

@@ -1148,6 +1148,12 @@ pub fn enable_directx_capture() -> bool {
 }
 
 #[cfg(windows)]
+pub fn always_directx_capture() -> bool {
+    use base::config::keys::OPTION_ALWAYS_DIRECTX_CAPTURE as OPTION;
+    enable_directx_capture() && option2bool(OPTION, &Config::get_option(OPTION))
+}
+
+#[cfg(windows)]
 pub fn allow_d3d_render() -> bool {
     use base::config::keys::OPTION_ALLOW_D3D_RENDER as OPTION;
     option2bool(OPTION, &hbb_common::config::LocalConfig::get_option(OPTION))

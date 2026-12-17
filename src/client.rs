@@ -3719,6 +3719,9 @@ pub struct LoginConfigHandler {
     pub adapter_luid: Option<i64>,
     pub mark_unsupported: Vec<CodecFormat>,
     pub audio_quality_status: String,
+    pub screen_capture_status: String,
+    /// Ephemeral session-scoped screen capture request ("auto" | "dxgi" | "gdi" | "wgc"); never persisted.
+    pub session_screen_capture: String,
     pub selected_windows_session_id: Option<u32>,
     pub peer_info: Option<PeerInfo>,
     password_source: PasswordSource, // where the sent password comes from
@@ -4641,11 +4644,16 @@ impl LoginConfigHandler {
         // no matter if change, for update file time
         self.save_config(config);
         self.supported_encoding = pi.encoding.clone().unwrap_or_default();
+        self.screen_capture_status.clear();
+        self.session_screen_capture.clear();
         if !pi.platform_additions.is_empty() {
             if let Ok(additions) = serde_json::from_str::<serde_json::Value>(&pi.platform_additions)
             {
                 if let Some(status) = additions.get("audio_quality_status") {
                     self.audio_quality_status = status.to_string();
+                }
+                if let Some(status) = additions.get("screen_capture_status") {
+                    self.screen_capture_status = status.to_string();
                 }
             }
         }

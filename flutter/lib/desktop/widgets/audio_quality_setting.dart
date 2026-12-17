@@ -10,47 +10,50 @@ const String kOptionAudioQualityStatus = 'audio-quality-status';
 
 class AudioQualityTierSpec {
   final String key;
-  final String label;
-  final String detail;
+  final String labelKey;
+  final String detailKey;
   final int rank;
 
   const AudioQualityTierSpec({
     required this.key,
-    required this.label,
-    required this.detail,
+    required this.labelKey,
+    required this.detailKey,
     required this.rank,
   });
+
+  String get label => translate(labelKey);
+  String get detail => translate(detailKey);
 }
 
 const List<AudioQualityTierSpec> kAudioQualityTiers = [
   AudioQualityTierSpec(
     key: 'legacy',
-    label: 'RustDesk 传统',
-    detail: '24/48 kHz · 线性插值 · Opus LowDelay · ~64 kbps · 10 ms',
+    labelKey: 'RustDesk Legacy',
+    detailKey: 'audio-tier-legacy-detail',
     rank: 0,
   ),
   AudioQualityTierSpec(
     key: 'opus-low',
-    label: 'Opus 低',
-    detail: '48 kHz · Sinc · Opus LowDelay · 96 kbps · 20 ms',
+    labelKey: 'Opus Low',
+    detailKey: 'audio-tier-low-detail',
     rank: 1,
   ),
   AudioQualityTierSpec(
     key: 'opus-medium',
-    label: 'Opus 中',
-    detail: '48 kHz · Sinc · Opus Audio · 192 kbps · 20 ms',
+    labelKey: 'Opus Medium',
+    detailKey: 'audio-tier-medium-detail',
     rank: 2,
   ),
   AudioQualityTierSpec(
     key: 'opus-high',
-    label: 'Opus 高',
-    detail: '48 kHz · Sinc · Opus Audio (High) · 384 kbps · 20 ms',
+    labelKey: 'Opus High',
+    detailKey: 'audio-tier-high-detail',
     rank: 3,
   ),
   AudioQualityTierSpec(
     key: 'opus-max',
-    label: 'Opus 极高',
-    detail: '48 kHz · Sinc · Opus Audio (High) · 510 kbps · 20 ms',
+    labelKey: 'Opus Max',
+    detailKey: 'audio-tier-max-detail',
     rank: 4,
   ),
 ];
@@ -82,14 +85,15 @@ String formatAudioEffectiveSummary(Map<String, dynamic>? status) {
   String ratePart;
   if (running && inRate > 0) {
     if (inRate == outRate) {
-      ratePart = '${_formatSampleRateKhz(outRate)} 直通';
+      ratePart =
+          '${_formatSampleRateKhz(outRate)} ${translate('Direct')}';
     } else {
-      final algo = resampler == 'linear' ? '线性' : 'Sinc';
+      final algo = resampler == 'linear' ? translate('Linear') : 'Sinc';
       ratePart =
           '${_formatSampleRateKhz(inRate)}→${_formatSampleRateKhz(outRate)} $algo';
     }
   } else {
-    final algo = resampler == 'linear' ? '线性' : 'Sinc';
+    final algo = resampler == 'linear' ? translate('Linear') : 'Sinc';
     ratePart = '${_formatSampleRateKhz(outRate)} · $algo';
   }
   return '${eff.label} · $ratePart · $bitrate kbps';
@@ -169,9 +173,9 @@ class _HostAudioQualitySectionState extends State<HostAudioQualitySection> {
         children: [
           Row(
             children: [
-              const Text(
-                '音频质量',
-                style: TextStyle(fontSize: 14, fontWeight: FontWeight.w500),
+              Text(
+                translate('Audio quality'),
+                style: const TextStyle(fontSize: 14, fontWeight: FontWeight.w500),
               ),
               const SizedBox(width: 14),
               DropdownButton<String>(
@@ -241,8 +245,8 @@ class _HostAudioQualitySectionState extends State<HostAudioQualitySection> {
             const SizedBox(height: 4),
             Text(
               upgradedByPeer
-                  ? '当前生效：$effectiveSummary（已由在线主控提升）'
-                  : '当前生效：$effectiveSummary',
+                  ? '${translate('Active')}: $effectiveSummary (${translate('Upgraded by active controller')})'
+                  : '${translate('Active')}: $effectiveSummary',
               style: TextStyle(fontSize: 12, color: hintColor),
             ),
           ],
@@ -349,18 +353,20 @@ Future<void> showSessionAudioQualityDialog(
 
       String negotiationBanner;
       if (!supportsNegotiation) {
-        negotiationBanner = '传统被控端：不支持音质档位协商，沿用被控端默认输出';
+        negotiationBanner = translate('audio-negotiation-legacy-host');
       } else if (upgradedByHost && hostTier != null) {
         negotiationBanner =
-            '被控端已设置更高档位（${hostTier.label}），音质只升不降 · 实际生效：$summary';
+            '${translate('Host baseline is higher')} (${hostTier.label}) · ${translate('Active')}: $summary';
       } else if (upgradedByController && effTier != null) {
-        negotiationBanner = '已由本端提升至 ${effTier.label} · 实际生效：$summary';
+        negotiationBanner =
+            '${translate('Upgraded by this controller')} (${effTier.label}) · ${translate('Active')}: $summary';
       } else if (upgradedByOther && effTier != null) {
-        negotiationBanner = '其他在线主控请求了更高档位 · 实际生效：$summary';
+        negotiationBanner =
+            '${translate('Upgraded by another controller')} · ${translate('Active')}: $summary';
       } else if (summary.isNotEmpty) {
-        negotiationBanner = '当前实际生效：$summary';
+        negotiationBanner = '${translate('Active')}: $summary';
       } else {
-        negotiationBanner = '默认跟随被控端设定，可向上提升音质（不会降低被控端基线）';
+        negotiationBanner = translate('audio-negotiation-follow-hint');
       }
 
       Future<void> choose(String next) async {
@@ -407,11 +413,13 @@ Future<void> showSessionAudioQualityDialog(
               value: 'follow',
               groupValue: selected,
               title: Text(
-                hostTier != null ? '跟随被控端（${hostTier.label}）' : '跟随被控端',
+                hostTier != null
+                    ? '${translate('Follow host')} (${hostTier.label})'
+                    : translate('Follow host'),
                 style: const TextStyle(fontSize: 13.5),
               ),
               subtitle: Text(
-                '不额外请求提升，按被控端基线档位运行',
+                translate('Use host default audio quality'),
                 style: TextStyle(fontSize: 11, color: hintColor),
               ),
               onChanged: supportsNegotiation
@@ -447,5 +455,5 @@ Future<void> showSessionAudioQualityDialog(
     },
   );
 
-  msgBoxCommon(ffi.dialogManager, '音频质量', content, [closeBtn]);
+  msgBoxCommon(ffi.dialogManager, translate('Audio quality'), content, [closeBtn]);
 }

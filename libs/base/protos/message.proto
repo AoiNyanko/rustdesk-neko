@@ -767,6 +767,10 @@ message OptionMessage {
   string audio_quality_request = 25;
   // Host-reported JSON audio quality negotiation & live sample-rate status.
   string audio_quality_status = 26;
+  // Controller session-scoped screen capture backend request: "auto" | "dxgi" | "gdi" | "wgc" ("wgc" reserved).
+  string screen_capture_request = 27;
+  // Host-reported JSON screen capture capability, effective policy, lock status, and active backend.
+  string screen_capture_status = 28;
 }
 
 enum VideoBudgetSource {

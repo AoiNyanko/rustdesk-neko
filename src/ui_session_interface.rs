@@ -806,6 +806,17 @@ impl<T: InvokeUiSession> Session<T> {
         if k.eq("audio-quality-status") {
             return self.lc.read().unwrap().audio_quality_status.clone();
         }
+        if k.eq("screen-capture-status") {
+            return self.lc.read().unwrap().screen_capture_status.clone();
+        }
+        if k.eq("screen-capture-session") {
+            let cur = self.lc.read().unwrap().session_screen_capture.clone();
+            return if cur.is_empty() {
+                "auto".to_owned()
+            } else {
+                cur
+            };
+        }
         if k.eq("stream-profile-session") {
             return self
                 .lc
@@ -847,6 +858,23 @@ impl<T: InvokeUiSession> Session<T> {
             self.save_config(config);
             let mut option = OptionMessage::new();
             option.audio_quality_request = req;
+            let mut misc = Misc::new();
+            misc.set_option(option);
+            let mut msg = Message::new();
+            msg.set_misc(misc);
+            self.send(Data::Message(msg));
+            return;
+        }
+        if k.eq("screen-capture-session") {
+            let req = match v.trim().to_ascii_lowercase().as_str() {
+                "dxgi" => "dxgi".to_owned(),
+                "gdi" => "gdi".to_owned(),
+                "wgc" => "wgc".to_owned(),
+                _ => "auto".to_owned(),
+            };
+            self.lc.write().unwrap().session_screen_capture = req.clone();
+            let mut option = OptionMessage::new();
+            option.screen_capture_request = req;
             let mut misc = Misc::new();
             misc.set_option(option);
             let mut msg = Message::new();

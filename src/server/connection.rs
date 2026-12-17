@@ -2682,6 +2682,15 @@ impl Connection<'_> {
         ) {
             platform_additions.insert("audio_quality_status".into(), audio_status);
         }
+        #[cfg(windows)]
+        {
+            video_service::register_screen_capture_controller(self.inner.id());
+            if let Ok(capture_status) = serde_json::from_str::<serde_json::Value>(
+                &video_service::screen_capture_status_json_for_conn(Some(self.inner.id())),
+            ) {
+                platform_additions.insert("screen_capture_status".into(), capture_status);
+            }
+        }
         #[cfg(target_os = "linux")]
         {
             platform_additions.insert(
@@ -6006,6 +6015,22 @@ impl Connection<'_> {
                 self.send(msg).await;
             }
         }
+        if !o.screen_capture_request.is_empty() {
+            #[cfg(windows)]
+            {
+                let status_json = video_service::set_controller_screen_capture_request(
+                    self.inner.id(),
+                    &o.screen_capture_request,
+                );
+                let mut reply_opt = OptionMessage::new();
+                reply_opt.screen_capture_status = status_json;
+                let mut misc = Misc::new();
+                misc.set_option(reply_opt);
+                let mut msg = Message::new();
+                msg.set_misc(misc);
+                self.send(msg).await;
+            }
+        }
         if o.auto_fps_cap > 0 {
             let cap = if o.auto_fps_cap >= super::video_qos::MAX_FPS {
                 None
@@ -6474,6 +6499,8 @@ impl Connection<'_> {
         // But it's not necessary now and we have to consider two audio services(client, server).
         #[cfg(not(target_os = "ios"))]
         crate::audio_service::remove_controller_audio_quality(self.inner.id());
+        #[cfg(windows)]
+        video_service::unregister_screen_capture_controller(self.inner.id());
         crate::audio_service::set_voice_call_input_device(None, true);
         log::info!("#{} Connection closed: {}", self.inner.id(), reason);
         if lock
@@ -7335,6 +7362,7 @@ impl Connection<'_> {
             || !Self::is_bool_option_not_set(option.block_input)
             || !Self::is_bool_option_not_set(option.disable_audio)
             || !option.audio_quality_request.is_empty()
+            || !option.screen_capture_request.is_empty()
             || !Self::is_bool_option_not_set(option.disable_clipboard)
             || !Self::is_bool_option_not_set(option.enable_file_transfer)
             || !Self::is_bool_option_not_set(option.disable_keyboard)

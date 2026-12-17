@@ -1784,6 +1784,7 @@ class _DisplayMenuState extends State<_DisplayMenu> {
             ffi: widget.ffi,
             screenAdjustor: _screenAdjustor,
           ),
+        if (ffi.connType == ConnType.defaultConn) screenCapture(),
         if (showVirtualDisplayMenu(ffi) && ffi.connType == ConnType.defaultConn)
           _SubmenuButton(
             ffi: widget.ffi,
@@ -2033,13 +2034,14 @@ class _DisplayMenuState extends State<_DisplayMenu> {
           final upgradedByHost = state.status?['upgraded_by_host'] == true;
           final String statusText;
           if (!state.supportsNegotiation) {
-            statusText = '传统被控端：沿用被控端默认音频输出';
+            statusText = translate('audio-negotiation-legacy-host');
           } else if (upgradedByHost && hostTier != null) {
-            statusText = '被控端基线更高（${hostTier.label}）· 生效：$summary';
+            statusText =
+                '${translate('Host baseline is higher')} (${hostTier.label}) · ${translate('Active')}: $summary';
           } else if (summary.isNotEmpty) {
-            statusText = '当前生效：$summary';
+            statusText = '${translate('Active')}: $summary';
           } else {
-            statusText = '跟随被控端基线，可向上提升音质';
+            statusText = translate('audio-negotiation-follow-hint');
           }
 
           Future<void> choose(String? next) async {
@@ -2056,7 +2058,7 @@ class _DisplayMenuState extends State<_DisplayMenu> {
 
           return _SubmenuButton(
             ffi: widget.ffi,
-            child: const Text('音频质量'),
+            child: Text(translate('Audio quality')),
             menuChildren: [
               Padding(
                 padding: const EdgeInsets.fromLTRB(14, 8, 14, 6),
@@ -2080,9 +2082,10 @@ class _DisplayMenuState extends State<_DisplayMenu> {
                     mainAxisSize: MainAxisSize.min,
                     crossAxisAlignment: CrossAxisAlignment.start,
                     children: [
-                      const Text('跟随被控端', style: TextStyle(fontSize: 13.5)),
+                      Text(translate('Follow host'),
+                          style: const TextStyle(fontSize: 13.5)),
                       Text(
-                        '使用被控端默认音质设定',
+                        translate('Use host default audio quality'),
                         style: TextStyle(fontSize: 11, color: hintColor),
                       ),
                     ],
@@ -2135,6 +2138,120 @@ class _DisplayMenuState extends State<_DisplayMenu> {
                       ffi: ffi))
                   .toList());
         });
+  }
+
+  screenCapture() {
+    Future<Map<String, dynamic>?> loadState() async {
+      final rawStatus = (await bind.sessionGetOption(
+            sessionId: widget.ffi.sessionId,
+            arg: 'screen-capture-status',
+          )) ??
+          '';
+      if (rawStatus.isEmpty) return null;
+      try {
+        final decoded = jsonDecode(rawStatus);
+        if (decoded is! Map<String, dynamic>) return null;
+        final selected = (await bind.sessionGetOption(
+              sessionId: widget.ffi.sessionId,
+              arg: 'screen-capture-session',
+            )) ??
+            'auto';
+        return {
+          'status': decoded,
+          'selected': selected.isEmpty ? 'auto' : selected,
+        };
+      } catch (_) {
+        return null;
+      }
+    }
+
+    return futureBuilder(
+      future: loadState(),
+      hasData: (data) {
+        if (data == null) return const Offstage();
+        final map = data as Map<String, dynamic>;
+        final status = map['status'] as Map<String, dynamic>;
+        final selected = map['selected'] as String;
+        final hintColor = Theme.of(context).hintColor;
+        final supported = (status['supported'] as List<dynamic>? ?? const [])
+            .map((e) => e.toString())
+            .toSet();
+        final canChange = status['can_change'] == true;
+        final dxgiAllowed = supported.contains('dxgi');
+        final activeBackend =
+            (status['active_backend']?.toString() ?? 'dxgi').toUpperCase();
+        final hostPolicy = status['host_policy']?.toString() ?? 'default';
+
+        String statusText;
+        if (!canChange) {
+          statusText =
+              '${translate('Active')}: $activeBackend · ${translate('screen-capture-locked-tip')}';
+        } else if (!dxgiAllowed) {
+          statusText =
+              '${translate('Active')}: $activeBackend · ${translate('Host disabled DirectX capture')}';
+        } else if (hostPolicy == 'always_dxgi') {
+          statusText =
+              '${translate('Active')}: $activeBackend · ${translate('Host requires DirectX')}';
+        } else {
+          statusText = '${translate('Active')}: $activeBackend';
+        }
+
+        Future<void> choose(String? next) async {
+          if (next == null) return;
+          await bind.sessionPeerOption(
+            sessionId: widget.ffi.sessionId,
+            name: 'screen-capture-session',
+            value: next,
+          );
+          if (mounted) {
+            setState(() {});
+          }
+        }
+
+        final groupValue = canChange
+            ? selected
+            : (status['effective_policy']?.toString() ?? 'auto');
+
+        return _SubmenuButton(
+          ffi: widget.ffi,
+          child: Text(translate('Screen capture')),
+          menuChildren: [
+            Padding(
+              padding: const EdgeInsets.fromLTRB(14, 8, 14, 6),
+              child: ConstrainedBox(
+                constraints: const BoxConstraints(maxWidth: 320),
+                child: Text(
+                  statusText,
+                  style: TextStyle(fontSize: 11.5, color: hintColor),
+                ),
+              ),
+            ),
+            const Divider(height: 1),
+            RdoMenuButton<String>(
+              value: 'auto',
+              groupValue: groupValue,
+              onChanged: canChange ? choose : null,
+              ffi: ffi,
+              child: Text(translate('Auto')),
+            ),
+            RdoMenuButton<String>(
+              value: 'dxgi',
+              groupValue: groupValue,
+              onChanged: (canChange && dxgiAllowed) ? choose : null,
+              ffi: ffi,
+              child: Text(translate('DirectX (Always)')),
+            ),
+            RdoMenuButton<String>(
+              value: 'gdi',
+              groupValue: groupValue,
+              onChanged: canChange ? choose : null,
+              ffi: ffi,
+              child: const Text('GDI'),
+            ),
+          ],
+        );
+      },
+    );
   }
 
   transportHotSwitchMenu() {

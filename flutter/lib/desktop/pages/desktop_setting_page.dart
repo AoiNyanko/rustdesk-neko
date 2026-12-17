@@ -623,10 +623,33 @@ class _GeneralState extends State<_General> {
           isServer: true,
         ),
       if (isWindows && !outgoingOnly)
-        _OptionCheckBox(
-          context,
-          'Capture screen using DirectX',
-          kOptionDirectxCapture,
+        StatefulBuilder(
+          builder: (ctx, setLocalState) {
+            final directxEnabled = option2bool(
+              kOptionDirectxCapture,
+              bind.mainGetOptionSync(key: kOptionDirectxCapture),
+            );
+            return Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                _OptionCheckBox(
+                  ctx,
+                  'Capture screen using DirectX',
+                  kOptionDirectxCapture,
+                  update: (_) => setLocalState(() {}),
+                ),
+                if (directxEnabled)
+                  Padding(
+                    padding: const EdgeInsets.only(left: 24),
+                    child: _OptionCheckBox(
+                      ctx,
+                      'Always use DirectX to capture screen',
+                      kOptionAlwaysDirectxCapture,
+                    ),
+                  ),
+              ],
+            );
+          },
         ),
       if (!isWeb && !incomingOnly) ...[
         _OptionCheckBox(
