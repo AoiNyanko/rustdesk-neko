@@ -1449,6 +1449,15 @@ struct DisplayOrderingState<S: Copy + PartialEq> {
     /// Bounded staging buffer for datagrams of a newer generation that raced ahead of their
     /// reliable keyframe on a congested/high-latency QUIC stream.
     future_gen: Option<(i64, S, BTreeMap<u64, (Instant, Vec<u8>)>)>,
+    /// Tracks a generation that jumped ahead of `accepted_generation + 1` while `keyframe_unlocked`
+    /// was still true (e.g. `gen=2 frame_id=1` racing ahead of `gen=2`'s reliable keyframe).
+    /// When that reliable keyframe lands shortly after, it confirms this generation instead of
+    /// self-poisoning `min_unlocked_generation = gen + 1`.
+    speculative_gen: Option<(i64, Instant)>,
+    /// Consecutive inbound datagrams rejected by generation/codec mismatch without any delivery.
+    /// Purely event-driven (stays 0 on static screens) and triggers PLI once it exceeds
+    /// `max_reorder_frames`.
+    rejected_datagrams: usize,
 }
 
 impl<S: Copy + PartialEq> Default for DisplayOrderingState<S> {
@@ -1464,6 +1473,8 @@ impl<S: Copy + PartialEq> Default for DisplayOrderingState<S> {
             last_delivered_frame_id: 0,
             reorder_buf: BTreeMap::new(),
             future_gen: None,
+            speculative_gen: None,
+            rejected_datagrams: 0,
         }
     }
 }
@@ -1536,9 +1547,30 @@ impl<S: Copy + PartialEq> MediaVideoOrderingGate<S> {
 
         // Keyframe (or codec/size transition): clear stale reorder state and unlock the GOP.
         entry.awaiting_keyframe = false;
+        entry.rejected_datagrams = 0;
+        entry.reorder_buf.clear();
+
+        // If a jumped generation's first datagram(s) just raced ahead of this reliable keyframe
+        // (e.g. `gen=2 frame_id=1` arrived right before `gen=2`'s reliable keyframe), confirm
+        // that generation in place instead of bumping `min_unlocked_generation` to `gen + 1`.
+        let confirmed_speculative = !codec_changed
+            && entry
+                .speculative_gen
+                .take()
+                .map(|(spec_gen, spec_ts)| {
+                    spec_gen == entry.accepted_generation
+                        && now.saturating_duration_since(spec_ts) <= Duration::from_millis(500)
+                        && entry.last_delivered_frame_id <= self.max_reorder_frames as u64
+                })
+                .unwrap_or(false);
+        if confirmed_speculative {
+            entry.keyframe_unlocked = false;
+            entry.expected_frame_id = Some(entry.last_delivered_frame_id.saturating_add(1));
+            return (true, Vec::new(), true);
+        }
+
         entry.keyframe_unlocked = true;
         entry.expected_frame_id = None;
-        entry.reorder_buf.clear();
         if entry.server_bumps_gen_on_keyframe && entry.accepted_generation > 0 {
             entry.min_unlocked_generation = entry.accepted_generation.saturating_add(1);
         }
@@ -1584,6 +1616,8 @@ impl<S: Copy + PartialEq> MediaVideoOrderingGate<S> {
         entry.keyframe_unlocked = false;
         entry.expected_frame_id = None;
         entry.reorder_buf.clear();
+        entry.speculative_gen = None;
+        entry.rejected_datagrams = 0;
         true
     }
 
@@ -1602,6 +1636,8 @@ impl<S: Copy + PartialEq> MediaVideoOrderingGate<S> {
                 entry.keyframe_unlocked = false;
                 entry.expected_frame_id = None;
                 entry.reorder_buf.clear();
+                entry.speculative_gen = None;
+                entry.rejected_datagrams = 0;
                 need_keyframe_displays.push(display);
             }
         }
@@ -1625,8 +1661,15 @@ impl<S: Copy + PartialEq> MediaVideoOrderingGate<S> {
             entry.server_bumps_gen_on_keyframe = true;
         }
 
-        // Reject frames from an older generation unconditionally.
+        // Reject frames from an older generation unconditionally, but if inbound datagrams
+        // keep getting rejected past `max_reorder_frames` (e.g. generation desync), request a
+        // fresh keyframe instead of deadlocking silently at 0 FPS.
         if generation < entry.accepted_generation || generation < entry.min_unlocked_generation {
+            entry.rejected_datagrams = entry.rejected_datagrams.saturating_add(1);
+            if entry.rejected_datagrams > self.max_reorder_frames {
+                entry.rejected_datagrams = 0;
+                decision.need_keyframe = true;
+            }
             return decision;
         }
 
@@ -1650,6 +1693,11 @@ impl<S: Copy + PartialEq> MediaVideoOrderingGate<S> {
                     }
                 }
             }
+            entry.rejected_datagrams = entry.rejected_datagrams.saturating_add(1);
+            if entry.rejected_datagrams > self.max_reorder_frames {
+                entry.rejected_datagrams = 0;
+                decision.need_keyframe = true;
+            }
             return decision;
         }
 
@@ -1663,10 +1711,18 @@ impl<S: Copy + PartialEq> MediaVideoOrderingGate<S> {
 
         // Unlocking a fresh generation right after a reliable keyframe arrived.
         if generation > entry.accepted_generation {
+            let prev_accepted = entry.accepted_generation;
             entry.accepted_generation = generation;
             entry.min_unlocked_generation = generation;
             entry.keyframe_unlocked = false;
             entry.last_delivered_frame_id = 0;
+            entry.speculative_gen = if entry.server_bumps_gen_on_keyframe
+                && generation > prev_accepted.saturating_add(1)
+            {
+                Some((generation, now))
+            } else {
+                None
+            };
             // New servers (`MEDIA_FLAG_GOP_GEN`) strictly reset per-display `frame_id` to `1`
             // on every keyframe. Legacy servers keep a connection-wide counter (e.g. `571`
             // after a hot switch), so anchor on the first arriving `frame_id` for legacy peers.
@@ -1686,6 +1742,7 @@ impl<S: Copy + PartialEq> MediaVideoOrderingGate<S> {
             }
             entry.last_delivered_frame_id = frame_id;
             entry.expected_frame_id = Some(frame_id.saturating_add(1));
+            entry.rejected_datagrams = 0;
             decision.deliver.push(frame_bytes);
             return decision;
         }
@@ -1701,6 +1758,7 @@ impl<S: Copy + PartialEq> MediaVideoOrderingGate<S> {
 
         if frame_id == expected {
             entry.last_delivered_frame_id = frame_id;
+            entry.rejected_datagrams = 0;
             decision.deliver.push(frame_bytes);
             let mut next_id = frame_id.saturating_add(1);
             while let Some((_, bytes)) = entry.reorder_buf.remove(&next_id) {
@@ -2238,5 +2296,68 @@ mod tests {
         );
         assert_eq!(legacy_571.deliver, vec![b"legacy-571".to_vec()]);
         assert!(!legacy_571.need_keyframe);
+    }
+
+    #[test]
+    fn media_video_ordering_gate_avoids_speculative_gen_self_lock_and_recovers_desync() {
+        let mut gate = MediaVideoOrderingGate::<(u8, i32, i32)>::default();
+        let t0 = Instant::now();
+        let av1 = (4u8, 2560, 1440);
+
+        // 1. Reliable keyframe for gen 1 lands; gen 1 produces no datagrams before gen 2 starts.
+        let (accept_kf1, _, _) = gate.on_reliable_video_frame(0, av1, true, t0);
+        assert!(accept_kf1);
+
+        // 2. gen=2 frame_id=1 races ahead of gen=2's reliable keyframe while keyframe_unlocked=true.
+        let g2_p1 = gate.on_datagram_video_frame(
+            0,
+            av1,
+            2,
+            1,
+            MEDIA_FLAG_GOP_GEN,
+            b"g2-p1".to_vec(),
+            t0 + Duration::from_millis(5),
+        );
+        assert_eq!(g2_p1.deliver, vec![b"g2-p1".to_vec()]);
+        assert!(!g2_p1.need_keyframe);
+
+        // 3. gen=2's reliable keyframe lands right after: must confirm gen=2 instead of
+        //    poisoning min_unlocked_generation = 3 and locking out gen=2 frame_id=2..∞.
+        let (accept_kf2, _, _) =
+            gate.on_reliable_video_frame(0, av1, true, t0 + Duration::from_millis(10));
+        assert!(accept_kf2);
+
+        let g2_p2 = gate.on_datagram_video_frame(
+            0,
+            av1,
+            2,
+            2,
+            MEDIA_FLAG_GOP_GEN,
+            b"g2-p2".to_vec(),
+            t0 + Duration::from_millis(20),
+        );
+        assert_eq!(g2_p2.deliver, vec![b"g2-p2".to_vec()]);
+        assert!(!g2_p2.need_keyframe);
+
+        // 4. Even if a future generation's datagrams arrive continuously without their reliable
+        //    keyframe (desync), > max_reorder_frames rejected datagrams must request a keyframe
+        //    (event-driven; never triggered on static screens with 0 datagrams).
+        let mut requested_pli = false;
+        for fid in 1..=7u64 {
+            let d = gate.on_datagram_video_frame(
+                0,
+                av1,
+                3,
+                fid,
+                MEDIA_FLAG_GOP_GEN,
+                format!("g3-p{fid}").into_bytes(),
+                t0 + Duration::from_millis(30 + fid * 10),
+            );
+            assert!(d.deliver.is_empty());
+            if d.need_keyframe {
+                requested_pli = true;
+            }
+        }
+        assert!(requested_pli);
     }
 }

@@ -899,25 +899,27 @@ fn shared_explicit_active(subs: &HashSet<i32>) -> bool {
 }
 
 fn needs_amf_bitrate_recreate(is_amf: bool, init_bitrate: u32, next_bitrate: u32) -> bool {
-    is_amf && next_bitrate > 0 && next_bitrate != init_bitrate
+    if !is_amf || next_bitrate == 0 || init_bitrate == 0 {
+        return false;
+    }
+    // FFmpeg's amfenc only reads bit_rate at init on both legacy VCE (Polaris) and VCN (Vega/RDNA).
+    // Recreate only on meaningful (>=20%) bitrate changes so micro-adjustments do not churn VBV/QP.
+    next_bitrate.abs_diff(init_bitrate).saturating_mul(5) >= init_bitrate
 }
 
 fn needs_fps_recreate(is_amf: bool, is_nvenc: bool, init_fps: u32, next_fps: u32) -> bool {
+    if !is_amf && !is_nvenc {
+        return false;
+    }
     let diff = next_fps.abs_diff(init_fps);
     if diff <= 5 {
         return false;
     }
-    if is_amf {
-        true
-    } else if is_nvenc {
-        // Only recreate NVENC on large (>=2x) FPS tier jumps; temporary auto_fps_cap
-        // wobble should not tear down NVENC and reset VBV/QP history.
-        let init = init_fps.max(1);
-        let next = next_fps.max(1);
-        next >= init.saturating_mul(2) || init >= next.saturating_mul(2)
-    } else {
-        false
-    }
+    // Only recreate NVENC/AMF on large (>=2x) FPS tier jumps; temporary auto_fps_cap
+    // wobble should not tear down hardware encoders and reset VBV/QP history.
+    let init = init_fps.max(1);
+    let next = next_fps.max(1);
+    next >= init.saturating_mul(2) || init >= next.saturating_mul(2)
 }
 
 fn is_vram_encoder_cfg(config: &EncoderCfg) -> bool {
@@ -4231,11 +4233,15 @@ mod tests {
     #[test]
     fn hardware_reconfig_recreate_rules_cover_amf_and_nvenc_gaps() {
         assert!(needs_amf_bitrate_recreate(true, 1555, 8000));
+        assert!(needs_amf_bitrate_recreate(true, 8000, 10000));
+        assert!(!needs_amf_bitrate_recreate(true, 8000, 8500));
         assert!(!needs_amf_bitrate_recreate(true, 8000, 8000));
         assert!(!needs_amf_bitrate_recreate(false, 1555, 8000));
 
         assert!(!needs_fps_recreate(true, false, 60, 56));
-        assert!(needs_fps_recreate(true, false, 60, 50));
+        assert!(!needs_fps_recreate(true, false, 60, 50));
+        assert!(needs_fps_recreate(true, false, 60, 120));
+        assert!(needs_fps_recreate(true, false, 60, 30));
         assert!(needs_fps_recreate(false, true, 15, 50));
         assert!(needs_fps_recreate(false, true, 60, 5));
         assert!(!needs_fps_recreate(false, true, 60, 52));
