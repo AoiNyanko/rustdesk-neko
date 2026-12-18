@@ -560,6 +560,7 @@ impl<T: InvokeUiSession> Session<T> {
             .options
             .insert("custom-fps-min".to_owned(), policy.min_fps.to_string());
         self.save_config(config);
+        *self.lc.read().unwrap().custom_fps.lock().unwrap() = Some(policy.max_fps as _);
         let request = format!(
             "rustdesk-video-policy-v1|{request_id}|{}|{}|{}|{}",
             policy.target_bitrate_kbps,
@@ -614,6 +615,7 @@ impl<T: InvokeUiSession> Session<T> {
             .options
             .insert("custom-fps-min".to_owned(), policy.min_fps.to_string());
         self.save_config(config);
+        *self.lc.read().unwrap().custom_fps.lock().unwrap() = Some(policy.max_fps as _);
         let mut video_policy = VideoPolicy::new();
         video_policy.target_bitrate_kbps = policy.target_bitrate_kbps;
         video_policy.reference_bitrate_kbps = policy.reference_bitrate_kbps;

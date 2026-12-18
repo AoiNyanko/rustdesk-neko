@@ -402,6 +402,37 @@ impl VRamDecoder {
             .collect()
     }
 
+    pub fn alternate_luids(format: CodecFormat, exclude_luid: Option<i64>) -> Vec<i64> {
+        let exclude = exclude_luid.unwrap_or_default();
+        let data_format = match format {
+            CodecFormat::H264 => DataFormat::H264,
+            CodecFormat::H265 => DataFormat::H265,
+            CodecFormat::AV1 => DataFormat::AV1,
+            CodecFormat::VP9 => DataFormat::VP9,
+            _ => return vec![],
+        };
+        let cached = crate::hwcodec::HwCodecConfig::get().vram_decode;
+        #[cfg(dxgi)]
+        let entries = crate::gpu_affinity::remap_vram_decode_to_live_luids(
+            &cached,
+            &crate::dxgi::enumerate_dxgi_adapters(),
+        );
+        #[cfg(not(dxgi))]
+        let entries = cached;
+        let mut luids = Vec::new();
+        for c in entries {
+            if c.driver == Driver::FFMPEG
+                && c.data_format == data_format
+                && c.luid != 0
+                && c.luid != exclude
+                && !luids.contains(&c.luid)
+            {
+                luids.push(c.luid);
+            }
+        }
+        luids
+    }
+
     pub fn possible_available_without_check() -> (bool, bool) {
         if !enable_vram_option(false) {
             return (false, false);

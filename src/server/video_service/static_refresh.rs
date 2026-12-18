@@ -77,6 +77,7 @@ pub(super) struct FrameEncodeResult {
     pub(super) vpx_no_output: bool,
     pub(super) encoded_bytes: u64,
     pub(super) is_keyframe: bool,
+    pub(super) encode_duration: Duration,
 }
 
 pub(super) struct StaticRefresh<'a> {

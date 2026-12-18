@@ -74,6 +74,7 @@ pub const OPTION_ENABLE_ABR: &str = "enable-abr";
 pub const OPTION_ALLOW_REMOVE_WALLPAPER: &str = "allow-remove-wallpaper";
 pub const OPTION_ALLOW_ALWAYS_SOFTWARE_RENDER: &str = "allow-always-software-render";
 pub const OPTION_ENABLE_HWCODEC: &str = "enable-hwcodec";
+pub const OPTION_ALLOW_CROSS_DEVICE_HWDECODE: &str = "allow-cross-device-hwdecode";
 pub const OPTION_APPROVE_MODE: &str = "approve-mode";
 pub const OPTION_VERIFICATION_METHOD: &str = "verification-method";
 pub const OPTION_TEMPORARY_PASSWORD_LENGTH: &str = "temporary-password-length";
@@ -340,6 +341,7 @@ pub const KEYS_SETTINGS: &[&str] = &[
     OPTION_ALLOW_REMOVE_WALLPAPER,
     OPTION_ALLOW_ALWAYS_SOFTWARE_RENDER,
     OPTION_ENABLE_HWCODEC,
+    OPTION_ALLOW_CROSS_DEVICE_HWDECODE,
     OPTION_ENCODER_AFFINITY,
     OPTION_APPROVE_MODE,
     OPTION_VERIFICATION_METHOD,

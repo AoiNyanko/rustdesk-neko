@@ -860,6 +860,7 @@ pub static ref T: std::collections::HashMap<&'static str, &'static str> =
         ("audio-negotiation-follow-hint", "호스트 기본값을 따르며 품질 상향만 가능"),
         ("Stream Resolution (This Session)", "스트림 해상도 (이번 세션)"),
         ("Always use DirectX to capture screen", "항상 DirectX로 화면 캡처"),
+        ("Cross-device hardware decode acceleration", "크로스 디바이스 하드웨어 디코딩 가속"),
         ("Screen capture", "화면 캡처"),
         ("DirectX (Always)", "DirectX (항상)"),
         ("screen-capture-locked-tip", "활성 세션에 의해 잠김"),

@@ -184,6 +184,9 @@ pub struct Decoder {
     h265_media_codec: MediaCodecDecoder,
     format: CodecFormat,
     valid: bool,
+    preferred_luid: Option<i64>,
+    #[cfg(feature = "hwcodec")]
+    cross_device_tried: bool,
     #[cfg(feature = "hwcodec")]
     i420: Vec<u8>,
 }
@@ -615,6 +618,8 @@ impl Decoder {
         #[cfg(feature = "mediacodec")]
         let (mut h264_media_codec, mut h265_media_codec) = (None, None);
         let mut valid = false;
+        #[cfg(feature = "hwcodec")]
+        let mut cross_device_tried = false;
 
         match format {
             CodecFormat::VP8 => {
@@ -649,6 +654,11 @@ impl Decoder {
                         Err(e) => log::warn!("create VP9 ram decoder failed, falling back to VPX: {}", e),
                     }
                     valid = vp9_ram.is_some();
+                    if !valid && enable_cross_device_hwdecode_option() {
+                        cross_device_tried = true;
+                        vp9_ram = Self::try_cross_device_hwram_decoder(format, _luid);
+                        valid = vp9_ram.is_some();
+                    }
                 }
                 if !valid {
                     match VpxDecoder::new(VpxDecoderConfig {
@@ -683,6 +693,11 @@ impl Decoder {
                         Err(e) => log::warn!("create AV1 ram decoder failed, falling back to AOM: {}", e),
                     }
                     valid = av1_ram.is_some();
+                    if !valid && enable_cross_device_hwdecode_option() {
+                        cross_device_tried = true;
+                        av1_ram = Self::try_cross_device_hwram_decoder(format, _luid);
+                        valid = av1_ram.is_some();
+                    }
                 }
                 if !valid {
                     match AomDecoder::new() {
@@ -708,6 +723,11 @@ impl Decoder {
                         Err(e) => log::error!("create H264 ram decoder failed: {}", e),
                     }
                     valid = h264_ram.is_some();
+                    if !valid && enable_cross_device_hwdecode_option() {
+                        cross_device_tried = true;
+                        h264_ram = Self::try_cross_device_hwram_decoder(format, _luid);
+                        valid = h264_ram.is_some();
+                    }
                 }
                 #[cfg(feature = "mediacodec")]
                 if !valid && enable_hwcodec_option() {
@@ -734,6 +754,11 @@ impl Decoder {
                         Err(e) => log::error!("create H265 ram decoder failed: {}", e),
                     }
                     valid = h265_ram.is_some();
+                    if !valid && enable_cross_device_hwdecode_option() {
+                        cross_device_tried = true;
+                        h265_ram = Self::try_cross_device_hwram_decoder(format, _luid);
+                        valid = h265_ram.is_some();
+                    }
                 }
                 #[cfg(feature = "mediacodec")]
                 if !valid && enable_hwcodec_option() {
@@ -779,9 +804,40 @@ impl Decoder {
             h265_media_codec,
             format,
             valid,
+            preferred_luid: _luid,
+            #[cfg(feature = "hwcodec")]
+            cross_device_tried,
             #[cfg(feature = "hwcodec")]
             i420: vec![],
         }
+    }
+
+    #[cfg(feature = "hwcodec")]
+    fn try_cross_device_hwram_decoder(
+        format: CodecFormat,
+        exclude_luid: Option<i64>,
+    ) -> Option<HwRamDecoder> {
+        if !enable_cross_device_hwdecode_option() || HwRamDecoder::try_get(format).is_none() {
+            return None;
+        }
+        #[cfg(feature = "vram")]
+        for alt_luid in VRamDecoder::alternate_luids(format, exclude_luid) {
+            log::info!(
+                "Cross-device hardware decode fallback: trying {format:?} on alternate GPU luid={alt_luid}"
+            );
+            if let Ok(dec) = HwRamDecoder::new_with_luid(format, Some(alt_luid)) {
+                return Some(dec);
+            }
+        }
+        if exclude_luid.unwrap_or_default() != 0 {
+            log::info!(
+                "Cross-device hardware decode fallback: trying {format:?} on default hardware decoder"
+            );
+            if let Ok(dec) = HwRamDecoder::new_with_luid(format, None) {
+                return Some(dec);
+            }
+        }
+        None
     }
 
     pub fn format(&self) -> CodecFormat {
@@ -823,10 +879,28 @@ impl Decoder {
                         }
                         other => {
                             log::warn!(
-                                "VP9 VRAM hardware decode unavailable ({other:?}), falling back to software VPX decoder"
+                                "VP9 VRAM hardware decode unavailable ({other:?}), falling back"
                             );
                             self.vp9_vram = None;
-                            if self.vp9.is_none() {
+                            #[cfg(feature = "hwcodec")]
+                            if !self.cross_device_tried && enable_cross_device_hwdecode_option() {
+                                self.cross_device_tried = true;
+                                self.vp9_ram = Self::try_cross_device_hwram_decoder(
+                                    CodecFormat::VP9,
+                                    self.preferred_luid,
+                                );
+                            }
+                            let has_hw_fallback = {
+                                #[cfg(feature = "hwcodec")]
+                                {
+                                    self.vp9_ram.is_some()
+                                }
+                                #[cfg(not(feature = "hwcodec"))]
+                                {
+                                    false
+                                }
+                            };
+                            if !has_hw_fallback && self.vp9.is_none() {
                                 if let Ok(sw) = VpxDecoder::new(VpxDecoderConfig {
                                     codec: VpxVideoCodecId::VP9,
                                 }) {
@@ -881,10 +955,28 @@ impl Decoder {
                         }
                         other => {
                             log::warn!(
-                                "AV1 VRAM hardware decode unavailable ({other:?}), falling back to software AOM decoder"
+                                "AV1 VRAM hardware decode unavailable ({other:?}), falling back"
                             );
                             self.av1_vram = None;
-                            if self.av1.is_none() {
+                            #[cfg(feature = "hwcodec")]
+                            if !self.cross_device_tried && enable_cross_device_hwdecode_option() {
+                                self.cross_device_tried = true;
+                                self.av1_ram = Self::try_cross_device_hwram_decoder(
+                                    CodecFormat::AV1,
+                                    self.preferred_luid,
+                                );
+                            }
+                            let has_hw_fallback = {
+                                #[cfg(feature = "hwcodec")]
+                                {
+                                    self.av1_ram.is_some()
+                                }
+                                #[cfg(not(feature = "hwcodec"))]
+                                {
+                                    false
+                                }
+                            };
+                            if !has_hw_fallback && self.av1.is_none() {
                                 if let Ok(sw) = AomDecoder::new() {
                                     self.av1 = Some(sw);
                                 }
@@ -926,8 +1018,37 @@ impl Decoder {
                 *chroma = Some(Chroma::I420);
                 #[cfg(feature = "vram")]
                 if let Some(decoder) = &mut self.h264_vram {
-                    *_pixelbuffer = false;
-                    return Decoder::handle_vram_video_frame(decoder, h264s, _texture);
+                    match Decoder::handle_vram_video_frame(decoder, h264s, _texture) {
+                        Ok(true) => {
+                            *_pixelbuffer = false;
+                            return Ok(true);
+                        }
+                        Ok(false) => {
+                            *_pixelbuffer = false;
+                            return Ok(false);
+                        }
+                        Err(e) => {
+                            #[cfg(feature = "hwcodec")]
+                            if !self.cross_device_tried && enable_cross_device_hwdecode_option() {
+                                log::warn!(
+                                    "H264 VRAM hardware decode failed ({e:?}), trying cross-device hardware fallback"
+                                );
+                                self.cross_device_tried = true;
+                                self.h264_vram = None;
+                                self.h264_ram = Self::try_cross_device_hwram_decoder(
+                                    CodecFormat::H264,
+                                    self.preferred_luid,
+                                );
+                                if self.h264_ram.is_none() {
+                                    return Err(e);
+                                }
+                            } else {
+                                return Err(e);
+                            }
+                            #[cfg(not(feature = "hwcodec"))]
+                            return Err(e);
+                        }
+                    }
                 }
                 #[cfg(feature = "hwcodec")]
                 if let Some(decoder) = &mut self.h264_ram {
@@ -940,8 +1061,37 @@ impl Decoder {
                 *chroma = Some(Chroma::I420);
                 #[cfg(feature = "vram")]
                 if let Some(decoder) = &mut self.h265_vram {
-                    *_pixelbuffer = false;
-                    return Decoder::handle_vram_video_frame(decoder, h265s, _texture);
+                    match Decoder::handle_vram_video_frame(decoder, h265s, _texture) {
+                        Ok(true) => {
+                            *_pixelbuffer = false;
+                            return Ok(true);
+                        }
+                        Ok(false) => {
+                            *_pixelbuffer = false;
+                            return Ok(false);
+                        }
+                        Err(e) => {
+                            #[cfg(feature = "hwcodec")]
+                            if !self.cross_device_tried && enable_cross_device_hwdecode_option() {
+                                log::warn!(
+                                    "H265 VRAM hardware decode failed ({e:?}), trying cross-device hardware fallback"
+                                );
+                                self.cross_device_tried = true;
+                                self.h265_vram = None;
+                                self.h265_ram = Self::try_cross_device_hwram_decoder(
+                                    CodecFormat::H265,
+                                    self.preferred_luid,
+                                );
+                                if self.h265_ram.is_none() {
+                                    return Err(e);
+                                }
+                            } else {
+                                return Err(e);
+                            }
+                            #[cfg(not(feature = "hwcodec"))]
+                            return Err(e);
+                        }
+                    }
                 }
                 #[cfg(feature = "hwcodec")]
                 if let Some(decoder) = &mut self.h265_ram {
@@ -1121,6 +1271,16 @@ pub fn enable_hwcodec_option() -> bool {
         );
     }
     false
+}
+
+pub fn enable_cross_device_hwdecode_option() -> bool {
+    use base::config::keys::OPTION_ALLOW_CROSS_DEVICE_HWDECODE;
+
+    enable_hwcodec_option()
+        && option2bool(
+            OPTION_ALLOW_CROSS_DEVICE_HWDECODE,
+            &Config::get_option(OPTION_ALLOW_CROSS_DEVICE_HWDECODE),
+        )
 }
 #[cfg(feature = "vram")]
 pub fn enable_vram_option(encode: bool) -> bool {

@@ -4902,6 +4902,7 @@ pub fn start_video_thread<F, T>(
     fps: Arc<RwLock<Option<usize>>>,
     chroma: Arc<RwLock<Option<Chroma>>>,
     discard_queue: Arc<RwLock<bool>>,
+    pipeline_stats: Arc<Mutex<crate::client::helper::VideoPipelineTracker>>,
     video_callback: F,
 ) where
     F: 'static + FnMut(usize, &mut scrap::ImageRgb, *mut c_void, bool) + Send,
@@ -4947,7 +4948,6 @@ pub fn start_video_thread<F, T>(
                         let display = vf.display as usize;
                         let encoded_width = vf.encoded_width.max(0) as u32;
                         let encoded_height = vf.encoded_height.max(0) as u32;
-                        let start = std::time::Instant::now();
                         let format = CodecFormat::from(&vf);
                         if video_handler.is_none() {
                             let mut handler = VideoHandler::new(format, display);
@@ -4963,8 +4963,10 @@ pub fn start_video_thread<F, T>(
                             let mut pixelbuffer = true;
                             let mut tmp_chroma = None;
                             let format_changed = handler.decoder.format() != format;
+                            let decode_start = std::time::Instant::now();
                             match handler.handle_frame(vf, &mut pixelbuffer, &mut tmp_chroma) {
                                 Ok(true) => {
+                                    let decode_elapsed = decode_start.elapsed();
                                     let fmt = handler.decoder.format();
                                     reset_retried_formats.retain(|f| *f != fmt);
                                     let rendered_width = if pixelbuffer {
@@ -4986,12 +4988,18 @@ pub fn start_video_thread<F, T>(
                                         rendered_width as u32,
                                         rendered_height as u32,
                                     );
+                                    let render_start = std::time::Instant::now();
                                     video_callback(
                                         display,
                                         &mut handler.rgb,
                                         handler.texture.texture,
                                         pixelbuffer,
                                     );
+                                    let render_elapsed = render_start.elapsed();
+                                    pipeline_stats
+                                        .lock()
+                                        .unwrap()
+                                        .record_decode_and_render(decode_elapsed, render_elapsed);
 
                                     // chroma
                                     if tmp_chroma.is_some() && last_chroma != tmp_chroma {
@@ -4999,12 +5007,12 @@ pub fn start_video_thread<F, T>(
                                         *chroma.write().unwrap() = tmp_chroma;
                                     }
 
-                                    // fps calculation
+                                    // Measure pure decoder throughput without UI present wait.
                                     fps_calculate(
                                         &mut skip_beginning,
                                         &fps,
                                         format_changed,
-                                        start.elapsed(),
+                                        decode_elapsed,
                                         &mut decode_samples,
                                     );
                                 }

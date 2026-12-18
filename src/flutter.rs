@@ -771,6 +771,42 @@ impl InvokeUiSession for FlutterHandler {
                 ("encoded_fps", &status.encoded_fps.map_or(NULL, |it| it.to_string())),
                 ("rendered_fps", &status.rendered_fps.map_or(NULL, |it| it.to_string())),
                 (
+                    "rx_fps",
+                    &status
+                        .received_fps_x10
+                        .map_or(NULL, |it| format!("{:.1}", it as f64 / 10.0)),
+                ),
+                (
+                    "de_fps",
+                    &status
+                        .decoded_fps_x10
+                        .map_or(NULL, |it| format!("{:.1}", it as f64 / 10.0)),
+                ),
+                (
+                    "rd_fps",
+                    &status
+                        .rendered_fps_x10
+                        .map_or(NULL, |it| format!("{:.1}", it as f64 / 10.0)),
+                ),
+                (
+                    "encode_ms",
+                    &status
+                        .encode_time_x10_ms
+                        .map_or(NULL, |it| format!("{:.1}", it as f64 / 10.0)),
+                ),
+                (
+                    "decode_ms",
+                    &status
+                        .decode_time_x10_ms
+                        .map_or(NULL, |it| format!("{:.1}", it as f64 / 10.0)),
+                ),
+                (
+                    "render_ms",
+                    &status
+                        .render_time_x10_ms
+                        .map_or(NULL, |it| format!("{:.1}", it as f64 / 10.0)),
+                ),
+                (
                     "actual_bitrate_kbps",
                     &status.actual_bitrate_kbps.map_or(NULL, |it| it.to_string()),
                 ),

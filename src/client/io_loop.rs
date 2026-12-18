@@ -1098,6 +1098,19 @@ impl<T: InvokeUiSession> Remote<T> {
                             self.video_threads.iter().for_each(|(_, v)| {
                                 *v.frame_count.write().unwrap() = 0;
                             });
+                            let pipeline_snapshots: Vec<_> = self
+                                .video_threads
+                                .values()
+                                .map(|v| v.pipeline_stats.lock().unwrap().snapshot_and_roll(elapsed))
+                                .collect();
+                            let real_received_frames: u32 = pipeline_snapshots
+                                .iter()
+                                .map(|s| s.window_received_frames)
+                                .sum();
+                            let primary_pipeline = pipeline_snapshots
+                                .iter()
+                                .max_by_key(|s| (s.rendered_fps_x10, s.received_fps_x10))
+                                .copied();
                             self.fps_control(direct, fps.clone(), &mut peer).await;
                             let transport_sample = media_transport_sampler
                                 .as_mut()
@@ -1107,7 +1120,7 @@ impl<T: InvokeUiSession> Remote<T> {
                             self.send_stream_sample(
                                 &mut peer,
                                 &fps,
-                                elapsed,
+                                real_received_frames,
                                 direct,
                                 family == IpFamily::V6,
                                 transport_sample,
@@ -1162,6 +1175,13 @@ impl<T: InvokeUiSession> Remote<T> {
                                 direct: Some(direct),
                                 ipv6: Some(family == IpFamily::V6),
                                 rendered_fps: Some(rendered_fps),
+                                received_fps_x10: primary_pipeline.map(|s| s.received_fps_x10),
+                                decoded_fps_x10: primary_pipeline.map(|s| s.decoded_fps_x10),
+                                rendered_fps_x10: primary_pipeline.map(|s| s.rendered_fps_x10),
+                                decode_time_x10_ms: primary_pipeline
+                                    .and_then(|s| s.decode_time_x10_ms),
+                                render_time_x10_ms: primary_pipeline
+                                    .and_then(|s| s.render_time_x10_ms),
                                 queue_frames: Some(max_queued_frames),
                                 rtt_ms: effective_rtt,
                                 jitter_ms: effective_jitter,
@@ -2419,11 +2439,22 @@ impl<T: InvokeUiSession> Remote<T> {
             if ctl.inactive_counter > inactive_threshold {
                 return None;
             }
-            if (len > 1 && current_auto_fps > limited_fps) || len > std::cmp::max(1, decode_fps / 2)
-            {
+            let severe_backlog = len > std::cmp::max(1, decode_fps / 2);
+            let mild_backlog = len > 2 && current_auto_fps > limited_fps;
+            if severe_backlog {
                 ctl.idle_counter = 0;
+                ctl.congested_counter = 0;
                 return Some(false);
             }
+            if mild_backlog {
+                ctl.idle_counter = 0;
+                ctl.congested_counter += 1;
+                if ctl.congested_counter >= 2 {
+                    return Some(false);
+                }
+                return None;
+            }
+            ctl.congested_counter = 0;
             if len <= 1 {
                 ctl.idle_counter += 1;
                 if ctl.idle_counter >= 3 && current_auto_fps < custom_fps {
@@ -2510,7 +2541,7 @@ impl<T: InvokeUiSession> Remote<T> {
         &self,
         peer: &mut Stream,
         fps: &HashMap<usize, i32>,
-        elapsed_ms: u128,
+        received_frames: u32,
         direct: bool,
         ipv6: bool,
         transport: Option<crate::stream_transport::TransportStats>,
@@ -2528,11 +2559,6 @@ impl<T: InvokeUiSession> Remote<T> {
             .map(|thread| thread.video_queue.read().unwrap().len())
             .max()
             .unwrap_or_default() as u32;
-        let received_frames = fps
-            .values()
-            .copied()
-            .map(|fps| (fps.max(0) as u128 * elapsed_ms / 1000) as u32)
-            .sum();
         let mut sample = TestDelay::new();
         sample.from_client = true;
         sample.time = get_time();
@@ -2618,6 +2644,7 @@ impl<T: InvokeUiSession> Remote<T> {
                     let Some(thread) = self.video_threads.get_mut(&display) else {
                         return true;
                     };
+                    thread.pipeline_stats.lock().unwrap().record_received();
                     if Self::contains_key_frame(&vf) {
                         thread
                             .video_sender
@@ -3470,6 +3497,8 @@ impl<T: InvokeUiSession> Remote<T> {
                                 .then_some(status.encoder_fps_x100 / 100),
                             rendered_fps: (status.rendered_fps_x100 > 0)
                                 .then_some(status.rendered_fps_x100 / 100),
+                            encode_time_x10_ms: (status.encode_time_x10_ms > 0)
+                                .then_some(status.encode_time_x10_ms),
                             actual_bitrate_kbps: (status.bitrate_kbps > 0)
                                 .then_some(status.bitrate_kbps),
                             rtt_ms: (has_transport_sample || status.rtt_ms > 0)
@@ -3970,13 +3999,17 @@ impl<T: InvokeUiSession> Remote<T> {
         let decode_fps = Arc::new(RwLock::new(None));
         let frame_count = Arc::new(RwLock::new(0));
         let discard_queue = Arc::new(RwLock::new(false));
+        let pipeline_stats = Arc::new(std::sync::Mutex::new(
+            crate::client::helper::VideoPipelineTracker::default(),
+        ));
         let video_thread = VideoThread {
             video_queue: video_queue.clone(),
             video_sender,
             decode_fps: decode_fps.clone(),
             frame_count: frame_count.clone(),
-            fps_control: Default::default(),
             discard_queue: discard_queue.clone(),
+            pipeline_stats: pipeline_stats.clone(),
+            fps_control: Default::default(),
         };
         let handler = self.handler.ui_handler.clone();
         crate::client::start_video_thread(
@@ -3987,6 +4020,7 @@ impl<T: InvokeUiSession> Remote<T> {
             decode_fps,
             self.chroma.clone(),
             discard_queue,
+            pipeline_stats,
             move |display: usize,
                   data: &mut scrap::ImageRgb,
                   _texture: *mut c_void,
@@ -4217,6 +4251,7 @@ struct FpsControl {
     refresh_times: usize,
     last_refresh_instant: Option<Instant>,
     idle_counter: usize,
+    congested_counter: usize,
     inactive_counter: usize,
 }
 
@@ -4226,6 +4261,7 @@ struct VideoThread {
     decode_fps: Arc<RwLock<Option<usize>>>,
     frame_count: Arc<RwLock<usize>>,
     discard_queue: Arc<RwLock<bool>>,
+    pipeline_stats: Arc<std::sync::Mutex<crate::client::helper::VideoPipelineTracker>>,
     fps_control: FpsControl,
 }
 
@@ -4316,6 +4352,7 @@ mod tests {
                 decode_fps: Arc::new(RwLock::new(Some(23))),
                 frame_count: Default::default(),
                 discard_queue: Default::default(),
+                pipeline_stats: Default::default(),
                 fps_control: Default::default(),
             },
         );
@@ -4357,6 +4394,7 @@ mod tests {
                 decode_fps: Arc::new(RwLock::new(Some(5))),
                 frame_count: Default::default(),
                 discard_queue: Default::default(),
+                pipeline_stats: Default::default(),
                 fps_control: Default::default(),
             },
         );

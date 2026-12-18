@@ -930,6 +930,12 @@ class _GeneralState extends State<_General> {
             setState(() {});
           },
         ),
+        if (enabled)
+          _OptionCheckBox(
+            context,
+            'Cross-device hardware decode acceleration',
+            kOptionAllowCrossDeviceHwdecode,
+          ),
         if (enabled && !bind.isOutgoingOnly())
           const HwCodecAffinitySection(horizontalMargin: _kContentHMargin),
       ]),

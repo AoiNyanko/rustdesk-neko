@@ -735,8 +735,11 @@ struct StreamRateSampler {
     sample_started: Instant,
     sample_frames: u32,
     sample_bytes: u64,
+    sample_encode_us: u64,
+    sample_encode_frames: u32,
     measured_fps_x100: u32,
     measured_bitrate_kbps: u32,
+    measured_encode_time_x10_ms: u32,
     last_telemetry_at: Option<Instant>,
     frame_id: u64,
 }
@@ -753,17 +756,26 @@ impl StreamRateSampler {
             sample_started: Instant::now(),
             sample_frames: 0,
             sample_bytes: 0,
+            sample_encode_us: 0,
+            sample_encode_frames: 0,
             measured_fps_x100: 0,
             measured_bitrate_kbps: 0,
+            measured_encode_time_x10_ms: 0,
             last_telemetry_at: None,
             frame_id: 0,
         }
     }
 
-    fn record_encoded(&mut self, now: Instant, bytes: u64) -> bool {
+    fn record_encoded(&mut self, now: Instant, bytes: u64, encode_duration: Option<Duration>) -> bool {
         self.frame_id = self.frame_id.saturating_add(1);
         self.sample_frames = self.sample_frames.saturating_add(1);
         self.sample_bytes = self.sample_bytes.saturating_add(bytes);
+        if let Some(duration) = encode_duration {
+            self.sample_encode_us = self
+                .sample_encode_us
+                .saturating_add(duration.as_micros().min(u64::MAX as u128) as u64);
+            self.sample_encode_frames = self.sample_encode_frames.saturating_add(1);
+        }
         let elapsed = now.saturating_duration_since(self.sample_started);
         if elapsed < Duration::from_secs(1) {
             return false;
@@ -771,9 +783,17 @@ impl StreamRateSampler {
         let seconds = elapsed.as_secs_f64().max(f64::EPSILON);
         self.measured_fps_x100 = (self.sample_frames as f64 * 100.0 / seconds) as u32;
         self.measured_bitrate_kbps = (self.sample_bytes as f64 * 8.0 / seconds / 1000.0) as u32;
+        self.measured_encode_time_x10_ms = if self.sample_encode_frames > 0 {
+            let avg_us = self.sample_encode_us / self.sample_encode_frames as u64;
+            ((avg_us.saturating_add(50)) / 100).min(u32::MAX as u64) as u32
+        } else {
+            0
+        };
         self.sample_started = now;
         self.sample_frames = 0;
         self.sample_bytes = 0;
+        self.sample_encode_us = 0;
+        self.sample_encode_frames = 0;
         true
     }
 
@@ -851,7 +871,7 @@ impl ProfiledEncoder {
     }
 }
 
-const ENCODER_RECONFIG_RECREATE_COOLDOWN: Duration = Duration::from_millis(800);
+const ENCODER_RECONFIG_RECREATE_COOLDOWN: Duration = Duration::from_millis(2500);
 
 fn shared_explicit_initial_params(subs: &HashSet<i32>) -> Option<(u32, u32)> {
     if subs.is_empty() {
@@ -890,7 +910,11 @@ fn needs_fps_recreate(is_amf: bool, is_nvenc: bool, init_fps: u32, next_fps: u32
     if is_amf {
         true
     } else if is_nvenc {
-        diff.saturating_mul(4) >= init_fps.max(1)
+        // Only recreate NVENC on large (>=2x) FPS tier jumps; temporary auto_fps_cap
+        // wobble should not tear down NVENC and reset VBV/QP history.
+        let init = init_fps.max(1);
+        let next = next_fps.max(1);
+        next >= init.saturating_mul(2) || init >= next.saturating_mul(2)
     } else {
         false
     }
@@ -2159,11 +2183,12 @@ fn run(vs: VideoService) -> ResultType<()> {
                         let encode_started = Instant::now();
                         match profiled.encoder.encode_to_message(input, ms) {
                             Ok(mut frame) if frame.union.is_some() => {
+                                let encode_duration = encode_started.elapsed();
                                 if is_custom_budget {
                                     if let Some(budget) =
                                         SESSION_BUDGETS.lock().unwrap().get_mut(&key.conn_id)
                                     {
-                                        budget.observe_encode_duration(encode_started.elapsed());
+                                        budget.observe_encode_duration(encode_duration);
                                     }
                                 }
                                 profiled.produced_frame = true;
@@ -2203,7 +2228,11 @@ fn run(vs: VideoService) -> ResultType<()> {
                                 let target_bitrate = profiled.encoder.bitrate();
                                 let reference_bitrate = profile.reference_bitrate_kbps;
                                 let adaptive_budget = profile.adaptive_budget_kbps();
-                                let recorded = profiled.sampler.record_encoded(now, encoded_bytes);
+                                let recorded = profiled.sampler.record_encoded(
+                                    now,
+                                    encoded_bytes,
+                                    Some(encode_duration),
+                                );
                                 if recorded {
                                     if let Some(entry) = STREAM_PROFILES
                                         .lock()
@@ -2381,7 +2410,6 @@ fn run(vs: VideoService) -> ResultType<()> {
                         if shared_keyframe_requested {
                             encoder.request_keyframe();
                         }
-                        let shared_encode_started = Instant::now();
                         let result = handle_one_frame_without(
                             display_idx,
                             &sp,
@@ -2422,7 +2450,7 @@ fn run(vs: VideoService) -> ResultType<()> {
                             shared_missed_keyframe_requests = 0;
                         }
                         if shared_explicit_info.is_some() && !result.send_conn_ids.is_empty() {
-                            let elapsed = shared_encode_started.elapsed();
+                            let elapsed = result.encode_duration;
                             let mut budgets = SESSION_BUDGETS.lock().unwrap();
                             for conn_id in &result.send_conn_ids {
                                 if let Some(budget) = budgets.get_mut(conn_id) {
@@ -2432,7 +2460,11 @@ fn run(vs: VideoService) -> ResultType<()> {
                         }
                         static_refresh.on_frame_encoded(&result);
                         if !result.send_conn_ids.is_empty() {
-                            shared_sampler.record_encoded(now, result.encoded_bytes);
+                            shared_sampler.record_encoded(
+                                now,
+                                result.encoded_bytes,
+                                Some(result.encode_duration),
+                            );
                             if shared_sampler.should_send_telemetry(now) {
                                 let tel_fps = shared_explicit_info
                                     .and_then(|(_, fps, _, _)| fps)
@@ -3352,6 +3384,7 @@ fn build_stream_telemetry_message(
     telemetry.frame_id = sampler.frame_id;
     telemetry.sample_window_ms = 1000;
     telemetry.generation = generation;
+    telemetry.encode_time_x10_ms = sampler.measured_encode_time_x10_ms;
     telemetry.transport = "server".to_owned();
     telemetry.telemetry_bridge = true;
     let mut telemetry_misc = Misc::new();
@@ -3590,7 +3623,9 @@ fn handle_one_frame_without(
     let mut is_keyframe = false;
     let first = *first_frame;
     *first_frame = false;
+    let encode_started = Instant::now();
     let encoded = encoder.encode_to_message(frame, ms);
+    let encode_duration = encode_started.elapsed();
     match encoded {
         Ok(mut vf) => {
             *encode_fail_counter = 0;
@@ -3648,6 +3683,7 @@ fn handle_one_frame_without(
         vpx_no_output,
         encoded_bytes,
         is_keyframe,
+        encode_duration,
     })
 }
 
@@ -4203,6 +4239,9 @@ mod tests {
         assert!(needs_fps_recreate(false, true, 15, 50));
         assert!(needs_fps_recreate(false, true, 60, 5));
         assert!(!needs_fps_recreate(false, true, 60, 52));
+        assert!(!needs_fps_recreate(false, true, 60, 45));
+        assert!(!needs_fps_recreate(false, true, 60, 40));
+        assert!(!needs_fps_recreate(false, true, 40, 60));
         assert!(!needs_fps_recreate(false, false, 15, 200));
     }
 

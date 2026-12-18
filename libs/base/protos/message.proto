@@ -1081,6 +1081,7 @@ message StreamTelemetry {
   uint32 transport_epoch = 28;
   uint32 reference_bitrate_kbps = 29;
   uint32 adaptive_bitrate_kbps = 30;
+  uint32 encode_time_x10_ms = 31;
 }
 
 message VoiceCallRequest {

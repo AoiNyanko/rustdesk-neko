@@ -23,7 +23,7 @@ use hbb_common::{
     libc::{c_int, wchar_t},
     log, sleep,
     sysinfo::{Pid, System},
-    timeout, tokio,
+    tokio,
 };
 use std::{
     collections::HashMap,
@@ -101,7 +101,7 @@ use windows_service::{
     define_windows_service,
     service::{
         ServiceAccess, ServiceControl, ServiceControlAccept, ServiceExitCode, ServiceState,
-        ServiceStatus, ServiceType,
+        ServiceStatus, ServiceType, SessionChangeReason,
     },
     service_control_handler::{self, ServiceControlHandlerResult},
     service_manager::{ServiceManager, ServiceManagerAccess},
@@ -666,15 +666,24 @@ extern "system" {
 
 #[tokio::main(flavor = "current_thread")]
 async fn run_service(_arguments: Vec<OsString>) -> ResultType<()> {
+    let (session_tx, mut session_rx) =
+        tokio::sync::mpsc::unbounded_channel::<(SessionChangeReason, u32)>();
     let event_handler = move |control_event| -> ServiceControlHandlerResult {
-        log::info!("Got service control event: {:?}", control_event);
         match control_event {
             ServiceControl::Interrogate => ServiceControlHandlerResult::NoError,
             ServiceControl::Stop | ServiceControl::Preshutdown | ServiceControl::Shutdown => {
+                log::info!("Got service control event: {:?}", control_event);
                 send_close(crate::POSTFIX_SERVICE).ok();
                 ServiceControlHandlerResult::NoError
             }
-            _ => ServiceControlHandlerResult::NotImplemented,
+            ServiceControl::SessionChange(param) => {
+                let _ = session_tx.send((param.reason, param.notification.session_id));
+                ServiceControlHandlerResult::NoError
+            }
+            _ => {
+                log::info!("Got service control event: {:?}", control_event);
+                ServiceControlHandlerResult::NotImplemented
+            }
         }
     };
 
@@ -686,8 +695,8 @@ async fn run_service(_arguments: Vec<OsString>) -> ResultType<()> {
         service_type: SERVICE_TYPE,
         // The new state
         current_state: ServiceState::Running,
-        // Accept stop events when running
-        controls_accepted: ServiceControlAccept::STOP,
+        // Accept stop and native WTS session-change events
+        controls_accepted: ServiceControlAccept::STOP | ServiceControlAccept::SESSION_CHANGE,
         // Used to report an error when starting or stopping only, otherwise must be zero
         exit_code: ServiceExitCode::Win32(0),
         // Only used for pending states, otherwise must be zero
@@ -704,31 +713,85 @@ async fn run_service(_arguments: Vec<OsString>) -> ResultType<()> {
     log::info!("session id {}", session_id);
     let mut h_process = launch_server(session_id, true).await.unwrap_or(NULL);
     let mut incoming = ipc::new_listener(crate::POSTFIX_SERVICE).await?;
-    let mut stored_usid = None;
+    let mut stored_usid: Option<u32> = None;
+
     loop {
-        let sids: Vec<_> = get_available_sessions(false)
-            .iter()
-            .map(|e| e.sid)
-            .collect();
-        if !sids.contains(&session_id) || !is_share_rdp() {
-            let current_active_session = unsafe { get_current_session(share_rdp()) };
-            if session_id != current_active_session {
-                session_id = current_active_session;
-                // https://github.com/rustdesk/rustdesk/discussions/10039
-                let count = ipc::get_port_forward_session_count(1000).await.unwrap_or(0);
-                if count == 0 {
-                    h_process = launch_server(session_id, true).await.unwrap_or(NULL);
+        let sleep_fut = tokio::time::sleep(Duration::from_millis(super::SERVICE_INTERVAL));
+        tokio::pin!(sleep_fut);
+        tokio::select! {
+            Some((reason, changed_sid)) = session_rx.recv() => {
+                log::debug!(
+                    "WTS session change event: reason={:?}, sid={}, current_sid={}, stored_usid={:?}",
+                    reason,
+                    changed_sid,
+                    session_id,
+                    stored_usid
+                );
+                match reason {
+                    // Lock/unlock and remote-control notifications must NOT switch sessions.
+                    SessionChangeReason::SessionLock
+                    | SessionChangeReason::SessionUnlock
+                    | SessionChangeReason::SessionRemoteControl
+                    | SessionChangeReason::SessionCreate => {}
+                    SessionChangeReason::RemoteDisconnect
+                    | SessionChangeReason::ConsoleDisconnect
+                    | SessionChangeReason::SessionLogoff
+                    | SessionChangeReason::SessionTerminate => {
+                        if changed_sid == session_id {
+                            if stored_usid == Some(changed_sid) {
+                                stored_usid = None;
+                            }
+                            let current_active_session = unsafe { get_current_session(share_rdp()) };
+                            if current_active_session != u32::MAX && current_active_session != session_id {
+                                let count = ipc::get_port_forward_session_count(1000).await.unwrap_or(0);
+                                if count == 0 {
+                                    log::info!(
+                                        "session {} ended ({:?}), switching to {}",
+                                        session_id,
+                                        reason,
+                                        current_active_session
+                                    );
+                                    session_id = current_active_session;
+                                    h_process = launch_server(session_id, true).await.unwrap_or(NULL);
+                                }
+                            }
+                        }
+                    }
+                    SessionChangeReason::ConsoleConnect
+                    | SessionChangeReason::RemoteConnect
+                    | SessionChangeReason::SessionLogon => {
+                        if !is_share_rdp() {
+                            stored_usid = None;
+                        }
+                        let current_valid = session_id != u32::MAX
+                            && get_available_sessions(false)
+                                .iter()
+                                .any(|e| e.sid == session_id);
+                        if stored_usid.is_none() || !current_valid {
+                            if !current_valid {
+                                stored_usid = None;
+                            }
+                            let current_active_session = unsafe { get_current_session(share_rdp()) };
+                            if current_active_session != u32::MAX && current_active_session != session_id {
+                                let count = ipc::get_port_forward_session_count(1000).await.unwrap_or(0);
+                                if count == 0 {
+                                    log::info!(
+                                        "session changed from {} to {} ({:?})",
+                                        session_id,
+                                        current_active_session,
+                                        reason
+                                    );
+                                    session_id = current_active_session;
+                                    h_process = launch_server(session_id, true).await.unwrap_or(NULL);
+                                }
+                            }
+                        }
+                    }
                 }
             }
-        }
-        let res = timeout(super::SERVICE_INTERVAL, incoming.next()).await;
-        match res {
-            Ok(res) => match res {
-                Some(Ok(stream)) => {
+            res = incoming.next() => {
+                if let Some(Ok(stream)) = res {
                     let mut stream = ipc::Connection::new(stream);
-                    // Keep IPC authorization consistent with the session we are currently serving.
-                    // Recompute expected session right before authorization to avoid using a stale
-                    // session_id after awaiting incoming.next().
                     let expected_active_session_id =
                         resolve_expected_active_session_id_for_service(session_id);
                     if !authorize_service_scoped_ipc_connection(&stream, expected_active_session_id)
@@ -747,15 +810,30 @@ async fn run_service(_arguments: Vec<OsString>) -> ResultType<()> {
                             ipc::Data::UserSid(usid) => {
                                 if let Some(usid) = usid {
                                     if session_id != usid {
+                                        let prev_sid = session_id;
                                         log::info!(
                                             "session changed from {} to {}",
-                                            session_id,
+                                            prev_sid,
                                             usid
                                         );
-                                        session_id = usid;
-                                        stored_usid = Some(session_id);
-                                        h_process =
-                                            launch_server(session_id, true).await.unwrap_or(NULL);
+                                        match launch_server(usid, true).await {
+                                            Ok(ptr) if !ptr.is_null() => {
+                                                session_id = usid;
+                                                stored_usid = Some(usid);
+                                                h_process = ptr;
+                                            }
+                                            other => {
+                                                log::error!(
+                                                    "Failed to launch server in session {} ({:?}); keeping session {}",
+                                                    usid,
+                                                    other.err(),
+                                                    prev_sid
+                                                );
+                                                h_process = launch_server(prev_sid, false)
+                                                    .await
+                                                    .unwrap_or(NULL);
+                                            }
+                                        }
                                     }
                                 }
                             }
@@ -763,23 +841,24 @@ async fn run_service(_arguments: Vec<OsString>) -> ResultType<()> {
                         }
                     }
                 }
-                _ => {}
-            },
-            Err(_) => {
-                // timeout
+            }
+            _ = &mut sleep_fut => {
+                // Lightweight supervisor tick: enforce share_rdp toggle & restart exited --server.
                 unsafe {
-                    let tmp = get_current_session(share_rdp());
-                    if tmp == 0xFFFFFFFF {
-                        continue;
+                    if !is_share_rdp() && stored_usid.is_some() {
+                        stored_usid = None;
                     }
                     let mut close_sent = false;
-                    if tmp != session_id && stored_usid != Some(session_id) {
-                        log::info!("session changed from {} to {}", session_id, tmp);
-                        session_id = tmp;
-                        let count = ipc::get_port_forward_session_count(1000).await.unwrap_or(0);
-                        if count == 0 {
-                            send_close_async("").await.ok();
-                            close_sent = true;
+                    if stored_usid.is_none() {
+                        let tmp = get_current_session(share_rdp());
+                        if tmp != 0xFFFFFFFF && tmp != session_id {
+                            log::info!("session changed from {} to {}", session_id, tmp);
+                            let count = ipc::get_port_forward_session_count(1000).await.unwrap_or(0);
+                            if count == 0 {
+                                session_id = tmp;
+                                send_close_async("").await.ok();
+                                close_sent = true;
+                            }
                         }
                     }
                     let mut exit_code: DWORD = 0;
@@ -788,6 +867,22 @@ async fn run_service(_arguments: Vec<OsString>) -> ResultType<()> {
                             && exit_code != STILL_ACTIVE
                             && CloseHandle(h_process) == TRUE)
                     {
+                        if stored_usid == Some(session_id)
+                            && !get_available_sessions(false)
+                                .iter()
+                                .any(|e| e.sid == session_id)
+                        {
+                            stored_usid = None;
+                            let fallback = get_current_session(share_rdp());
+                            if fallback != 0xFFFFFFFF {
+                                log::info!(
+                                    "pinned session {} no longer available after server exit, falling back to {}",
+                                    session_id,
+                                    fallback
+                                );
+                                session_id = fallback;
+                            }
+                        }
                         match launch_server(session_id, !close_sent).await {
                             Ok(ptr) => {
                                 h_process = ptr;
@@ -1170,25 +1265,6 @@ pub fn get_available_sessions(name: bool) -> Vec<WindowsSession> {
         session_ids.trim_matches(char::from(0)).trim().to_string()
     };
     let mut v: Vec<WindowsSession> = vec![];
-    // https://learn.microsoft.com/en-us/windows/win32/api/winbase/nf-winbase-wtsgetactiveconsolesessionid
-    let physical_console_sid = unsafe { get_current_session(FALSE) };
-    if physical_console_sid != u32::MAX {
-        let physical_console_name = if name {
-            let physical_console_username = get_session_username(physical_console_sid);
-            if physical_console_username.is_empty() {
-                "Console".to_owned()
-            } else {
-                format!("Console: {physical_console_username}")
-            }
-        } else {
-            "".to_owned()
-        };
-        v.push(WindowsSession {
-            sid: physical_console_sid,
-            name: physical_console_name,
-            ..Default::default()
-        });
-    }
     // https://learn.microsoft.com/en-us/previous-versions//cc722458(v=technet.10)?redirectedfrom=MSDN
     for type_session_id in station_session_id_array.split(",") {
         let split: Vec<_> = type_session_id.split(":").collect();
@@ -1212,6 +1288,27 @@ pub fn get_available_sessions(name: bool) -> Vec<WindowsSession> {
                     });
                 }
             }
+        }
+    }
+    // Fallback only if WTSEnumerateSessionsExW returned no connectable sessions (e.g. early boot).
+    if v.is_empty() {
+        let physical_console_sid = unsafe { get_current_session(FALSE) };
+        if physical_console_sid != u32::MAX {
+            let physical_console_name = if name {
+                let physical_console_username = get_session_username(physical_console_sid);
+                if physical_console_username.is_empty() {
+                    "Console".to_owned()
+                } else {
+                    format!("Console: {physical_console_username}")
+                }
+            } else {
+                "".to_owned()
+            };
+            v.push(WindowsSession {
+                sid: physical_console_sid,
+                name: physical_console_name,
+                ..Default::default()
+            });
         }
     }
     if name {

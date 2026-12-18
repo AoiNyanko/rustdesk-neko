@@ -641,6 +641,20 @@ class QualityMonitor extends StatelessWidget {
         final hasSize = data.desktopSize != null || data.encodedSize != null;
         final hasGeneration =
             data.generation != null || data.transportEpoch != null;
+        final hasPipelineFps =
+            data.rxFps != null || data.deFps != null || data.rdFps != null;
+        final encodeMsVal = double.tryParse(data.encodeMs ?? '');
+        final decodeMsVal = double.tryParse(data.decodeMs ?? '');
+        final renderMsVal = double.tryParse(data.renderMs ?? '');
+        final hasPipelineTiming =
+            encodeMsVal != null || decodeMsVal != null || renderMsVal != null;
+        final netDelayVal = double.tryParse(data.rtt ?? data.delay ?? '');
+        final frameDelayMs = hasPipelineTiming
+            ? (netDelayVal ?? 0.0) +
+                (encodeMsVal ?? 0.0) +
+                (decodeMsVal ?? 0.0) +
+                (renderMsVal ?? 0.0)
+            : null;
         return Container(
           constraints: const BoxConstraints(maxWidth: 280),
           padding: const EdgeInsets.all(8),
@@ -653,8 +667,14 @@ class QualityMonitor extends StatelessWidget {
                   "FPS",
                   "${data.renderedFps ?? data.fps ?? '-'}"
                       " / ${data.targetFps ?? '-'}"),
+              if (showMore && hasPipelineFps)
+                _row(
+                    "Pipeline FPS",
+                    "${data.rxFps ?? '-'} Rx · "
+                        "${data.deFps ?? '-'} De · "
+                        "${data.rdFps ?? '-'} Rd"),
               if (showMore && data.frameId != null)
-                _row("Frame", data.frameId!),
+                _row("Frame ID", data.frameId!),
               if (hasSize)
                 _row(
                     "Size",
@@ -673,6 +693,14 @@ class QualityMonitor extends StatelessWidget {
                   "Delay",
                   "${data.delay == null ? '-' : (data.fps ?? "").replaceAll(' ', '').replaceAll('0', '').isEmpty ? 0 : data.delay}ms",
                   rightColor: Colors.green),
+              if (frameDelayMs != null)
+                _row("Frame", "${frameDelayMs.toStringAsFixed(1)}ms frm."),
+              if (showMore && hasPipelineTiming)
+                _row(
+                    "Pipeline",
+                    "E ${data.encodeMs ?? '-'} · "
+                        "D ${data.decodeMs ?? '-'} · "
+                        "R ${data.renderMs ?? '-'} ms"),
               if (showMore)
                 _row("Net", "${data.rtt ?? '-'} / ${data.jitter ?? '-'} ms"),
               if (showMore && isQuic && data.loss != null)

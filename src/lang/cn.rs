@@ -983,6 +983,7 @@ pub static ref T: std::collections::HashMap<&'static str, &'static str> =
         ("audio-negotiation-follow-hint", "跟随被控端基线，可向上提升音质"),
         ("Stream Resolution (This Session)", "串流分辨率（本次连接）"),
         ("Always use DirectX to capture screen", "始终使用 DirectX 捕获屏幕"),
+        ("Cross-device hardware decode acceleration", "跨设备硬件解码加速"),
         ("Screen capture", "屏幕捕获"),
         ("DirectX (Always)", "DirectX（始终）"),
         ("screen-capture-locked-tip", "当前会话已锁定，暂不可更改"),

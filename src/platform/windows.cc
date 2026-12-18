@@ -584,39 +584,36 @@ extern "C"
         auto rdp_or_console = WTSGetActiveConsoleSessionId();
         if (!include_rdp)
             return rdp_or_console;
-        PWTS_SESSION_INFOA pInfos;
-        DWORD count;
-        auto rdp = "rdp";
-        auto nrdp = strlen(rdp);
-        // https://github.com/rustdesk/rustdesk/discussions/937#discussioncomment-12373814 citrix session
-        auto ica = "ica";
-        auto nica = strlen(ica);
-        if (WTSEnumerateSessionsA(WTS_CURRENT_SERVER_HANDLE, NULL, 1, &pInfos, &count))
+        PWTS_SESSION_INFO_1W pInfos = NULL;
+        DWORD level = 1;
+        DWORD count = 0;
+        if (WTSEnumerateSessionsExW(WTS_CURRENT_SERVER_HANDLE, &level, 0, &pInfos, &count))
         {
             for (DWORD i = 0; i < count; i++)
             {
-                auto info = pInfos[i];
+                const auto &info = pInfos[i];
+                if (info.SessionId == 0 || info.SessionId == 65536 || info.SessionId == 655)
+                    continue;
+                if (info.pSessionName == NULL)
+                    continue;
+                if (!_wcsicmp(info.pSessionName, L"console") &&
+                    (info.State == WTSActive || info.State == WTSConnected))
+                {
+                    auto id = info.SessionId;
+                    WTSFreeMemoryExW(WTSTypeSessionInfoLevel1, pInfos, count);
+                    return id;
+                }
                 if (info.State == WTSActive)
                 {
-                    if (info.pWinStationName == NULL)
-                        continue;
-                    if (!stricmp(info.pWinStationName, "console"))
-                    {
-                        auto id = info.SessionId;
-                        WTSFreeMemory(pInfos);
-                        return id;
-                    }
-                    if (!strnicmp(info.pWinStationName, rdp, nrdp) || !strnicmp(info.pWinStationName, ica, nica))
-                    {
-                        rdp_or_console = info.SessionId;
-                    }
-                    else if (is_rdp_session_by_protocol(info.SessionId))
+                    if (!_wcsnicmp(info.pSessionName, L"rdp", 3) ||
+                        !_wcsnicmp(info.pSessionName, L"ica", 3) ||
+                        is_rdp_session_by_protocol(info.SessionId))
                     {
                         rdp_or_console = info.SessionId;
                     }
                 }
             }
-            WTSFreeMemory(pInfos);
+            WTSFreeMemoryExW(WTSTypeSessionInfoLevel1, pInfos, count);
         }
         return rdp_or_console;
     }
@@ -684,37 +681,37 @@ extern "C"
 
     void get_available_session_ids(PWSTR buf, uint32_t bufSize, BOOL include_rdp) {
         std::vector<std::wstring> sessionIds;
-        PWTS_SESSION_INFOA pInfos = NULL;
-        DWORD count;
+        PWTS_SESSION_INFO_1W pInfos = NULL;
+        DWORD level = 1;
+        DWORD count = 0;
 
-        if (WTSEnumerateSessionsA(WTS_CURRENT_SERVER_HANDLE, 0, 1, &pInfos, &count)) {
+        if (WTSEnumerateSessionsExW(WTS_CURRENT_SERVER_HANDLE, &level, 0, &pInfos, &count)) {
             for (DWORD i = 0; i < count; i++) {
-                auto info = pInfos[i];
-                auto rdp = "rdp";
-                auto nrdp = strlen(rdp);
-                auto ica = "ica";
-                auto nica = strlen(ica);
-                if (info.State == WTSActive) {
-                    if (info.pWinStationName == NULL)
-                        continue;
-                    if (info.SessionId == 65536 || info.SessionId == 655)
-                        continue;
+                const auto &info = pInfos[i];
+                if (info.SessionId == 0 || info.SessionId == 65536 || info.SessionId == 655)
+                    continue;
+                if (info.pSessionName == NULL)
+                    continue;
 
-                    if (!stricmp(info.pWinStationName, "console")){
+                if (!_wcsicmp(info.pSessionName, L"console")) {
+                    // Console supports both logged-in/locked (WTSActive) and login screen (WTSConnected).
+                    if (info.State == WTSActive || info.State == WTSConnected) {
                         sessionIds.push_back(std::wstring(L"Console:") + std::to_wstring(info.SessionId));
                     }
-                    else if (include_rdp && !strnicmp(info.pWinStationName, rdp, nrdp)) {
+                }
+                else if (include_rdp && info.State == WTSActive) {
+                    if (!_wcsnicmp(info.pSessionName, L"rdp", 3)) {
                         sessionIds.push_back(std::wstring(L"RDP:") + std::to_wstring(info.SessionId));
                     }
-                    else if (include_rdp && !strnicmp(info.pWinStationName, ica, nica)) {
+                    else if (!_wcsnicmp(info.pSessionName, L"ica", 3)) {
                         sessionIds.push_back(std::wstring(L"ICA:") + std::to_wstring(info.SessionId));
                     }
-                    else if (include_rdp && is_rdp_session_by_protocol(info.SessionId)) {
+                    else if (is_rdp_session_by_protocol(info.SessionId)) {
                         sessionIds.push_back(std::wstring(L"RDP:") + std::to_wstring(info.SessionId));
                     }
                 }
             }
-            WTSFreeMemory(pInfos);
+            WTSFreeMemoryExW(WTSTypeSessionInfoLevel1, pInfos, count);
         }
 
         std::wstring tmpStr;

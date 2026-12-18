@@ -3940,6 +3940,12 @@ class QualityMonitorData {
   String? targetFps;
   String? encodedFps;
   String? renderedFps;
+  String? rxFps;
+  String? deFps;
+  String? rdFps;
+  String? encodeMs;
+  String? decodeMs;
+  String? renderMs;
   String? actualBitrate;
   String? encoderBitrate;
   String? rtt;
@@ -4112,6 +4118,12 @@ class QualityMonitorModel with ChangeNotifier {
       updateText('target_fps', (value) => _data.targetFps = value);
       updateText('encoded_fps', (value) => _data.encodedFps = value);
       updateText('rendered_fps', (value) => _data.renderedFps = value);
+      updateText('rx_fps', (value) => _data.rxFps = value);
+      updateText('de_fps', (value) => _data.deFps = value);
+      updateText('rd_fps', (value) => _data.rdFps = value);
+      updateText('encode_ms', (value) => _data.encodeMs = value);
+      updateText('decode_ms', (value) => _data.decodeMs = value);
+      updateText('render_ms', (value) => _data.renderMs = value);
       updateText('actual_bitrate_kbps', (value) => _data.actualBitrate = value);
       updateText('rtt_ms', (value) => _data.rtt = value);
       updateText('jitter_ms', (value) => _data.jitter = value);
