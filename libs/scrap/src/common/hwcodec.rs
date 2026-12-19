@@ -565,7 +565,7 @@ fn get_mime_type(codec: DataFormat) -> &'static str {
     }
 }
 
-pub const HWCODEC_PROBE_VERSION: u32 = 5;
+pub const HWCODEC_PROBE_VERSION: u32 = 6;
 
 #[derive(Debug, Default, Serialize, Deserialize, Clone)]
 pub struct HwCodecConfig {

@@ -268,7 +268,9 @@ public:
         LOG_WARN(std::string("nvenc avcodec_open2 failed (") + av_err2str(ret) +
                  "), retrying without temporal-aq, name: " + name_);
         AVBufferRef *saved_hw_frames_ctx =
-            c_->hw_frames_ctx ? av_buffer_ref(c_->hw_frames_ctx) : nullptr;
+            (hw_frame_ && hw_frame_->hw_frames_ctx)
+                ? av_buffer_ref(hw_frame_->hw_frames_ctx)
+                : nullptr;
         avcodec_free_context(&c_);
         if (!(c_ = avcodec_alloc_context3(codec))) {
           if (saved_hw_frames_ctx)
