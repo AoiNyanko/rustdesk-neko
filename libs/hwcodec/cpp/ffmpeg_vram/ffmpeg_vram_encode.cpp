@@ -132,18 +132,29 @@ public:
       return false;
     }
 
-    /* resolution must be a multiple of two */
-    c_->width = width_;
-    c_->height = height_;
-    c_->pix_fmt = encoder_->hw_pixfmt_;
-    c_->sw_pix_fmt = encoder_->sw_pixfmt_;
-    util_encode::set_av_codec_ctx(c_, encoder_->name_, kbs_, gop_, framerate_);
-    if (!util_encode::set_lantency_free(c_->priv_data, encoder_->name_)) {
+    auto configure_codec_ctx = [&](bool enable_temporal_aq) -> bool {
+      /* resolution must be a multiple of two */
+      c_->width = width_;
+      c_->height = height_;
+      c_->pix_fmt = encoder_->hw_pixfmt_;
+      c_->sw_pix_fmt = encoder_->sw_pixfmt_;
+      util_encode::set_av_codec_ctx(c_, encoder_->name_, kbs_, gop_, framerate_);
+      if (!util_encode::set_lantency_free(c_->priv_data, encoder_->name_)) {
+        return false;
+      }
+      if (!enable_temporal_aq &&
+          encoder_->name_.find("nvenc") != std::string::npos) {
+        av_opt_set_int(c_->priv_data, "temporal-aq", 0, 0);
+      }
+      // util_encode::set_quality(c_->priv_data, encoder_->name_, Quality_Default);
+      util_encode::set_rate_control(c_, encoder_->name_, RC_VBR, -1);
+      util_encode::set_others(c_->priv_data, encoder_->name_);
+      return true;
+    };
+
+    if (!configure_codec_ctx(true)) {
       return false;
     }
-    // util_encode::set_quality(c_->priv_data, encoder_->name_, Quality_Default);
-    util_encode::set_rate_control(c_, encoder_->name_, RC_VBR, -1);
-    util_encode::set_others(c_->priv_data, encoder_->name_);
 
     hw_device_ctx_ = av_hwdevice_ctx_alloc(encoder_->device_type_);
     if (!hw_device_ctx_) {
@@ -188,9 +199,28 @@ public:
     }
 
     if ((ret = avcodec_open2(c_, codec, NULL)) < 0) {
-      LOG_ERROR(std::string("avcodec_open2 failed, ret = ") + av_err2str(ret) +
-                ", name: " + encoder_->name_);
-      return false;
+      if (encoder_->name_.find("nvenc") != std::string::npos) {
+        LOG_WARN(std::string("nvenc avcodec_open2 failed (") + av_err2str(ret) +
+                 "), retrying without temporal-aq, name: " + encoder_->name_);
+        avcodec_free_context(&c_);
+        if (!(c_ = avcodec_alloc_context3(codec))) {
+          LOG_ERROR(std::string("Could not re-allocate video codec context"));
+          return false;
+        }
+        if (!configure_codec_ctx(false)) {
+          return false;
+        }
+        c_->hw_device_ctx = av_buffer_ref(hw_device_ctx_);
+        if (!set_hwframe_ctx()) {
+          return false;
+        }
+        ret = avcodec_open2(c_, codec, NULL);
+      }
+      if (ret < 0) {
+        LOG_ERROR(std::string("avcodec_open2 failed, ret = ") + av_err2str(ret) +
+                  ", name: " + encoder_->name_);
+        return false;
+      }
     }
 
     if (!(frame_ = av_frame_alloc())) {

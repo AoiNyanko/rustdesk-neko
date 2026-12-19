@@ -227,36 +227,66 @@ public:
       return false;
     }
 
-    /* resolution must be a multiple of two */
-    c_->width = width_;
-    c_->height = height_;
-    c_->pix_fmt =
-        hw_pixfmt_ != AV_PIX_FMT_NONE ? hw_pixfmt_ : (AVPixelFormat)pixfmt_;
-    c_->sw_pix_fmt = (AVPixelFormat)pixfmt_;
-    util_encode::set_av_codec_ctx(c_, name_, kbs_, gop_, fps_);
-    if (!util_encode::set_lantency_free(c_->priv_data, name_)) {
-      LOG_ERROR(std::string("set_lantency_free failed, name: ") + name_);
-      return false;
-    }
-    // util_encode::set_quality(c_->priv_data, name_, quality_);
-    util_encode::set_rate_control(c_, name_, rc_, q_);
-    util_encode::set_gpu(c_->priv_data, name_, gpu_);
-    util_encode::force_hw(c_->priv_data, name_);
-    util_encode::set_others(c_->priv_data, name_);
-    if (name_.find("mediacodec") != std::string::npos) {
-      if (mc_name_.length() > 0) {
-        LOG_INFO(std::string("mediacodec codec_name: ") + mc_name_);
-        if ((ret = av_opt_set(c_->priv_data, "codec_name", mc_name_.c_str(),
-                              0)) < 0) {
-          LOG_ERROR(std::string("mediacodec codec_name failed, ret = ") + av_err2str(ret));
+    auto configure_codec_ctx = [&](bool enable_temporal_aq) -> bool {
+      /* resolution must be a multiple of two */
+      c_->width = width_;
+      c_->height = height_;
+      c_->pix_fmt =
+          hw_pixfmt_ != AV_PIX_FMT_NONE ? hw_pixfmt_ : (AVPixelFormat)pixfmt_;
+      c_->sw_pix_fmt = (AVPixelFormat)pixfmt_;
+      util_encode::set_av_codec_ctx(c_, name_, kbs_, gop_, fps_);
+      if (!util_encode::set_lantency_free(c_->priv_data, name_)) {
+        LOG_ERROR(std::string("set_lantency_free failed, name: ") + name_);
+        return false;
+      }
+      if (!enable_temporal_aq && name_.find("nvenc") != std::string::npos) {
+        av_opt_set_int(c_->priv_data, "temporal-aq", 0, 0);
+      }
+      // util_encode::set_quality(c_->priv_data, name_, quality_);
+      util_encode::set_rate_control(c_, name_, rc_, q_);
+      util_encode::set_gpu(c_, name_, gpu_);
+      util_encode::force_hw(c_->priv_data, name_);
+      util_encode::set_others(c_->priv_data, name_);
+      if (name_.find("mediacodec") != std::string::npos) {
+        if (mc_name_.length() > 0) {
+          LOG_INFO(std::string("mediacodec codec_name: ") + mc_name_);
+          if ((ret = av_opt_set(c_->priv_data, "codec_name", mc_name_.c_str(),
+                                0)) < 0) {
+            LOG_ERROR(std::string("mediacodec codec_name failed, ret = ") + av_err2str(ret));
+          }
         }
       }
+      return true;
+    };
+
+    if (!configure_codec_ctx(true)) {
+      return false;
     }
 
     if ((ret = avcodec_open2(c_, codec, NULL)) < 0) {
-      LOG_ERROR(std::string("avcodec_open2 failed, ret = ") + av_err2str(ret) +
-                ", name: " + name_);
-      return false;
+      if (name_.find("nvenc") != std::string::npos) {
+        LOG_WARN(std::string("nvenc avcodec_open2 failed (") + av_err2str(ret) +
+                 "), retrying without temporal-aq, name: " + name_);
+        AVBufferRef *saved_hw_frames_ctx =
+            c_->hw_frames_ctx ? av_buffer_ref(c_->hw_frames_ctx) : nullptr;
+        avcodec_free_context(&c_);
+        if (!(c_ = avcodec_alloc_context3(codec))) {
+          if (saved_hw_frames_ctx)
+            av_buffer_unref(&saved_hw_frames_ctx);
+          LOG_ERROR(std::string("Could not re-allocate video codec context"));
+          return false;
+        }
+        c_->hw_frames_ctx = saved_hw_frames_ctx;
+        if (!configure_codec_ctx(false)) {
+          return false;
+        }
+        ret = avcodec_open2(c_, codec, NULL);
+      }
+      if (ret < 0) {
+        LOG_ERROR(std::string("avcodec_open2 failed, ret = ") + av_err2str(ret) +
+                  ", name: " + name_);
+        return false;
+      }
     }
 
     if (ffmpeg_ram_get_linesize_offset_length(pixfmt_, width_, height_, align_,
