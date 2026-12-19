@@ -206,7 +206,119 @@ pub fn clip_cursor(rect: Option<(i32, i32, i32, i32)>) -> bool {
     }
 }
 
-pub fn reset_input_cache() {}
+const WINDOWS_HIDDEN_CURSOR_ID: u64 = u64::MAX;
+
+type GetCursorFrameInfoFn = unsafe extern "system" fn(
+    hcur: HCURSOR,
+    lpname: *const u16,
+    istep: DWORD,
+    pjif_rate: *mut DWORD,
+    pccur: *mut DWORD,
+) -> HCURSOR;
+
+#[derive(Default)]
+struct AniCursorState {
+    base_hcursor: u64,
+    step: u32,
+    next_advance: Option<Instant>,
+}
+
+static ANI_CURSOR_STATE: std::sync::LazyLock<Mutex<AniCursorState>> =
+    std::sync::LazyLock::new(|| Mutex::new(AniCursorState::default()));
+
+fn get_cursor_frame_info_fn() -> Option<GetCursorFrameInfoFn> {
+    static FN: std::sync::OnceLock<Option<GetCursorFrameInfoFn>> = std::sync::OnceLock::new();
+    *FN.get_or_init(|| unsafe {
+        let user32 = winapi::um::libloaderapi::GetModuleHandleA(b"user32.dll\0".as_ptr() as _);
+        let module = if user32.is_null() {
+            LoadLibraryA(b"user32.dll\0".as_ptr() as _)
+        } else {
+            user32
+        };
+        if module.is_null() {
+            return None;
+        }
+        let proc = GetProcAddress(module, b"GetCursorFrameInfo\0".as_ptr() as _);
+        if proc.is_null() {
+            None
+        } else {
+            Some(mem::transmute::<_, GetCursorFrameInfoFn>(proc))
+        }
+    })
+}
+
+fn jiffies_to_duration(jif_rate: u32) -> Duration {
+    let ms = if jif_rate == 0 {
+        100
+    } else {
+        ((jif_rate as u64).saturating_mul(1000) / 60).clamp(33, 5000)
+    };
+    Duration::from_millis(ms)
+}
+
+fn resolve_animated_cursor_frame(base_hcursor: u64) -> u64 {
+    let Some(get_frame_info) = get_cursor_frame_info_fn() else {
+        return base_hcursor;
+    };
+    let mut state = ANI_CURSOR_STATE.lock().unwrap();
+    let now = Instant::now();
+    if state.base_hcursor != base_hcursor {
+        state.base_hcursor = base_hcursor;
+        state.step = 0;
+        state.next_advance = None;
+    }
+
+    let mut jif_rate: DWORD = 0;
+    let mut frame_count: DWORD = 0;
+    let current_frame = unsafe {
+        get_frame_info(
+            base_hcursor as HCURSOR,
+            std::ptr::null(),
+            state.step,
+            &mut jif_rate,
+            &mut frame_count,
+        )
+    };
+    if current_frame.is_null() || frame_count <= 1 {
+        state.step = 0;
+        state.next_advance = None;
+        return base_hcursor;
+    }
+
+    if state.step >= frame_count {
+        state.step = 0;
+    }
+
+    if let Some(deadline) = state.next_advance {
+        if now >= deadline {
+            state.step = (state.step + 1) % frame_count;
+            let mut next_jif: DWORD = 0;
+            let mut next_count: DWORD = 0;
+            let next_frame = unsafe {
+                get_frame_info(
+                    base_hcursor as HCURSOR,
+                    std::ptr::null(),
+                    state.step,
+                    &mut next_jif,
+                    &mut next_count,
+                )
+            };
+            if next_frame.is_null() {
+                return base_hcursor;
+            }
+            state.next_advance = Some(now + jiffies_to_duration(next_jif));
+            return next_frame as u64;
+        }
+    } else {
+        state.next_advance = Some(now + jiffies_to_duration(jif_rate));
+    }
+
+    current_frame as u64
+}
+
+pub fn reset_input_cache() {
+    *ANI_CURSOR_STATE.lock().unwrap() = AniCursorState::default();
+}
 
 pub fn get_cursor() -> ResultType<Option<u64>> {
     unsafe {
@@ -216,10 +328,11 @@ pub fn get_cursor() -> ResultType<Option<u64>> {
         if crate::portable_service::client::get_cursor_info(&mut ci) == FALSE {
             return Err(io::Error::last_os_error().into());
         }
-        if ci.flags & CURSOR_SHOWING == 0 {
-            Ok(None)
+        if ci.flags & CURSOR_SHOWING == 0 || ci.hCursor.is_null() {
+            *ANI_CURSOR_STATE.lock().unwrap() = AniCursorState::default();
+            Ok(Some(WINDOWS_HIDDEN_CURSOR_ID))
         } else {
-            Ok(Some(ci.hCursor as _))
+            Ok(Some(resolve_animated_cursor_frame(ci.hCursor as u64)))
         }
     }
 }
@@ -264,6 +377,17 @@ impl Drop for IconInfo {
 // https://github.com/TurboVNC/tightvnc/blob/a235bae328c12fd1c3aed6f3f034a37a6ffbbd22/vnc_winsrc/winvnc/vncEncoder.cpp
 // https://github.com/TigerVNC/tigervnc/blob/master/win/rfb_win32/DeviceFrameBuffer.cxx
 pub fn get_cursor_data(hcursor: u64) -> ResultType<CursorData> {
+    if hcursor == WINDOWS_HIDDEN_CURSOR_ID {
+        return Ok(CursorData {
+            id: WINDOWS_HIDDEN_CURSOR_ID,
+            colors: vec![0, 0, 0, 0].into(),
+            hotx: 0,
+            hoty: 0,
+            width: 1,
+            height: 1,
+            ..Default::default()
+        });
+    }
     unsafe {
         let mut ii = IconInfo::new(hcursor as _)?;
         let bm_mask = get_bitmap(ii.0.hbmMask)?;
@@ -5213,5 +5337,19 @@ ProcessId=10136
             arg,
         );
         assert_eq!(pids.len(), 0);
+    }
+
+    #[test]
+    fn windows_cursor_hidden_sentinel_and_ani_jiffies() {
+        let hidden = super::get_cursor_data(super::WINDOWS_HIDDEN_CURSOR_ID).unwrap();
+        assert_eq!(hidden.id, super::WINDOWS_HIDDEN_CURSOR_ID);
+        assert_eq!(hidden.width, 1);
+        assert_eq!(hidden.height, 1);
+        assert_eq!(hidden.colors.as_ref(), &[0u8, 0, 0, 0]);
+
+        assert_eq!(super::jiffies_to_duration(0), std::time::Duration::from_millis(100));
+        assert_eq!(super::jiffies_to_duration(1), std::time::Duration::from_millis(33));
+        assert_eq!(super::jiffies_to_duration(3), std::time::Duration::from_millis(50));
+        assert_eq!(super::jiffies_to_duration(600), std::time::Duration::from_millis(5000));
     }
 }

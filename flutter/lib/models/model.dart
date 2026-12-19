@@ -3736,8 +3736,11 @@ class CursorModel with ChangeNotifier {
   @protected
   bool get showsRemoteCursor {
     final tag = ShowRemoteCursorState.tag(parent.target?.id ?? '');
-    return Get.isRegistered<RxBool>(tag: tag) &&
+    final showOption = Get.isRegistered<RxBool>(tag: tag) &&
         Get.find<RxBool>(tag: tag).value;
+    final relativeActive =
+        parent.target?.inputModel.relativeMouseMode.value == true;
+    return showOption || relativeActive;
   }
 
   // Painted images kept: mobile always paints the cursor, a desktop only when it shows the
@@ -3832,7 +3835,9 @@ class CursorModel with ChangeNotifier {
     } catch (e) {
       debugPrint('WARNING: updateCursorId $_id, without notifyListeners(). $e');
     }
-    return tmp != null || cache != null;
+    return (isMobile || showsRemoteCursor)
+        ? tmp != null
+        : (tmp != null || cache != null);
   }
 
   updateCursorId(Map<String, dynamic> evt) {

@@ -1505,13 +1505,16 @@ class CursorPaint extends StatelessWidget {
   Widget build(BuildContext context) {
     final m = Provider.of<CursorModel>(context);
     final c = Provider.of<CanvasModel>(context);
+    final dpr = MediaQuery.devicePixelRatioOf(context);
+    final img = m.image ?? preDefaultCursor.image;
+    if (img == null || (m.image != null && img.width <= 1 && img.height <= 1)) {
+      return const SizedBox.shrink();
+    }
     double hotx = m.hotx;
     double hoty = m.hoty;
     if (m.image == null) {
-      if (preDefaultCursor.image != null) {
-        hotx = preDefaultCursor.image!.width / 2;
-        hoty = preDefaultCursor.image!.height / 2;
-      }
+      hotx = img.width / 2;
+      hoty = img.height / 2;
     }
 
     double cx = c.x;
@@ -1534,19 +1537,25 @@ class CursorPaint extends StatelessWidget {
       }
     }
 
-    double x = (m.x - hotx) * c.scale + cx;
-    double y = (m.y - hoty) * c.scale + cy;
-    double scale = 1.0;
     final isViewOriginal = c.viewStyle.style == kRemoteViewStyleOriginal;
-    if (zoomCursor.value || isViewOriginal) {
-      x = m.x - hotx + cx / c.scale;
-      y = m.y - hoty + cy / c.scale;
-      scale = c.scale;
-    }
+    // Draw in physical-pixel-aligned coordinates: unzoomed adaptive/custom views
+    // render 1 cursor pixel = 1 local physical pixel (matching native HCURSOR)
+    // instead of upscaling by `dpr` with bilinear blur.
+    final double scale = (zoomCursor.value || isViewOriginal)
+        ? c.scale
+        : (dpr > 0 ? 1.0 / dpr : 1.0);
+    final double logicalTopLeftX = m.x * c.scale + cx - hotx * scale;
+    final double logicalTopLeftY = m.y * c.scale + cy - hoty * scale;
+    final double snappedLogicalX =
+        dpr > 0 ? (logicalTopLeftX * dpr).roundToDouble() / dpr : logicalTopLeftX;
+    final double snappedLogicalY =
+        dpr > 0 ? (logicalTopLeftY * dpr).roundToDouble() / dpr : logicalTopLeftY;
+    final double x = scale > 0 ? snappedLogicalX / scale : snappedLogicalX;
+    final double y = scale > 0 ? snappedLogicalY / scale : snappedLogicalY;
 
     return CustomPaint(
       painter: ImagePainter(
-        image: m.image ?? preDefaultCursor.image,
+        image: img,
         x: x,
         y: y,
         scale: scale,
