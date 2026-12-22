@@ -2815,11 +2815,124 @@ async fn test_bind_ipv6() -> ResultType<SocketAddr> {
     Ok(socket.local_addr()?)
 }
 
+pub const OPTION_IGNORE_IPV6_RESERVED_PREFIXES: &str = "ignore-ipv6-reserved-prefixes";
+pub const OPTION_IGNORE_IPV6_RFC3849: &str = "ignore-ipv6-rfc3849";
+pub const OPTION_IGNORE_IPV6_RFC4843_7343: &str = "ignore-ipv6-rfc4843-7343";
+pub const OPTION_IGNORE_IPV6_RFC5180: &str = "ignore-ipv6-rfc5180";
+pub const OPTION_IGNORE_IPV6_RFC9637: &str = "ignore-ipv6-rfc9637";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Ipv6ReservedFilter {
+    enabled: bool,
+    rfc3849: bool,
+    rfc4843_7343: bool,
+    rfc5180: bool,
+    rfc9637: bool,
+}
+
+impl Ipv6ReservedFilter {
+    fn from_config() -> Self {
+        let opt = |k: &str| config::option2bool(k, &Config::get_option(k));
+        Self {
+            enabled: opt(OPTION_IGNORE_IPV6_RESERVED_PREFIXES),
+            rfc3849: opt(OPTION_IGNORE_IPV6_RFC3849),
+            rfc4843_7343: opt(OPTION_IGNORE_IPV6_RFC4843_7343),
+            rfc5180: opt(OPTION_IGNORE_IPV6_RFC5180),
+            rfc9637: opt(OPTION_IGNORE_IPV6_RFC9637),
+        }
+    }
+
+    fn is_ignored(self, ip: std::net::Ipv6Addr) -> bool {
+        if !self.enabled {
+            return false;
+        }
+        let seg = ip.segments();
+        // RFC 3849: 2001:db8::/32 (Documentation)
+        if self.rfc3849 && seg[0] == 0x2001 && seg[1] == 0x0db8 {
+            return true;
+        }
+        // RFC 4843 / 7343: 2001:10::/28 (ORCHID) and 2001:20::/28 (ORCHIDv2)
+        if self.rfc4843_7343
+            && seg[0] == 0x2001
+            && ((seg[1] & 0xfff0) == 0x0010 || (seg[1] & 0xfff0) == 0x0020)
+        {
+            return true;
+        }
+        // RFC 5180: 2001:2::/48 (Benchmarking)
+        if self.rfc5180 && seg[0] == 0x2001 && seg[1] == 0x0002 && seg[2] == 0x0000 {
+            return true;
+        }
+        // RFC 9637: 3fff::/20 (Documentation, commonly used by TUN virtual adapters)
+        if self.rfc9637 && seg[0] == 0x3fff && (seg[1] & 0xf000) == 0x0000 {
+            return true;
+        }
+        false
+    }
+}
+
+fn is_usable_public_ipv6_with_filter(ip: std::net::Ipv6Addr, filter: Ipv6ReservedFilter) -> bool {
+    !ip.is_loopback()
+        && !ip.is_unspecified()
+        && !ip.is_multicast()
+        && (ip.segments()[0] & 0xe000) == 0x2000
+        && !filter.is_ignored(ip)
+}
+
+#[inline]
+pub fn is_usable_public_ipv6(ip: std::net::Ipv6Addr) -> bool {
+    is_usable_public_ipv6_with_filter(ip, Ipv6ReservedFilter::from_config())
+}
+
+fn collect_ipv6_stun_servers(
+    configured_hbbs: Vec<String>,
+    active_stuns: Vec<String>,
+    default_stuns: Vec<String>,
+) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut push_candidate = |raw: String| {
+        let host_port = raw.strip_prefix("stun:").unwrap_or(raw.as_str()).trim();
+        if host_port.is_empty() {
+            return;
+        }
+        // Skip pure IPv4 literal STUN endpoints; they can never resolve to IPv6.
+        if host_port.parse::<std::net::SocketAddrV4>().is_ok() {
+            return;
+        }
+        if !out.iter().any(|s| s == host_port) {
+            out.push(host_port.to_owned());
+        }
+    };
+    for srv in configured_hbbs {
+        if let Some(url) = hbb_common::webrtc::WebRTCStream::stun_url_from_server(
+            &srv,
+            config::RENDEZVOUS_PORT as u16,
+        ) {
+            push_candidate(url);
+        }
+    }
+    for stun in active_stuns {
+        push_candidate(stun);
+    }
+    for stun in default_stuns {
+        push_candidate(stun);
+    }
+    out
+}
+
 pub async fn test_ipv6() -> Option<tokio::task::JoinHandle<()>> {
+    let filter = Ipv6ReservedFilter::from_config();
     {
         // One look and one claim of the minute, under one lock: two connections arriving
         // together would otherwise both find it over and both probe.
         let mut cached = PUBLIC_IPV6_ADDR.lock().unwrap();
+        let cached_invalid = matches!(
+            cached.0.map(|a| a.ip()),
+            Some(std::net::IpAddr::V6(ip)) if !is_usable_public_ipv6_with_filter(ip, filter)
+        );
+        if cached_invalid {
+            cached.0 = None;
+            cached.1 = None;
+        }
         if cached
             .1
             .map(|x| x.elapsed().as_secs() < 60)
@@ -2833,14 +2946,15 @@ pub async fn test_ipv6() -> Option<tokio::task::JoinHandle<()>> {
     match test_bind_ipv6().await {
         Ok(mut addr) => {
             if let std::net::IpAddr::V6(ip) = addr.ip() {
-                if !ip.is_loopback()
-                    && !ip.is_unspecified()
-                    && !ip.is_multicast()
-                    && (ip.segments()[0] & 0xe000) == 0x2000
-                {
+                if is_usable_public_ipv6_with_filter(ip, filter) {
                     addr.set_port(0);
                     PUBLIC_IPV6_ADDR.lock().unwrap().0 = Some(addr);
                     log::debug!("Found public IPv6 address locally: {}", addr);
+                } else {
+                    log::debug!(
+                        "Ignoring local IPv6 address {} (reserved/non-global prefix)",
+                        ip
+                    );
                 }
             }
         }
@@ -2878,15 +2992,17 @@ pub async fn test_ipv6() -> Option<tokio::task::JoinHandle<()>> {
     });
     */
 
-    Some(tokio::spawn(async {
+    Some(tokio::spawn(async move {
         use hbb_common::futures::future::{select_ok, FutureExt};
-        let tests = hbb_common::webrtc::WebRTCStream::active_stun_servers()
+        let mut configured_hbbs = vec![Config::get_rendezvous_server()];
+        configured_hbbs.extend(Config::get_rendezvous_servers());
+        let stun_servers = collect_ipv6_stun_servers(
+            configured_hbbs,
+            hbb_common::webrtc::WebRTCStream::active_stun_servers(),
+            hbb_common::webrtc::WebRTCStream::default_stun_servers(),
+        );
+        let tests = stun_servers
             .into_iter()
-            .filter(|stun| {
-                let host_port = stun.strip_prefix("stun:").unwrap_or(stun.as_str());
-                // Skip pure IPv4 literal STUN endpoints; they can never resolve to IPv6.
-                host_port.parse::<std::net::SocketAddrV4>().is_err()
-            })
             .map(|stun| stun_ipv6_test(stun).boxed())
             .collect::<Vec<_>>();
         if tests.is_empty() {
@@ -2896,6 +3012,16 @@ pub async fn test_ipv6() -> Option<tokio::task::JoinHandle<()>> {
         match hbb_common::timeout(STUN_IPV6_TIMEOUT_MS, select_ok(tests)).await {
             Ok(Ok(res)) => {
                 let mut addr = res.0 .0;
+                if let std::net::IpAddr::V6(ip) = addr.ip() {
+                    if !is_usable_public_ipv6(ip) {
+                        log::debug!(
+                            "Ignoring STUN IPv6 address {} from {} (reserved/non-global prefix)",
+                            ip,
+                            res.0 .1
+                        );
+                        return;
+                    }
+                }
                 addr.set_port(0); // Set port to 0 to avoid conflicts
                 PUBLIC_IPV6_ADDR.lock().unwrap().0 = Some(addr);
                 log::debug!(
@@ -3363,6 +3489,11 @@ pub async fn get_ipv6_socket() -> Option<(Arc<UdpSocket>, bytes::Bytes)> {
     let Some(addr) = PUBLIC_IPV6_ADDR.lock().unwrap().0 else {
         return None;
     };
+    if let std::net::IpAddr::V6(ip) = addr.ip() {
+        if !is_usable_public_ipv6(ip) {
+            return None;
+        }
+    }
 
     match UdpSocket::bind(addr).await {
         Err(err) => {
@@ -4184,6 +4315,68 @@ mod tests {
         assert_eq!(
             order_relay_addrs(vec![v6_a], Some(true), true),
             vec![v6_a]
+        );
+    }
+
+    #[test]
+    fn ipv6_reserved_prefix_filter_respects_rfc_flags() {
+        let all_on = Ipv6ReservedFilter {
+            enabled: true,
+            rfc3849: true,
+            rfc4843_7343: true,
+            rfc5180: true,
+            rfc9637: true,
+        };
+        let all_off = Ipv6ReservedFilter {
+            enabled: false,
+            rfc3849: true,
+            rfc4843_7343: true,
+            rfc5180: true,
+            rfc9637: true,
+        };
+
+        let real_g: std::net::Ipv6Addr = "240e:3b3:62e3:40a0:804a:bdea:fad3:6413".parse().unwrap();
+        let rfc3849: std::net::Ipv6Addr = "2001:db8::1".parse().unwrap();
+        let rfc4843: std::net::Ipv6Addr = "2001:10::1".parse().unwrap();
+        let rfc7343: std::net::Ipv6Addr = "2001:2f:ffff::1".parse().unwrap();
+        let rfc5180: std::net::Ipv6Addr = "2001:2::1".parse().unwrap();
+        let rfc9637_tun: std::net::Ipv6Addr = "3fff::10:10:14:1".parse().unwrap();
+        let rfc9637_end: std::net::Ipv6Addr = "3fff:0fff:ffff::1".parse().unwrap();
+        let outside_9637: std::net::Ipv6Addr = "3fff:1000::1".parse().unwrap();
+
+        assert!(is_usable_public_ipv6_with_filter(real_g, all_on));
+        assert!(!is_usable_public_ipv6_with_filter(rfc3849, all_on));
+        assert!(!is_usable_public_ipv6_with_filter(rfc4843, all_on));
+        assert!(!is_usable_public_ipv6_with_filter(rfc7343, all_on));
+        assert!(!is_usable_public_ipv6_with_filter(rfc5180, all_on));
+        assert!(!is_usable_public_ipv6_with_filter(rfc9637_tun, all_on));
+        assert!(!is_usable_public_ipv6_with_filter(rfc9637_end, all_on));
+        assert!(is_usable_public_ipv6_with_filter(outside_9637, all_on));
+
+        // Master switch off allows all 2000::/3 prefixes through.
+        assert!(is_usable_public_ipv6_with_filter(rfc3849, all_off));
+        assert!(is_usable_public_ipv6_with_filter(rfc9637_tun, all_off));
+
+        // Individual RFC toggle off only unblocks that prefix.
+        let mut no_9637 = all_on;
+        no_9637.rfc9637 = false;
+        assert!(is_usable_public_ipv6_with_filter(rfc9637_tun, no_9637));
+        assert!(!is_usable_public_ipv6_with_filter(rfc3849, no_9637));
+    }
+
+    #[test]
+    fn collect_ipv6_stun_servers_keeps_hbbs_hostname_and_skips_ipv4_literals() {
+        let got = collect_ipv6_stun_servers(
+            vec!["help.hanahime.online".into(), "43.143.231.160:21116".into()],
+            vec!["43.143.231.160:21116".into(), "stun:help.hanahime.online:21116".into()],
+            vec!["stun.l.google.com:19302".into()],
+        );
+        assert_eq!(
+            got,
+            vec![
+                "help.hanahime.online:21116".to_owned(),
+                "stun.l.google.com:19302".to_owned()
+            ]
         );
     }
 }

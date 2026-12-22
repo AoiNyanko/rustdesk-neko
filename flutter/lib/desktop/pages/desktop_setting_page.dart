@@ -672,6 +672,55 @@ class _GeneralState extends State<_General> {
         ),
       ],
       if (!incomingOnly) ...webrtcOptions(context),
+      if (!isWeb)
+        StatefulBuilder(
+          builder: (ctx, setLocalState) {
+            final ignoreReserved = option2bool(
+              kOptionIgnoreIpv6ReservedPrefixes,
+              bind.mainGetOptionSync(key: kOptionIgnoreIpv6ReservedPrefixes),
+            );
+            return Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                _OptionCheckBox(
+                  ctx,
+                  'Ignore IPv6 reserved prefixes',
+                  kOptionIgnoreIpv6ReservedPrefixes,
+                  update: (_) => setLocalState(() {}),
+                ),
+                if (ignoreReserved)
+                  Padding(
+                    padding: const EdgeInsets.only(left: 24),
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        _OptionCheckBox(
+                          ctx,
+                          'RFC 3849 (2001:db8::/32 - Documentation)',
+                          kOptionIgnoreIpv6Rfc3849,
+                        ),
+                        _OptionCheckBox(
+                          ctx,
+                          'RFC 4843 / 7343 (2001:10::/28, 2001:20::/28 - ORCHID)',
+                          kOptionIgnoreIpv6Rfc4843_7343,
+                        ),
+                        _OptionCheckBox(
+                          ctx,
+                          'RFC 5180 (2001:2::/48 - Benchmarking)',
+                          kOptionIgnoreIpv6Rfc5180,
+                        ),
+                        _OptionCheckBox(
+                          ctx,
+                          'RFC 9637 (3fff::/20 - Documentation)',
+                          kOptionIgnoreIpv6Rfc9637,
+                        ),
+                      ],
+                    ),
+                  ),
+              ],
+            );
+          },
+        ),
       if (!isWeb && !incomingOnly)
         Tooltip(
           message: translate('sync-clipboard-between-sessions-tip'),

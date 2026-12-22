@@ -205,6 +205,11 @@ const String kOptionAllowRemoteCmModification = "allow-remote-cm-modification";
 const String kOptionEnableTcpPunch = "enable-tcp-punch";
 const String kOptionEnableUdpPunch = "enable-udp-punch";
 const String kOptionEnableIpv6Punch = "enable-ipv6-punch";
+const String kOptionIgnoreIpv6ReservedPrefixes = "ignore-ipv6-reserved-prefixes";
+const String kOptionIgnoreIpv6Rfc3849 = "ignore-ipv6-rfc3849";
+const String kOptionIgnoreIpv6Rfc4843_7343 = "ignore-ipv6-rfc4843-7343";
+const String kOptionIgnoreIpv6Rfc5180 = "ignore-ipv6-rfc5180";
+const String kOptionIgnoreIpv6Rfc9637 = "ignore-ipv6-rfc9637";
 const String kOptionAllowSyncClipboardBetweenSessions =
     "allow-sync-clipboard-between-sessions";
 const String kOptionEnableWebrtc = "enable-webrtc";
