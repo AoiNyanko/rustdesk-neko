@@ -905,7 +905,7 @@ class _RemotePageState extends State<RemotePage>
   void leaveView(PointerExitEvent evt) {
     _ffi.canvasModel.disableEdgeScroll();
 
-    if (_ffi.ffiModel.keyboard) {
+    if (_ffi.ffiModel.keyboard && !evt.synthesized && !_ffi.inputModel.isViewOnly) {
       _ffi.inputModel.tryMoveEdgeOnExit(evt.position);
     }
 

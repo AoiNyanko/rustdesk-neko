@@ -1966,10 +1966,10 @@ class InputModel {
     if (e.kind != ui.PointerDeviceKind.mouse) return;
 
     // May fix https://github.com/rustdesk/rustdesk/issues/13009
-    if (isIOS && e.synthesized && e.position == Offset.zero && e.buttons == 0) {
-      // iOS may emit a synthesized hover event at (0,0) when the mouse is disconnected.
-      // Ignore this event to prevent cursor jumping.
-      debugPrint('Ignored synthesized hover at (0,0) on iOS');
+    // Ignore synthesized (0,0) hover events on all platforms (disconnect/focus/window init)
+    // to prevent the remote cursor from jumping to the top-left corner.
+    if (e.synthesized && e.position == Offset.zero && e.buttons == 0) {
+      debugPrint('Ignored synthesized hover at (0,0)');
       return;
     }
 
@@ -2796,6 +2796,18 @@ class InputModel {
     y += rect.top;
 
     if (onExit) {
+      // Only snap to an edge if the pointer actually exited near that edge;
+      // interior exits (e.g. Alt+Tab / window blur / popup focus loss) must NOT
+      // teleport the remote cursor onto the taskbar or screen border.
+      const edgeSnapThreshold = 16.0;
+      final distLeft = (x - rect.left).abs();
+      final distRight = (rect.right - 1 - x).abs();
+      final distTop = (y - rect.top).abs();
+      final distBottom = (rect.bottom - 1 - y).abs();
+      final minDist = min(min(distLeft, distRight), min(distTop, distBottom));
+      if (minDist > edgeSnapThreshold) {
+        return null;
+      }
       final pos = setNearestEdge(x, y, rect);
       x = pos.dx;
       y = pos.dy;
